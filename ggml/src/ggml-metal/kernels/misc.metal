@@ -729,7 +729,9 @@ kernel void kernel_hc_mix_bf16(
     constexpr int hc = 4;
     constexpr int RB = 4;       // rows per simdgroup in phase 1
     constexpr int KS = 2*hc;    // K segments in phase 1 (two per stream)
-    constexpr int NO = 4;       // outputs per simdgroup step in phase 2
+    constexpr int NO = 4;       // outputs per simdgroup in phase 2
+    constexpr int L1 = 5;       // 16-byte loads per lane and row, phase 1: (n_embd/2)/8/32
+    constexpr int L2 = 5;       // 16-byte loads per lane and row, phase 2: n_lo/8/8
 
     device atomic_uint * arrive = (device atomic_uint *) sync + 2*args.slot;
     device atomic_uint * exitc  = (device atomic_uint *) sync + 2*args.slot + 1;
@@ -737,60 +739,75 @@ kernel void kernel_hc_mix_bf16(
     device coherent(device) float * part = (device coherent(device) float *) (sync + 4096); // [n_rows][KS]
     device coherent(device) float * sqp  = part + 1032*KS;                                  // [KS]
 
-    const int n_embd = args.n_embd;
-    const int n_lo   = args.n_lo;
-    const int n_rows = n_lo + hc;
-    const int n_rb   = n_rows/RB;
-    const int g      = tgpig*HC_MIX_NSG + sgitg;
-    const int n_sg   = args.n_tg*HC_MIX_NSG;
-    const int seg    = n_embd/2;  // elements per K segment
+    const int n_embd  = args.n_embd;
+    const int n_lo    = args.n_lo;
+    const int n_rows  = n_lo + hc;
+    const int n_rb    = n_rows/RB;
+    const int g       = tgpig*HC_MIX_NSG + sgitg;
+    const int n_sg    = args.n_tg*HC_MIX_NSG;
+    const int seg     = n_embd/2;
     const int n_items = n_rb*KS;
 
-    // ---- phase 1: item = (segment ks, row block rb); a threadgroup spans at most two segments
     const int it0 = min((int) tgpig*HC_MIX_NSG, n_items - 1);
     const int it1 = min((int) tgpig*HC_MIX_NSG + HC_MIX_NSG - 1, n_items - 1);
     const int kl  = it0 / n_rb;
     const int kh  = it1 / n_rb;
 
+    if (args.phases & 12) {
+        device const float4 * w4 = (device const float4 *) ((args.phases & 4) ? wd : wu);
+        const uint n4  = (uint) (n_lo*hc*n_embd*2/16);
+        const uint gsz = args.n_tg*32*HC_MIX_NSG;
+        const uint gid = tgpig*32*HC_MIX_NSG + tid;
+        float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0; uint j = gid;
+        for (; j + 3*gsz < n4; j += 4*gsz) { a0 += w4[j]; a1 += w4[j+gsz]; a2 += w4[j+2*gsz]; a3 += w4[j+3*gsz]; }
+        for (; j < n4; j += gsz) a0 += w4[j];
+        const float4 aa = a0 + a1 + a2 + a3;
+        if (aa.x == 12345.0f) { *(device float *) mixed = aa.y; }
+    }
+
+    // ---- phase 1: item = (segment ks, row block rb)
     if (args.phases & 1) {
-        // y = x*w_norm for segments kl..kh
+        const int  item = g;
+        const bool has  = item < n_items;
+        const int  ks   = has ? item / n_rb : 0;
+        const int  rb   = has ? item % n_rb : 0;
+        const int  c    = ks / 2;
+        const int  i0   = (ks % 2)*seg;
+
+        // weight loads first: they do not depend on anything computed here
+        uint4 u[RB][L1];
+        if (has) {
+            FOR_UNROLL (int r = 0; r < RB; ++r) {
+                const int row = rb*RB + r;
+                device const uint4 * wr = (device const uint4 *) ((row < n_lo
+                    ? (device const bfloat *) (wd + row*args.nb_down1)
+                    : (device const bfloat *) (wi + (row - n_lo)*args.nb_inj1)) + c*n_embd + i0);
+                FOR_UNROLL (int k = 0; k < L1; ++k) {
+                    u[r][k] = wr[tiisg + 32*k];
+                }
+            }
+        }
+
+        // y = x*w_norm for this threadgroup's segments
         for (int e = tid; e < (kh - kl + 1)*seg; e += 32*HC_MIX_NSG) {
-            const int ks = kl + e/seg;
-            const int c  = ks/2;
-            const int i  = (ks%2)*seg + e%seg;
-            shmem[e] = *(device const float *) (x + c*args.nb_x1 + i*sizeof(float)) *
-                       *(device const float *) (wn + c*args.nb_wn1 + i*sizeof(float));
+            const int kse = kl + e/seg;
+            const int ce  = kse/2;
+            const int ie  = (kse%2)*seg + e%seg;
+            shmem[e] = *(device const float *) (x + ce*args.nb_x1 + ie*sizeof(float)) *
+                       *(device const float *) (wn + ce*args.nb_wn1 + ie*sizeof(float));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const int item = g;
-        if (item < n_items) {
-            const int ks = item / n_rb;
-            const int rb = item % n_rb;
-            const int c  = ks / 2;
-            const int i0 = (ks % 2)*seg;
-
+        if (has) {
             threadgroup const float * ys = shmem + (ks - kl)*seg;
-
-            device const uint4 * wr[RB];
-            FOR_UNROLL (int r = 0; r < RB; ++r) {
-                const int row = rb*RB + r;
-                wr[r] = (device const uint4 *) ((row < n_lo
-                    ? (device const bfloat *) (wd + row*args.nb_down1)
-                    : (device const bfloat *) (wi + (row - n_lo)*args.nb_inj1)) + c*n_embd + i0);
-            }
-
             float acc[RB] = { 0.0f };
-            for (int j = tiisg; j < seg/8; j += 32) {
-                uint4 u[RB];
-                FOR_UNROLL (int r = 0; r < RB; ++r) {
-                    u[r] = wr[r][j];
-                }
+            FOR_UNROLL (int k = 0; k < L1; ++k) {
+                const int j = tiisg + 32*k;
                 const float4 y0 = *(threadgroup const float4 *) (ys + 8*j);
                 const float4 y1 = *(threadgroup const float4 *) (ys + 8*j + 4);
                 FOR_UNROLL (int r = 0; r < RB; ++r) {
                     float4 lo, hi;
-                    hc_bf16x8(u[r], lo, hi);
+                    hc_bf16x8(u[r][k], lo, hi);
                     acc[r] += dot(lo, y0) + dot(hi, y1);
                 }
             }
@@ -803,7 +820,6 @@ kernel void kernel_hc_mix_bf16(
                 }
             }
 
-            // sum of squares of x over this segment, once per segment
             if (rb == 0) {
                 device const float * xs = (device const float *) (x + c*args.nb_x1) + i0;
                 float q = 0.0f;
@@ -819,6 +835,22 @@ kernel void kernel_hc_mix_bf16(
         }
     }
 
+    // ---- phase 2 weights into registers before the sync: row (cs*n_embd + io), lane part8 reads
+    //      the 16-byte chunks part8, part8 + 8, ... so 8 lanes cover one 128-byte line per step
+    const int cs    = tiisg/8;
+    const int part8 = tiisg%8;
+    uint4 v[NO][L2];
+    const bool p2 = (args.phases & 2) != 0;
+    if (p2) {
+        FOR_UNROLL (int o = 0; o < NO; ++o) {
+            const int io = min(g + o*n_sg, n_embd - 1);
+            device const uint4 * wrow = (device const uint4 *) (wu + (cs*n_embd + io)*args.nb_up1);
+            FOR_UNROLL (int k = 0; k < L2; ++k) {
+                v[o][k] = wrow[part8 + 8*k];
+            }
+        }
+    }
+
     hc_grid_sync(arrive, (uint) args.n_tg, tid, err);
 
     // ---- per threadgroup: rms scales, silu(down) into threadgroup memory, inject from tg 0
@@ -828,50 +860,39 @@ kernel void kernel_hc_mix_bf16(
         r[c] = 1.0f/sqrt(mean + args.eps);
     }
     for (int k = tid; k < n_rows; k += 32*HC_MIX_NSG) {
-        float v = 0.0f;
+        float vv = 0.0f;
         FOR_UNROLL (int c = 0; c < hc; ++c) {
-            v += (part[k*KS + 2*c] + part[k*KS + 2*c + 1])*r[c];
+            vv += (part[k*KS + 2*c] + part[k*KS + 2*c + 1])*r[c];
         }
         if (k < n_lo) {
-            const float t = args.s_in*v + args.b_in;
+            const float t = args.s_in*vv + args.b_in;
             shmem[k] = t / (1 + exp(-t));
         } else if (tgpig == 0) {
-            *(device float *) (inj + (k - n_lo)*args.nb_inj_d0) = v;
+            *(device float *) (inj + (k - n_lo)*args.nb_inj_d0) = vv;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // ---- phase 2: rows io + c*n_embd of W_up for NO outputs at a time, 8 lanes per row
-    const int c     = tiisg/8;
-    const int part8 = tiisg%8;
-    const int per   = n_lo/8;   // elements per lane per row (multiple of 8)
-
-    threadgroup const float * a = shmem + part8*per;
-    for (int i = g; (args.phases & 2) && i < n_embd; i += NO*n_sg) {
-        float s[NO];
-        device const uint4 * wrow[NO];
+    // ---- phase 2: gate rows and the gated mean over the streams
+    if (p2) {
+        float sacc[NO];
         FOR_UNROLL (int o = 0; o < NO; ++o) {
-            s[o] = 0.0f;
-            const int io = min(i + o*n_sg, n_embd - 1);
-            wrow[o] = (device const uint4 *) ((device const bfloat *) (wu + (c*n_embd + io)*args.nb_up1) + part8*per);
+            sacc[o] = 0.0f;
         }
-        for (int e = 0; e < per/8; ++e) {
-            uint4 u[NO];
-            FOR_UNROLL (int o = 0; o < NO; ++o) {
-                u[o] = wrow[o][e];
-            }
-            const float4 a0 = *(threadgroup const float4 *) (a + 8*e);
-            const float4 a1 = *(threadgroup const float4 *) (a + 8*e + 4);
+        FOR_UNROLL (int k = 0; k < L2; ++k) {
+            const int e = 8*(part8 + 8*k);
+            const float4 a0 = *(threadgroup const float4 *) (shmem + e);
+            const float4 a1 = *(threadgroup const float4 *) (shmem + e + 4);
             FOR_UNROLL (int o = 0; o < NO; ++o) {
                 float4 lo, hi;
-                hc_bf16x8(u[o], lo, hi);
-                s[o] += dot(lo, a0) + dot(hi, a1);
+                hc_bf16x8(v[o][k], lo, hi);
+                sacc[o] += dot(lo, a0) + dot(hi, a1);
             }
         }
 
         FOR_UNROLL (int o = 0; o < NO; ++o) {
-            const int io = i + o*n_sg;
-            float so = s[o];
+            const int io = g + o*n_sg;
+            float so = sacc[o];
             so += simd_shuffle_xor(so, 1);
             so += simd_shuffle_xor(so, 2);
             so += simd_shuffle_xor(so, 4);
@@ -879,9 +900,9 @@ kernel void kernel_hc_mix_bf16(
                 continue;
             }
 
-            const float xv = *(device const float *) (x  + c*args.nb_x1  + io*sizeof(float));
-            const float wv = *(device const float *) (wn + c*args.nb_wn1 + io*sizeof(float));
-            const float xn = (xv*r[c])*wv;
+            const float xv = *(device const float *) (x  + cs*args.nb_x1  + io*sizeof(float));
+            const float wv = *(device const float *) (wn + cs*args.nb_wn1 + io*sizeof(float));
+            const float xn = (xv*r[cs])*wv;
             const float gt = 1.0f/(1.0f + exp(-so));
 
             float result = 0.0f;

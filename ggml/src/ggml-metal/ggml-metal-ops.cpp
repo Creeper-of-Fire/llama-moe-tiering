@@ -4486,7 +4486,7 @@ static int ggml_metal_op_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
     static const int n_tg_env = getenv("GGML_METAL_HC_MIX_TG") ? atoi(getenv("GGML_METAL_HC_MIX_TG")) : 0;
     const int n_items = (int) ((down->src[0]->ne[1] + 4)/4)*8;
-    const int n_tg = std::max(n_tg_env, (n_items + 7)/8);
+    const int n_tg = std::max(n_tg_env, std::max((n_items + 7)/8, (int) ((x->ne[0] + 31)/32)));
     static uint32_t slot = 0;
 
     float eps;

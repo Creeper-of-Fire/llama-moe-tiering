@@ -871,7 +871,7 @@ static bool ggml_metal_fusion_check_hc_mix(
     if (x->type != GGML_TYPE_F32 || hc != 4 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(x)) {
         return false;
     }
-    if (n_embd % 512 != 0 || n_embd > 8192) {
+    if (n_embd != 2560) { // kernel_hc_mix_bf16 is unrolled for n_embd 2560, n_lo 320
         return false;
     }
 
@@ -900,7 +900,7 @@ static bool ggml_metal_fusion_check_hc_mix(
         w_up->ne[0] != n_lo || w_up->ne[1] != n_embd*hc) {
         return false;
     }
-    if (n_lo % 64 != 0 || n_lo > 1024) {
+    if (n_lo != 320) {
         return false;
     }
     if (w_inj->nb[0] != 2 || w_down->nb[0] != 2 || w_up->nb[0] != 2) {
