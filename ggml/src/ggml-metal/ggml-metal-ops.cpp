@@ -4536,7 +4536,7 @@ static int ggml_metal_op_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pre),          7);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_device_get_sync_buffer(ctx->dev), 8);
 
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, std::max<size_t>(args.n_lo, x->ne[0])*sizeof(float), 0);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, (std::max<size_t>(args.n_lo, x->ne[0]) + 16)*sizeof(float), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc, n_tg, 1, 1, 32*8, 1, 1);
 
     return n_fuse;
