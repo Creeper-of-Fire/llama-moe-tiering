@@ -3424,3 +3424,115 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+
+// ---- grouped MoE matvec (few tokens) ---------------------------------------------------------
+// grid: x = row blocks of MOE_GRP_R*MOE_GRP_NSG rows, z = (token, slot) pairs; the threadgroup of
+// the first pair selecting an expert owns it and computes it for every token that selected it.
+#define MOE_GRP_R    4
+#define MOE_GRP_NSG  2
+#define MOE_GRP_TMAX 8
+
+template <typename block_q, short nl, void (*deq)(device const block_q *, short, thread float4x4 &)>
+kernel void kernel_mul_mv_id_grp(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int pz      = tgpig.z;
+    const int n_pairs = args.nei0*args.nei1;
+
+    // ids of up to 96 pairs, three per lane
+    int32_t e[3];
+    FOR_UNROLL (short k = 0; k < 3; ++k) {
+        const int p = tiisg + 32*k;
+        e[k] = p < n_pairs ? ((device const int32_t *) (ids + (p/args.nei0)*args.nbi1))[p%args.nei0] : -1;
+    }
+    const int32_t ex = ((device const int32_t *) (ids + (pz/args.nei0)*args.nbi1))[pz%args.nei0];
+
+    uint m[3];
+    FOR_UNROLL (short k = 0; k < 3; ++k) {
+        m[k] = (uint) (uint64_t) simd_ballot(e[k] == ex);
+    }
+    // earlier pair with the same expert -> not the owner
+    {
+        const int w = pz/32, b = pz%32;
+        bool earlier = false;
+        FOR_UNROLL (short k = 0; k < 3; ++k) {
+            const uint lower = k < w ? 0xffffffffu : (k == w ? ((1u << b) - 1u) : 0u);
+            earlier = earlier || (m[k] & lower) != 0;
+        }
+        if (earlier) {
+            return;
+        }
+    }
+
+    // pairs (token, slot) using this expert, in order
+    short nm = 0;
+    int qt[MOE_GRP_TMAX];
+    int qs[MOE_GRP_TMAX];
+    FOR_UNROLL (short k = 0; k < 3; ++k) {
+        for (uint mm = m[k]; mm != 0 && nm < MOE_GRP_TMAX; mm &= mm - 1) {
+            const int q = 32*k + ctz(mm);
+            qt[nm] = q/args.nei0;
+            qs[nm] = q%args.nei0;
+            nm++;
+        }
+    }
+
+    const int row0 = (tgpig.x*MOE_GRP_NSG + sgitg)*MOE_GRP_R;
+    if (row0 >= args.ne01) {
+        return;
+    }
+
+    device const char * w0 = src0s + ex*args.nb02 + row0*args.nb01;
+
+    float acc[MOE_GRP_R][MOE_GRP_TMAX];
+    FOR_UNROLL (short r = 0; r < MOE_GRP_R; ++r) {
+        FOR_UNROLL (short t = 0; t < MOE_GRP_TMAX; ++t) {
+            acc[r][t] = 0.0f;
+        }
+    }
+
+    const int nch = args.ne00/16;   // 16-value chunks per row
+    for (int c = tiisg; c < nch; c += 32) {
+        const int   ib = c / nl;
+        const short il = c % nl;
+
+        float4x4 wv[MOE_GRP_R];
+        FOR_UNROLL (short r = 0; r < MOE_GRP_R; ++r) {
+            deq(((device const block_q *) (w0 + r*args.nb01)) + ib, il, wv[r]);
+        }
+
+        for (short t = 0; t < nm; ++t) {
+            device const float4 * y = (device const float4 *) (src1 + (qs[t] % args.ne11)*args.nb11 + qt[t]*args.nb12) + 4*c;
+            const float4 y0 = y[0], y1 = y[1], y2 = y[2], y3 = y[3];
+            FOR_UNROLL (short r = 0; r < MOE_GRP_R; ++r) {
+                acc[r][t] += dot(wv[r][0], y0) + dot(wv[r][1], y1) + dot(wv[r][2], y2) + dot(wv[r][3], y3);
+            }
+        }
+    }
+
+    for (short t = 0; t < nm; ++t) {
+        device float * d = (device float *) (dst + (qs[t]*args.ne0 + qt[t]*args.ne1*args.ne0)*sizeof(float));
+        FOR_UNROLL (short r = 0; r < MOE_GRP_R; ++r) {
+            const float s = simd_sum(acc[r][t]);
+            if (tiisg == 0 && row0 + r < args.ne01) {
+                d[row0 + r] = s;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_id_grp<block_iq4_nl, 2, dequantize_iq4_nl>) kernel_mul_mv_id_grp_t;
+
+template [[host_name("kernel_mul_mv_id_grp_iq4_nl")]]  kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp<block_iq4_nl,  2,  dequantize_iq4_nl>;
+template [[host_name("kernel_mul_mv_id_grp_iq3_s")]]   kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp<block_iq3_s,   16, dequantize_iq3_s>;
+template [[host_name("kernel_mul_mv_id_grp_iq3_xxs")]] kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp<block_iq3_xxs, 16, dequantize_iq3_xxs>;
+template [[host_name("kernel_mul_mv_id_grp_iq2_xxs")]] kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp<block_iq2_xxs, 16, dequantize_iq2_xxs>;
+template [[host_name("kernel_mul_mv_id_grp_iq2_xs")]]  kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp<block_iq2_xs,  16, dequantize_iq2_xs>;
+template [[host_name("kernel_mul_mv_id_grp_iq2_s")]]   kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp<block_iq2_s,   16, dequantize_iq2_s>;
+template [[host_name("kernel_mul_mv_id_grp_q2_0")]]    kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp<block_q2_0,    4,  dequantize_q2_0>;

@@ -288,7 +288,18 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
-    ggml_metal_prof_dispatch_set_op(ggml_op_desc(node));
+    {
+        // profiling key: op, src0 type, node name without the layer suffix
+        static thread_local char key[96];
+        char nm[48];
+        snprintf(nm, sizeof(nm), "%s", node->name);
+        for (int k = (int) strlen(nm) - 1; k > 0; --k) {
+            if (nm[k] == '-') { nm[k] = 0; break; }
+            if (nm[k] < '0' || nm[k] > '9') break;
+        }
+        snprintf(key, sizeof(key), "%s.%s.%s", ggml_op_desc(node), node->src[0] ? ggml_type_name(node->src[0]->type) : "-", nm);
+        ggml_metal_prof_dispatch_set_op(key);
+    }
 
     int n_fuse = 1;
 
@@ -2945,6 +2956,24 @@ static bool ggml_metal_moe_dedup() {
     return v;
 }
 
+// grouped MoE matvec for a few tokens (GGML_METAL_MOE_GRP=1)
+static bool ggml_metal_moe_grp_ok(const ggml_tensor * op, int64_t ne20, int64_t ne21) {
+    static const bool en = getenv("GGML_METAL_MOE_GRP") != nullptr && atoi(getenv("GGML_METAL_MOE_GRP")) != 0;
+    if (!en || ne21 > 8 || ne20*ne21 > 96) {
+        return false;
+    }
+    if (op->src[1]->type != GGML_TYPE_F32 || op->src[0]->ne[0] % 16 != 0) {
+        return false;
+    }
+    switch (op->src[0]->type) {
+        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_Q2_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3111,6 +3140,42 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne21 + 31)/32, (ne01 + 63)/64, ne02, 128, 1, 1);
         }
+    } else if (ggml_metal_moe_grp_ok(op, ne20, ne21)) {
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_grp(lib, op->src[0]->type);
+
+        ggml_metal_kargs_mul_mv_id args = {
+            /*.nei0 =*/ ne20,
+            /*.nei1 =*/ ne21,
+            /*.nbi1 =*/ nb21,
+            /*.ne00 =*/ ne00,
+            /*.ne01 =*/ ne01,
+            /*.ne02 =*/ ne02,
+            /*.nb00 =*/ nb00,
+            /*.nb01 =*/ nb01,
+            /*.nb02 =*/ nb02,
+            /*.ne10 =*/ ne10,
+            /*.ne11 =*/ ne11,
+            /*.ne12 =*/ ne12,
+            /*.ne13 =*/ ne13,
+            /*.nb10 =*/ nb10,
+            /*.nb11 =*/ nb11,
+            /*.nb12 =*/ nb12,
+            /*.ne0  =*/ ne0,
+            /*.ne1  =*/ ne1,
+            /*.nb1  =*/ nb1,
+            /*.nr0  =*/ 0,
+            /*.dedup =*/ 0,
+        };
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
+        ggml_metal_encoder_set_buffer  (enc, bid_src2, 4);
+
+        const int rows_per_tg = 4*2;
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + rows_per_tg - 1)/rows_per_tg, 1, ne20*ne21, 32, 2, 1);
     } else {
         if (ggml_metal_prof_ids_enabled() && ne21 > 1) {
             static const ggml_tensor * last_ids = nullptr;

@@ -890,7 +890,7 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
 }
 
 #define PROF_DISP_MAX 512
-static struct { char op[48]; int tpt; uint64_t n, tgs; } g_disp[PROF_DISP_MAX];
+static struct { char op[96]; int tpt; uint64_t n, tgs; } g_disp[PROF_DISP_MAX];
 static int g_disp_n = 0;
 static const char * g_disp_op = "?";
 static uint64_t g_disp_graphs = 0;
@@ -900,7 +900,7 @@ static void ggml_metal_prof_dispatch_report(void) {
     fprintf(stderr, "prof-dispatch: per graph (graphs=%llu)\n", (unsigned long long) g_disp_graphs);
     for (int i = 0; i < g_disp_n; ++i) {
         const double g = g_disp_graphs ? (double) g_disp_graphs : 1.0;
-        fprintf(stderr, "prof-dispatch: %-24s tpt=%5d dispatches=%8.1f threadgroups=%10.1f avg_tg=%8.1f\n",
+        fprintf(stderr, "prof-dispatch: %-48s tpt=%5d dispatches=%8.1f threadgroups=%10.1f avg_tg=%8.1f\n",
                 g_disp[i].op, g_disp[i].tpt, g_disp[i].n/g, g_disp[i].tgs/g, (double) g_disp[i].tgs/g_disp[i].n);
     }
 }
