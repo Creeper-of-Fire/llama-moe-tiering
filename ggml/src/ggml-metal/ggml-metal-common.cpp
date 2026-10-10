@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -45,7 +46,9 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne21 >= 32;
+    // GGML_METAL_MM_ID_MIN: smallest token count that uses the tiled mat-mat MoE kernel (default 32)
+    static const int64_t ne21_min = getenv("GGML_METAL_MM_ID_MIN") ? atoll(getenv("GGML_METAL_MM_ID_MIN")) : 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne21 >= ne21_min;
 }
 
 // the most src1 rows of the few-row MMA kernels
