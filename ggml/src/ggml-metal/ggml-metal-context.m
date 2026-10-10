@@ -288,6 +288,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
         ctx->cmd_buf_last = nil;
     }
 
+    if (ggml_metal_prof_ids_enabled()) {
+        ggml_metal_prof_ids_flush(ctx->dev);
+    }
+
     // check status of all command buffers
     {
         const int n_cb = ctx->n_cb;

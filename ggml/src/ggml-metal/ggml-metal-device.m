@@ -1975,6 +1975,76 @@ struct ggml_metal_buffer_id ggml_metal_device_get_sync_buffer(ggml_metal_device_
     return res;
 }
 
+static struct { int off, n_tok, n_used; } g_prof_ids[2048];
+static int      g_prof_ids_n   = 0;
+static int      g_prof_ids_top = 0;
+static uint64_t g_prof_pairs[33], g_prof_unique[33], g_prof_calls[33];
+static uint64_t g_prof_hist[33][41];
+
+static void ggml_metal_prof_ids_report(void) {
+    for (int t = 2; t <= 32; ++t) {
+        if (!g_prof_calls[t]) {
+            continue;
+        }
+        fprintf(stderr, "prof-ids: n_tok=%d calls=%llu pairs=%llu unique=%llu -> expert reads %.1f%% of pairs\n",
+                t, (unsigned long long) g_prof_calls[t], (unsigned long long) g_prof_pairs[t],
+                (unsigned long long) g_prof_unique[t], 100.0*g_prof_unique[t]/g_prof_pairs[t]);
+        if (t == 4) {
+            fprintf(stderr, "prof-ids: n_tok=4 histogram of distinct experts per layer:");
+            for (int u = 10; u <= 40; ++u) {
+                if (g_prof_hist[t][u]) fprintf(stderr, " %d:%llu", u, (unsigned long long) g_prof_hist[t][u]);
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
+bool ggml_metal_prof_ids_enabled(void) {
+    static int en = -1;
+    if (en < 0) {
+        en = getenv("GGML_METAL_PROF_IDS") != NULL;
+        if (en) {
+            atexit(ggml_metal_prof_ids_report);
+        }
+    }
+    return en;
+}
+
+int ggml_metal_prof_ids_alloc(int n_tok, int n_used) {
+    if (g_prof_ids_n >= 2048 || g_prof_ids_top + n_tok*n_used > GGML_METAL_PROF_IDS_MAX) {
+        return -1;
+    }
+    const int off = g_prof_ids_top;
+    g_prof_ids[g_prof_ids_n].off    = off;
+    g_prof_ids[g_prof_ids_n].n_tok  = n_tok;
+    g_prof_ids[g_prof_ids_n].n_used = n_used;
+    g_prof_ids_n++;
+    g_prof_ids_top += n_tok*n_used;
+    return off;
+}
+
+void ggml_metal_prof_ids_flush(ggml_metal_device_t dev) {
+    const int32_t * snap = (const int32_t *) ((const char *) dev->sync_buf.contents + GGML_METAL_PROF_IDS_OFFS);
+    for (int i = 0; i < g_prof_ids_n; ++i) {
+        const int n_tok = g_prof_ids[i].n_tok, n_used = g_prof_ids[i].n_used;
+        const int32_t * ids = snap + g_prof_ids[i].off;
+        int seen[64]; int n_seen = 0;
+        for (int k = 0; k < n_tok*n_used; ++k) {
+            bool found = false;
+            for (int j = 0; j < n_seen; ++j) { if (seen[j] == ids[k]) { found = true; break; } }
+            if (!found && n_seen < 64) seen[n_seen++] = ids[k];
+        }
+        if (n_tok <= 32) {
+            g_prof_calls[n_tok]++;
+            g_prof_pairs[n_tok]  += n_tok*n_used;
+            g_prof_unique[n_tok] += n_seen;
+            if (n_seen <= 40) g_prof_hist[n_tok][n_seen]++;
+        }
+    }
+    g_prof_ids_n = 0;
+    g_prof_ids_top = 0;
+}
+
 uint32_t ggml_metal_device_get_sync_error(ggml_metal_device_t dev) {
     if (!dev->sync_buf) {
         return 0;

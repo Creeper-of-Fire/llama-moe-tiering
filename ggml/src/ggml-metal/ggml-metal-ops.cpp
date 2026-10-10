@@ -3054,6 +3054,24 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne21 + 31)/32, (ne01 + 63)/64, ne02, 128, 1, 1);
         }
     } else {
+        if (ggml_metal_prof_ids_enabled() && ne21 > 1) {
+            static const ggml_tensor * last_ids = nullptr;
+            if (op->src[2] != last_ids) {
+                last_ids = op->src[2];
+                const int off = ggml_metal_prof_ids_alloc((int) ne21, (int) ne20);
+                if (off >= 0) {
+                    ggml_metal_buffer_id snap = ggml_metal_device_get_sync_buffer(ctx->dev);
+                    snap.offs += GGML_METAL_PROF_IDS_OFFS;
+                    int32_t a[4] = { (int32_t) ne20, (int32_t) ne21, (int32_t) (nb21/sizeof(int32_t)), off };
+                    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_prof_ids(lib));
+                    ggml_metal_encoder_set_bytes   (enc, a, sizeof(a), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+                    ggml_metal_encoder_set_buffer  (enc, snap, 2);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 64, 1, 1);
+                }
+            }
+        }
+
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
 
         const int nr0 = pipeline.nr0;

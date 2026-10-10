@@ -949,6 +949,17 @@ kernel void kernel_hc_mix_bf16(
 
 #endif
 
+// profiling: copy the [n_used, n_tok] expert ids of a MUL_MAT_ID into a snapshot area
+kernel void kernel_prof_ids(
+        constant int4 & a,            // n_used, n_tok, row stride in int32, snapshot offset in int32
+        device const int32_t * ids,
+        device       int32_t * snap,
+        ushort tid [[thread_index_in_threadgroup]]) {
+    for (int k = tid; k < a.x*a.y; k += 64) {
+        snap[a.w + k] = ids[(k / a.x)*a.z + (k % a.x)];
+    }
+}
+
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
