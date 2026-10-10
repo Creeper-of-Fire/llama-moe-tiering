@@ -850,7 +850,8 @@ static bool ggml_metal_fusion_check_hc_mix(
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(mode);
 
-    static const bool disabled = getenv("GGML_METAL_HC_MIX_DISABLE") != nullptr;
+    // opt-in until it beats the unfused kernels (GGML_METAL_HC_MIX=1)
+    static const bool disabled = getenv("GGML_METAL_HC_MIX") == nullptr || getenv("GGML_METAL_HC_MIX_DISABLE") != nullptr;
     if (disabled) {
         return false;
     }
