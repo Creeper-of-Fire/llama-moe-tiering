@@ -263,10 +263,28 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
     return ctx->name;
 }
 
+// Wait for a command buffer by polling its status instead of blocking.
+// On Apple silicon a fully idle CPU lets the SoC drop the fabric/memory clocks, which costs the GPU
+// ~10% of its decode speed (23.4 -> 21.1 ms/token on M4 Max). A polling core keeps them up.
+// GGML_METAL_SPIN_WAIT=0 restores the blocking wait.
+static void ggml_metal_wait_cmd_buf(id<MTLCommandBuffer> cmd_buf) {
+    static int spin = -1;
+    if (spin < 0) {
+        const char * env = getenv("GGML_METAL_SPIN_WAIT");
+        spin = env == NULL || atoi(env) != 0;
+    }
+    if (spin) {
+        while ([cmd_buf status] < MTLCommandBufferStatusCompleted) {
+            // busy poll
+        }
+    }
+    [cmd_buf waitUntilCompleted];
+}
+
 void ggml_metal_synchronize(ggml_metal_t ctx) {
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
-        [ctx->cmd_buf_last waitUntilCompleted];
+        ggml_metal_wait_cmd_buf(ctx->cmd_buf_last);
         ctx->cmd_buf_last = nil;
     }
 
