@@ -12,6 +12,8 @@
 
 #include <cassert>
 #include <string>
+#include <unordered_map>
+#include <vector>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -151,6 +153,48 @@ ggml_metal_op_t ggml_metal_op_init(
 
 void ggml_metal_op_free(ggml_metal_op_t ctx) {
     delete ctx;
+}
+
+// profiling (GGML_METAL_PROF_DEPTH): longest data-flow chain of compute nodes in the graph,
+// i.e. the fewest barrier-separated stages any schedule could reach (memory reuse hazards ignored)
+extern "C" void ggml_metal_graph_depth_report(const ggml_cgraph * gf) {
+    static std::vector<int> seen;
+    for (int n : seen) {
+        if (n == gf->n_nodes) {
+            return;
+        }
+    }
+    seen.push_back(gf->n_nodes);
+
+    std::unordered_map<const ggml_tensor *, int> lvl;
+    int depth = 0, n_compute = 0;
+    std::vector<int> width;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_tensor * t = gf->nodes[i];
+        int l = 0;
+        for (int s2 = 0; s2 < GGML_MAX_SRC; ++s2) {
+            if (t->src[s2]) {
+                auto it = lvl.find(t->src[s2]);
+                if (it != lvl.end()) l = std::max(l, it->second);
+            }
+        }
+        if (t->view_src) {
+            auto it = lvl.find(t->view_src);
+            if (it != lvl.end()) l = std::max(l, it->second);
+        }
+        if (!ggml_op_is_empty(t->op) && !ggml_is_empty(t)) {
+            l += 1;
+            n_compute++;
+            if ((int) width.size() <= l) width.resize(l + 1, 0);
+            width[l]++;
+        }
+        lvl[t] = l;
+        depth = std::max(depth, l);
+    }
+    int w1 = 0;
+    for (int w : width) w1 += w == 1;
+    fprintf(stderr, "graph-depth: nodes=%d compute=%d data-flow depth=%d (levels with a single node: %d)\n",
+            gf->n_nodes, n_compute, depth, w1);
 }
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
