@@ -1843,7 +1843,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dctl.t_prev_us > 0 && dctl.last_depth > 0) {
                 const float ms = (now - dctl.t_prev_us)/1000.0f;
                 float & td = dctl.t[dctl.last_depth];
-                if (ms < 1000.0f) {   // ignore gaps between requests
+                // a round is verify + drafts (< ~100 ms); longer gaps include prompt processing or idle time
+                const float prior = dctl.T(dctl.last_depth);
+                if (ms < 2.0f*prior && ms < 150.0f) {
                     td = td > 0.0f ? 0.8f*td + 0.2f*ms : ms;
                 }
             }
