@@ -358,6 +358,8 @@ bool ggml_metal_prof_ids_enabled(void);
 int  ggml_metal_prof_ids_alloc(int n_tok, int n_used); // returns int32 offset into the snapshot area, -1 if full
 void ggml_metal_prof_ids_flush(ggml_metal_device_t dev);
 uint32_t                    ggml_metal_device_get_sync_error (ggml_metal_device_t dev);
+void ggml_metal_prof_dispatch_set_op(const char * op);
+void ggml_metal_prof_dispatch_graph(void);
 
 struct ggml_metal_fusion_info;
 

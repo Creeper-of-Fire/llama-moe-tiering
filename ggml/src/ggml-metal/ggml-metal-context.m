@@ -539,6 +539,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     if (getenv("GGML_METAL_PROF_DEPTH")) {
         ggml_metal_graph_depth_report(gf);
     }
+    ggml_metal_prof_dispatch_graph();
 
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);

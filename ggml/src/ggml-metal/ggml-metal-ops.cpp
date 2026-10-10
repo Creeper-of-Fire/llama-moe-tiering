@@ -288,6 +288,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
+    ggml_metal_prof_dispatch_set_op(ggml_op_desc(node));
+
     int n_fuse = 1;
 
     // check if the current node can run concurrently with other nodes before it
