@@ -757,6 +757,59 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
+// hyper-connection post weights: post = s1*sigmoid(s0*inject + b0) + b1, consumed only by
+// DSV4_HC_POST. the gate is evaluated per token by the 4 lanes that load the post weights.
+static bool ggml_metal_fusion_check_hc_post_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * s0   = nodes[0];
+    const ggml_tensor * sig  = nodes[1];
+    const ggml_tensor * s1   = nodes[2];
+    const ggml_tensor * post = nodes[3];
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+
+    if (sig->src[0] != s0 || s1->src[0] != sig || post->src[2] != s1 || post->src[3] != nullptr) {
+        return false;
+    }
+
+    // x and residual must come from outside the gate chain
+    for (int s = 0; s < 2; ++s) {
+        if (post->src[s] == s0 || post->src[s] == sig || post->src[s] == s1) {
+            return false;
+        }
+    }
+
+    const ggml_tensor * inject = s0->src[0];
+
+    if (inject->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 ||
+        sig->type    != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (!ggml_are_same_shape(inject, s1) || inject->ne[0] != 4 || inject->ne[2] != 1 || inject->ne[3] != 1) {
+        return false;
+    }
+
+    if (post->src[1]->ne[1] != 4) {
+        return false;
+    }
+
+    // the gate intermediates must not be used outside the pattern
+    const int out = node_idxs[idx + 3];
+    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 4, fusion->ops.data(), &out, 1);
+}
+
+static const std::vector<ggml_op> ops_hc_post_gate = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,       ops_norm_mul,               {},     false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD,   ops_norm_mul_add,           {},     false, ggml_metal_fusion_check_norm },
@@ -785,6 +838,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_8,           {},     true,  ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_SSM_CONV_SILU,  ops_ssm_conv_silu,          {},     false, ggml_metal_fusion_check_ssm_conv_silu },
     { GGML_METAL_FUSION_MUL_MAT_ADD,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mat_add },
+    { GGML_METAL_FUSION_HC_POST_GATE,   ops_hc_post_gate,           {},     true,  ggml_metal_fusion_check_hc_post_gate },
 };
 
 // ---- alloc deps -----------------------------------------------------------

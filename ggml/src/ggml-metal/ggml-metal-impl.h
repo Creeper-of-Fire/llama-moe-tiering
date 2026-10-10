@@ -1340,6 +1340,11 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  post_gate;  // post = s_out*sigmoid(s_in*post + b_in) + b_out (nocomb only)
+    float    post_s_in;
+    float    post_b_in;
+    float    post_s_out;
+    float    post_b_out;
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {

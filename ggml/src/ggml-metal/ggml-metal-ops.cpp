@@ -814,8 +814,67 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    const ggml_tensor * s0     = ctx->node(idx);
+    const ggml_tensor * s1     = ctx->node(idx + 2);
+    const ggml_tensor * op     = ctx->node(idx + n_fuse - 1);
+    const ggml_tensor * inject = s0->src[0];
+    const ggml_tensor * x        = op->src[0];
+    const ggml_tensor * residual = op->src[1];
+
+    GGML_ASSERT(op->op == GGML_OP_DSV4_HC_POST && op->src[3] == nullptr);
+
+    ggml_metal_encoder_t enc = ctx->enc;
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_dsv4_hc(ctx->lib, op));
+
+    ggml_metal_kargs_dsv4_hc_post args = {
+        /*.n_embd   =*/ (int32_t) x->ne[0],
+        /*.n_tokens =*/ (int32_t) x->ne[1],
+        /*.nb_x0    =*/ x->nb[0],
+        /*.nb_x1    =*/ x->nb[1],
+        /*.nb_r0    =*/ residual->nb[0],
+        /*.nb_r1    =*/ residual->nb[1],
+        /*.nb_r2    =*/ residual->nb[2],
+        /*.nb_p0    =*/ inject->nb[0],
+        /*.nb_p1    =*/ inject->nb[1],
+        /*.nb_c0    =*/ 0,
+        /*.nb_c1    =*/ 0,
+        /*.nb_c2    =*/ 0,
+        /*.nb_d0    =*/ op->nb[0],
+        /*.nb_d1    =*/ op->nb[1],
+        /*.nb_d2    =*/ op->nb[2],
+        /*.post_gate  =*/ 1,
+        /*.post_s_in  =*/ ggml_get_op_params_f32(s0, 0),
+        /*.post_b_in  =*/ ggml_get_op_params_f32(s0, 1),
+        /*.post_s_out =*/ ggml_get_op_params_f32(s1, 0),
+        /*.post_b_out =*/ ggml_get_op_params_f32(s1, 1),
+    };
+
+    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),        1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(residual), 2);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(inject),   3);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),       4);
+
+    const int n_tiles = (args.n_embd + 31)/32;
+    const int nsg = std::min(4, n_tiles);
+    ggml_metal_encoder_dispatch_threadgroups(
+            enc, (n_tiles + nsg - 1)/nsg, args.n_tokens, 1, 32, nsg, 1);
+
+    return n_fuse;
+}
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (op->op == GGML_OP_SCALE && ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_GATE) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_hc_post_gate(ctx, idx, n);
+        }
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -1534,6 +1593,11 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                     /*.nb_d0    =*/ op->nb[0],
                     /*.nb_d1    =*/ op->nb[1],
                     /*.nb_d2    =*/ op->nb[2],
+                    /*.post_gate  =*/ 0,
+                    /*.post_s_in  =*/ 0.0f,
+                    /*.post_b_in  =*/ 0.0f,
+                    /*.post_s_out =*/ 0.0f,
+                    /*.post_b_out =*/ 0.0f,
                 };
 
                 ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
