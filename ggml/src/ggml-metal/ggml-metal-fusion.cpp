@@ -871,7 +871,7 @@ static bool ggml_metal_fusion_check_hc_mix(
     if (x->type != GGML_TYPE_F32 || hc != 4 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(x)) {
         return false;
     }
-    if (n_embd % 512 != 0) {
+    if (n_embd % 512 != 0 || n_embd > 8192) {
         return false;
     }
 

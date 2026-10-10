@@ -4484,7 +4484,9 @@ static int ggml_metal_op_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
     const ggml_tensor * x  = norm->src[0];
     const ggml_tensor * wn = mul->src[0] == norm ? mul->src[1] : mul->src[0];
 
-    static const int n_tg = getenv("GGML_METAL_HC_MIX_TG") ? atoi(getenv("GGML_METAL_HC_MIX_TG")) : 80;
+    static const int n_tg_env = getenv("GGML_METAL_HC_MIX_TG") ? atoi(getenv("GGML_METAL_HC_MIX_TG")) : 0;
+    const int n_items = (int) ((down->src[0]->ne[1] + 4)/4)*8;
+    const int n_tg = std::max(n_tg_env, (n_items + 7)/8);
     static uint32_t slot = 0;
 
     float eps;
@@ -4534,7 +4536,7 @@ static int ggml_metal_op_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pre),          7);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_device_get_sync_buffer(ctx->dev), 8);
 
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(args.n_lo*sizeof(float), 16), 0);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, std::max<size_t>(args.n_lo, x->ne[0])*sizeof(float), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc, n_tg, 1, 1, 32*8, 1, 1);
 
     return n_fuse;
