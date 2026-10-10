@@ -618,6 +618,7 @@ typedef struct {
     int32_t  ne1;
     uint64_t nb1;
     int32_t  nr0;
+    int32_t  dedup;   // multi-token: one threadgroup per distinct expert
 } ggml_metal_kargs_mul_mv_id;
 
 // NORM

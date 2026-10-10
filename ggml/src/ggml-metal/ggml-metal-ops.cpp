@@ -2887,6 +2887,12 @@ size_t ggml_metal_op_mul_mat_id_extra_amax(const ggml_tensor * op) {
     return 8 + N_MM_NPART_AMAX*sizeof(float);
 }
 
+// GGML_METAL_MOE_DEDUP=0 disables reading each selected expert once per batch
+static bool ggml_metal_moe_dedup() {
+    static const bool v = getenv("GGML_METAL_MOE_DEDUP") == nullptr || atoi(getenv("GGML_METAL_MOE_DEDUP")) != 0;
+    return v;
+}
+
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3101,6 +3107,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             /*.ne1  =*/ ne1,
             /*.nb1  =*/ nb1,
             /*.nr0  =*/ nr0,
+            /*.dedup =*/ (ne21 > 1 && ne20*ne21 <= 64 && ggml_metal_moe_dedup()) ? 1 : 0,
         };
 
         if (ggml_is_quantized(op->src[0]->type)) {
