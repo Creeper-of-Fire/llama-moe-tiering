@@ -676,6 +676,169 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
+#if defined(GGML_METAL_HAS_BF16) && __METAL_VERSION__ >= 320
+
+#define HC_MIX_NSG 8
+
+// grid-wide barrier for a dispatch whose threadgroups are all resident.
+// data written before it by any threadgroup is visible after it (coherent(device) + device fences)
+static inline void hc_grid_sync(device atomic_uint * arrive, uint target, ushort tid, device atomic_uint * err) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0) {
+        atomic_fetch_add_explicit(arrive, 1u, memory_order_relaxed);
+        uint spins = 0;
+        while (atomic_load_explicit(arrive, memory_order_relaxed) < target) {
+            if (++spins > (1u << 24)) {
+                atomic_store_explicit(err, 1u, memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+}
+
+// decode hyper-connection mix, hc = 4, one token:
+//   xn  = rms_norm(x)*w_norm                       (per stream)
+//   inj = W_inject xn,  lo = silu(s_in*(W_down xn) + b_in)
+//   mixed[i] = pre_scale * sum_c xn[i,c]*sigmoid((W_up lo)[c*n_embd + i])
+kernel void kernel_hc_mix_bf16(
+        constant ggml_metal_kargs_hc_mix & args,
+        device const char * x,
+        device const char * wn,
+        device const char * wd,
+        device const char * wi,
+        device const char * wu,
+        device       char * inj,
+        device       char * mixed,
+        device coherent(device) char * sync,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int hc = 4;
+
+    device atomic_uint * arrive = (device atomic_uint *) sync + 2*args.slot;
+    device atomic_uint * exitc  = (device atomic_uint *) sync + 2*args.slot + 1;
+    device atomic_uint * err    = (device atomic_uint *) sync + 2*256;
+    device coherent(device) float * act = (device coherent(device) float *) (sync + 4096);
+    device coherent(device) float * rr  = act + 1024;
+
+    const int n_embd = args.n_embd;
+    const int n_lo   = args.n_lo;
+    const int g      = tgpig*HC_MIX_NSG + sgitg;
+    const int n_sg   = args.n_tg*HC_MIX_NSG;
+
+    // ---- phase 1: one simdgroup per row of [W_down; W_inject]
+    if ((args.phases & 1) && g < n_lo + hc) {
+        device const bfloat * w = g < n_lo
+            ? (device const bfloat *) (wd + g*args.nb_down1)
+            : (device const bfloat *) (wi + (g - n_lo)*args.nb_inj1);
+
+        float acc[hc];
+        float sq[hc];
+        FOR_UNROLL (int c = 0; c < hc; ++c) {
+            device const float  * xs = (device const float  *) (x  + c*args.nb_x1);
+            device const float  * ws = (device const float  *) (wn + c*args.nb_wn1);
+            device const bfloat * wr = w + c*n_embd;
+            float a = 0.0f;
+            float q = 0.0f;
+            for (int i = tiisg*8; i < n_embd; i += 32*8) {
+                const float4 x0 = *(device const float4 *) (xs + i);
+                const float4 x1 = *(device const float4 *) (xs + i + 4);
+                const float4 n0 = *(device const float4 *) (ws + i);
+                const float4 n1 = *(device const float4 *) (ws + i + 4);
+                const float4 b0 = float4(*(device const bfloat4 *) (wr + i));
+                const float4 b1 = float4(*(device const bfloat4 *) (wr + i + 4));
+                a += dot(b0, x0*n0) + dot(b1, x1*n1);
+                q += dot(x0, x0) + dot(x1, x1);
+            }
+            acc[c] = simd_sum(a);
+            sq[c]  = simd_sum(q);
+        }
+
+        float r[hc];
+        float v = 0.0f;
+        FOR_UNROLL (int c = 0; c < hc; ++c) {
+            const float mean = sq[c]/n_embd;
+            r[c] = 1.0f/sqrt(mean + args.eps);
+            v += acc[c]*r[c];
+        }
+
+        if (tiisg == 0) {
+            if (g < n_lo) {
+                const float t = args.s_in*v + args.b_in;
+                act[g] = t / (1 + exp(-t));
+            } else {
+                *(device float *) (inj + (g - n_lo)*args.nb_inj_d0) = v;
+            }
+            if (g == 0) {
+                FOR_UNROLL (int c = 0; c < hc; ++c) {
+                    rr[c] = r[c];
+                }
+            }
+        }
+    }
+
+    hc_grid_sync(arrive, (uint) args.n_tg, tid, err);
+
+    // ---- phase 2: rows i, i+n_embd, i+2n_embd, i+3n_embd of W_up per output, 8 lanes per row
+    for (int k = tid; k < n_lo; k += 32*HC_MIX_NSG) {
+        shmem[k] = act[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float r[hc];
+    FOR_UNROLL (int c = 0; c < hc; ++c) {
+        r[c] = rr[c];
+    }
+
+    const int c    = tiisg/8;
+    const int part = tiisg%8;
+    const int per  = n_lo/8;
+
+    for (int i = g; (args.phases & 2) && i < n_embd; i += n_sg) {
+        device const bfloat * wrow = (device const bfloat *) (wu + (c*n_embd + i)*args.nb_up1) + part*per;
+        threadgroup const float * a = shmem + part*per;
+        float s = 0.0f;
+        for (int e = 0; e < per; e += 8) {
+            const float4 b0 = float4(*(device const bfloat4 *) (wrow + e));
+            const float4 b1 = float4(*(device const bfloat4 *) (wrow + e + 4));
+            s += dot(b0, *(threadgroup const float4 *) (a + e)) + dot(b1, *(threadgroup const float4 *) (a + e + 4));
+        }
+        s += simd_shuffle_xor(s, 1);
+        s += simd_shuffle_xor(s, 2);
+        s += simd_shuffle_xor(s, 4);
+
+        const float xv  = *(device const float *) (x  + c*args.nb_x1  + i*sizeof(float));
+        const float wv  = *(device const float *) (wn + c*args.nb_wn1 + i*sizeof(float));
+        const float xn  = (xv*r[c])*wv;
+        const float gt  = 1.0f/(1.0f + exp(-s));
+
+        float result = 0.0f;
+        FOR_UNROLL (int cc = 0; cc < hc; ++cc) {
+            result = fma(simd_shuffle(xn, cc*8), simd_shuffle(gt, cc*8), result);
+        }
+        if (tiisg == 0) {
+            *(device float *) (mixed + i*args.nb_mix_d0) = args.pre_scale*result;
+        }
+    }
+
+    // last threadgroup out resets the counter pair for the next dispatch on this slot
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0) {
+        const uint old = atomic_fetch_add_explicit(exitc, 1u, memory_order_relaxed);
+        if (old == (uint) args.n_tg - 1) {
+            atomic_store_explicit(arrive, 0u, memory_order_relaxed);
+            atomic_store_explicit(exitc,  0u, memory_order_relaxed);
+        }
+    }
+}
+
+#endif
+
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,

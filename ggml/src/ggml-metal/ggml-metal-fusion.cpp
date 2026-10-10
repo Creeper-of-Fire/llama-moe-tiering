@@ -808,6 +808,142 @@ static bool ggml_metal_fusion_check_hc_post_gate(
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 4, fusion->ops.data(), &out, 1);
 }
 
+static const ggml_tensor * ggml_metal_fusion_view_root(const ggml_tensor * t) {
+    while (t && t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// every use of node t_idx (directly, or through empty view nodes) is by a node at index <= hi
+static bool ggml_metal_fusion_used_only_until(const ggml_cgraph * gf, int t_idx, int hi, int depth) {
+    const ggml_tensor * t = gf->nodes[t_idx];
+    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+    int uses = 0;
+    for (int k = t_idx + 1; k <= hi; ++k) {
+        const ggml_tensor * n = gf->nodes[k];
+        bool refs = false;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (n->src[s] == t) {
+                uses++;
+                refs = true;
+            }
+        }
+        if (refs && ggml_op_is_empty(n->op)) {
+            if (depth >= 4 || !ggml_metal_fusion_used_only_until(gf, k, hi, depth + 1)) {
+                return false;
+            }
+        }
+    }
+    return uses == ggml_node_get_use_count(gf, t_idx);
+}
+
+// decode hyper-connection mix, see kernel_hc_mix_bf16
+static bool ggml_metal_fusion_check_hc_mix(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    static const bool disabled = getenv("GGML_METAL_HC_MIX_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const ggml_tensor * norm = nodes[0];
+    const ggml_tensor * mul  = nodes[1];
+    const ggml_tensor * inj  = nodes[2];
+    const ggml_tensor * down = nodes[3];
+    const ggml_tensor * sc   = nodes[4];
+    const ggml_tensor * act  = nodes[5];
+    const ggml_tensor * up   = nodes[6];
+    const ggml_tensor * pre  = nodes[7];
+
+    const ggml_tensor * x = norm->src[0];
+    const int64_t n_embd = x->ne[0];
+    const int64_t hc     = x->ne[1];
+
+    if (x->type != GGML_TYPE_F32 || hc != 4 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(x)) {
+        return false;
+    }
+    if (n_embd % 256 != 0) {
+        return false;
+    }
+
+    // mul = norm * w_norm with w_norm [n_embd, hc]
+    const ggml_tensor * wn = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    if ((mul->src[0] != norm && mul->src[1] != norm) || wn->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(wn, x) || !ggml_is_contiguous(wn)) {
+        return false;
+    }
+
+    // projections read xn (a reshape of mul)
+    auto reads_xn = [&](const ggml_tensor * t) { return ggml_metal_fusion_view_root(t) == mul; };
+    if (!reads_xn(inj->src[1]) || !reads_xn(down->src[1]) || !reads_xn(pre->src[0])) {
+        return false;
+    }
+
+    const ggml_tensor * w_inj  = inj->src[0];
+    const ggml_tensor * w_down = down->src[0];
+    const ggml_tensor * w_up   = up->src[0];
+    const int64_t n_lo = w_down->ne[1];
+
+    if (w_inj->type != GGML_TYPE_BF16 || w_down->type != GGML_TYPE_BF16 || w_up->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (w_inj->ne[0] != n_embd*hc || w_inj->ne[1] != hc || w_down->ne[0] != n_embd*hc ||
+        w_up->ne[0] != n_lo || w_up->ne[1] != n_embd*hc) {
+        return false;
+    }
+    if (n_lo % 64 != 0 || n_lo > 1024) {
+        return false;
+    }
+    if (w_inj->nb[0] != 2 || w_down->nb[0] != 2 || w_up->nb[0] != 2) {
+        return false;
+    }
+
+    if (sc->op != GGML_OP_SCALE || sc->src[0] != down || ggml_get_unary_op(act) != GGML_UNARY_OP_SILU ||
+        act->src[0] != sc || up->src[1] != act) {
+        return false;
+    }
+
+    // gated hc_pre over [n_embd, hc] views of xn and the up projection
+    if (ggml_get_op_params_i32(pre, 1) == 0 || ggml_metal_fusion_view_root(pre->src[1]) != up ||
+        pre->src[0]->ne[0] != n_embd || pre->src[0]->ne[1] != hc || pre->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (inj->type != GGML_TYPE_F32 || inj->ne[1] != 1) {
+        return false;
+    }
+
+    // inject and mixed leave the pattern, everything else (also through reshape views) stays inside
+    GGML_UNUSED(fusion);
+    const int hi = node_idxs[idx + 7];
+    for (int j = 0; j < 8; ++j) {
+        const ggml_tensor * t = nodes[j];
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+        if (j == 2 || j == 7) {
+            continue;
+        }
+        if (!ggml_metal_fusion_used_only_until(gf, node_idxs[idx + j], hi, 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const std::vector<ggml_op> ops_hc_mix = {
+    GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT,
+    GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE,
+};
+
 static const std::vector<ggml_op> ops_hc_post_gate = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
@@ -839,6 +975,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU,  ops_ssm_conv_silu,          {},     false, ggml_metal_fusion_check_ssm_conv_silu },
     { GGML_METAL_FUSION_MUL_MAT_ADD,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mat_add },
     { GGML_METAL_FUSION_HC_POST_GATE,   ops_hc_post_gate,           {},     true,  ggml_metal_fusion_check_hc_post_gate },
+    { GGML_METAL_FUSION_HC_MIX,         ops_hc_mix,                 {2},    true,  ggml_metal_fusion_check_hc_mix },
 };
 
 // ---- alloc deps -----------------------------------------------------------

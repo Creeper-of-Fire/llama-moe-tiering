@@ -1348,6 +1348,25 @@ typedef struct {
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {
+    int32_t  n_embd;     // per stream
+    int32_t  n_lo;       // rows of the down projection
+    int32_t  n_tg;       // threadgroups in the grid (all resident)
+    uint32_t slot;       // grid-sync counter pair
+    uint64_t nb_x1;      // stream stride of x
+    uint64_t nb_wn1;     // stream stride of the norm weight
+    uint64_t nb_down1;
+    uint64_t nb_inj1;
+    uint64_t nb_up1;
+    uint64_t nb_inj_d0;  // inject output element stride
+    uint64_t nb_mix_d0;  // mixed output element stride
+    float    eps;
+    float    s_in;       // SCALE before silu
+    float    b_in;
+    float    pre_scale;  // DSV4_HC_PRE scale
+    int32_t  phases;     // profiling: bit0 phase 1, bit1 phase 2
+} ggml_metal_kargs_hc_mix;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;

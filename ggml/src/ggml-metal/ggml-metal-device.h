@@ -11,6 +11,14 @@ struct ggml_metal_buffer_id {
     size_t offs;
 };
 
+// device-owned buffer for grid-wide sync of persistent kernels:
+// uint32 [0, 2*GGML_METAL_SYNC_SLOTS) = (arrive, exit) counter pairs, [GGML_METAL_SYNC_ERR_IDX] = spin timeout flag,
+// float scratch from byte GGML_METAL_SYNC_SCRATCH_OFFS
+#define GGML_METAL_SYNC_SLOTS        256
+#define GGML_METAL_SYNC_ERR_IDX      (2*GGML_METAL_SYNC_SLOTS)
+#define GGML_METAL_SYNC_SCRATCH_OFFS 4096
+#define GGML_METAL_SYNC_BUF_SIZE     (64*1024)
+
 typedef struct ggml_metal_device * ggml_metal_device_t;
 
 //
@@ -127,6 +135,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri      
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_mix_bf16       (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
@@ -338,6 +347,9 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op);
 
 const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_device_t dev);
+
+struct ggml_metal_buffer_id ggml_metal_device_get_sync_buffer(ggml_metal_device_t dev);
+uint32_t                    ggml_metal_device_get_sync_error (ggml_metal_device_t dev);
 
 struct ggml_metal_fusion_info;
 

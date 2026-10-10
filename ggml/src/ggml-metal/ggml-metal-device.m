@@ -917,6 +917,9 @@ struct ggml_metal_device {
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
+
+    // grid-sync counters + scratch for persistent (single dispatch, multi phase) kernels
+    id<MTLBuffer> sync_buf;
 };
 
 //
@@ -1312,6 +1315,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
                 }
 
+                dev->sync_buf = [dev->mtl_device newBufferWithLength:GGML_METAL_SYNC_BUF_SIZE options:MTLResourceStorageModeShared];
+                memset(dev->sync_buf.contents, 0, GGML_METAL_SYNC_BUF_SIZE);
+
                 if (dev->props.use_residency_sets) {
                     dev->rsets = ggml_metal_rsets_init(dev);
                 } else {
@@ -1380,6 +1386,11 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
 
         ggml_metal_library_free(dev->library);
         dev->library = NULL;
+
+        if (dev->sync_buf) {
+            [dev->sync_buf release];
+            dev->sync_buf = nil;
+        }
 
         if (dev->mtl_queue) {
             [dev->mtl_queue release];
@@ -1957,6 +1968,18 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         default:
             return false;
     }
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_get_sync_buffer(ggml_metal_device_t dev) {
+    struct ggml_metal_buffer_id res = { (void *) dev->sync_buf, 0 };
+    return res;
+}
+
+uint32_t ggml_metal_device_get_sync_error(ggml_metal_device_t dev) {
+    if (!dev->sync_buf) {
+        return 0;
+    }
+    return ((volatile uint32_t *) dev->sync_buf.contents)[GGML_METAL_SYNC_ERR_IDX];
 }
 
 const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_device_t dev) {
