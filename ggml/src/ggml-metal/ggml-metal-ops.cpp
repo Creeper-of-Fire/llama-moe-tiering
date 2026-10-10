@@ -2931,9 +2931,10 @@ size_t ggml_metal_op_mul_mat_id_extra_amax(const ggml_tensor * op) {
     return 8 + N_MM_NPART_AMAX*sizeof(float);
 }
 
-// GGML_METAL_MOE_DEDUP=0 disables reading each selected expert once per batch
+// GGML_METAL_MOE_DEDUP=1: read each selected expert once per batch (opt-in: no speedup measured on M4 Max,
+// the expert kernels are not bandwidth bound)
 static bool ggml_metal_moe_dedup() {
-    static const bool v = getenv("GGML_METAL_MOE_DEDUP") == nullptr || atoi(getenv("GGML_METAL_MOE_DEDUP")) != 0;
+    static const bool v = getenv("GGML_METAL_MOE_DEDUP") != nullptr && atoi(getenv("GGML_METAL_MOE_DEDUP")) != 0;
     return v;
 }
 

@@ -3357,11 +3357,10 @@ kernel void kernel_mul_mv_id(
         /*.r3   =*/ 1,
     };
 
-    if (!args.dedup) {
-        match = 1ull << pz;
-    }
-    for (uint64_t m = match; m != 0; m &= m - 1) {
-        const int q  = ctz(m);
+    // without dedup: just this pair (pz may exceed 63, so it is not put into the mask)
+    const bool single = !args.dedup;
+    for (uint64_t m = single ? 1ull : match; m != 0; m &= m - 1) {
+        const int q  = single ? pz : (int) ctz(m);
         const int qt = q/args.nei0;
         const int qs = q%args.nei0;
 
