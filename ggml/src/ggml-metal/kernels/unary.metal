@@ -20,7 +20,10 @@ kernel void kernel_unary_impl(
     int i0;
 
     if (FC_CNT) {
-        i0 = tgpig.x;
+        i0 = tgpig.x*ntg.x + tpitg.x;
+        if (i0 >= args.ne0*args.ne1*args.ne2*args.ne3) {
+            return;
+        }
 
         src0_ptr = (device const T0 *) (src0);
         dst_ptr  = (device       T  *) (dst);

@@ -22,8 +22,12 @@ kernel void kernel_bin_fuse_impl(
 
     if (FC_RB) {
         // row broadcast
-        const uint i0 = tgpig.y*args.ne00 + tgpig.x;
-        const uint i1 = FC_CB ? tgpig.x%args.ne10 : tgpig.x;
+        const uint ix = tgpig.x*ntg.x + tpitg.x;
+        if (ix >= (uint) args.ne0) {
+            return;
+        }
+        const uint i0 = tgpig.y*args.ne00 + ix;
+        const uint i1 = FC_CB ? ix%args.ne10 : ix;
 
         device const T0 * src0_row = (device const T0 *) (src0);
         device       T  * dst_row  = (device       T  *) (dst);
