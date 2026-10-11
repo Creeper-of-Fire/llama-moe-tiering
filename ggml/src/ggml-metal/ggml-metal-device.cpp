@@ -559,6 +559,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_mt(ggml_meta
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_v3(ggml_metal_library_t lib, ggml_type type) {
+    char name[128];
+    snprintf(name, sizeof(name), "kernel_moe_v3_%s", ggml_type_name(type));
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grp(ggml_metal_library_t lib, ggml_type type) {
     char name[128];
     snprintf(name, sizeof(name), "kernel_mul_mv_id_grp_%s", ggml_type_name(type));

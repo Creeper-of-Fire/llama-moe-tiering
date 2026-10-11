@@ -2956,6 +2956,18 @@ static bool ggml_metal_moe_dedup() {
     return v;
 }
 
+// GGML_METAL_MOE_V3 (default on): few-token MoE kernels decoding with the half2 magic (kernel_moe_v3_*), tokens of one expert grouped
+static bool ggml_metal_moe_v3_ok(const ggml_tensor * op, int64_t ne21) {
+    static const bool en = getenv("GGML_METAL_MOE_V3") == nullptr || atoi(getenv("GGML_METAL_MOE_V3")) != 0;
+    if (!en || ne21 > 8 || op->src[1]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    switch (op->src[0]->type) {
+        case GGML_TYPE_Q2_0:    return op->src[0]->ne[0] % 64 == 0;
+        default: return false;
+    }
+}
+
 // few-token MoE matvec (kernel_moe_mt_*): rows per simdgroup, 0 = not available for this type
 static int ggml_metal_moe_mt_rows(const ggml_tensor * op, int64_t ne20, int64_t ne21) {
     static const bool en = getenv("GGML_METAL_MOE_MT") == nullptr || atoi(getenv("GGML_METAL_MOE_MT")) != 0;
@@ -3151,6 +3163,44 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne21 + 31)/32, (ne01 + 63)/64, ne02, 128, 1, 1);
+        }
+    } else if (ggml_metal_moe_v3_ok(op, ne21)) {
+        auto pipeline = ggml_metal_library_get_pipeline_moe_v3(lib, op->src[0]->type);
+
+        ggml_metal_kargs_mul_mv_id args = {
+            /*.nei0 =*/ ne20,
+            /*.nei1 =*/ ne21,
+            /*.nbi1 =*/ nb21,
+            /*.ne00 =*/ ne00,
+            /*.ne01 =*/ ne01,
+            /*.ne02 =*/ ne02,
+            /*.nb00 =*/ nb00,
+            /*.nb01 =*/ nb01,
+            /*.nb02 =*/ nb02,
+            /*.ne10 =*/ ne10,
+            /*.ne11 =*/ ne11,
+            /*.ne12 =*/ ne12,
+            /*.ne13 =*/ ne13,
+            /*.nb10 =*/ nb10,
+            /*.nb11 =*/ nb11,
+            /*.nb12 =*/ nb12,
+            /*.ne0  =*/ ne0,
+            /*.ne1  =*/ ne1,
+            /*.nb1  =*/ nb1,
+            /*.nr0  =*/ 0,
+            /*.dedup =*/ 0,
+        };
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
+        ggml_metal_encoder_set_buffer  (enc, bid_src2, 4);
+        if (op->src[0]->type == GGML_TYPE_Q2_0) {
+            const int moe3_nsg = 2, moe3_rs = 4;
+            const int rows_per_tg = moe3_nsg*4*moe3_rs; // MOE3_NSG*4*MOE3_RS
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + rows_per_tg - 1)/rows_per_tg, 1, ne20*ne21, 32, moe3_nsg, 1);
         }
     } else if (const int nr_mt = ggml_metal_moe_mt_rows(op, ne20, ne21)) {
         auto pipeline = ggml_metal_library_get_pipeline_moe_mt(lib, op->src[0]->type);

@@ -462,6 +462,9 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     }
 #if GGML_METAL_EMBED_LIBRARY
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
+    if (getenv("GGML_METAL_PROF_NOIDS")) {
+        [prep setObject:@"1" forKey:@"GGML_METAL_PROF_NOIDS"];
+    }
     if (getenv("GGML_METAL_PROF_NOTABLES")) {
         [prep setObject:@"1" forKey:@"GGML_METAL_PROF_NOTABLES"];
     }

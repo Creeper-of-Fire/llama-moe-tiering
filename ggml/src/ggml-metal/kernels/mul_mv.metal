@@ -1,4 +1,7 @@
 #include "common.h"
+#ifndef GGML_METAL_PROF_NOIDS
+#define GGML_METAL_PROF_NOIDS 0
+#endif
 #ifdef GGML_METAL_PROF_NOTABLES
 #define GGML_PROF_NVAL(n) 0
 #else
@@ -923,6 +926,8 @@ template [[host_name("kernel_mul_mv_ext_q2_K_f32_r1_2")]] kernel mul_mv_ext_q4x4
 template [[host_name("kernel_mul_mv_ext_q2_K_f32_r1_3")]] kernel mul_mv_ext_q4x4_f32_t kernel_mul_mv_ext_q4x4_f32_disp<3, block_q2_K, 256, dequantize_q2_K>;
 template [[host_name("kernel_mul_mv_ext_q2_K_f32_r1_4")]] kernel mul_mv_ext_q4x4_f32_t kernel_mul_mv_ext_q4x4_f32_disp<4, block_q2_K, 256, dequantize_q2_K>;
 template [[host_name("kernel_mul_mv_ext_q2_K_f32_r1_5")]] kernel mul_mv_ext_q4x4_f32_t kernel_mul_mv_ext_q4x4_f32_disp<5, block_q2_K, 256, dequantize_q2_K>;
+
+
 
 template [[host_name("kernel_mul_mv_ext_q3_K_f32_r1_2")]] kernel mul_mv_ext_q4x4_f32_t kernel_mul_mv_ext_q4x4_f32_disp<2, block_q3_K, 256, dequantize_q3_K>;
 template [[host_name("kernel_mul_mv_ext_q3_K_f32_r1_3")]] kernel mul_mv_ext_q4x4_f32_t kernel_mul_mv_ext_q4x4_f32_disp<3, block_q3_K, 256, dequantize_q3_K>;
@@ -3296,6 +3301,170 @@ void mmv_fn(
 
 typedef decltype(mmv_fn<kernel_mul_mv_t_t_disp<half, half, ggml_metal_kargs_mul_mv>>) mul_mv_disp_fn_t;
 
+
+
+// collect the pairs that selected expert i02; returns false when this threadgroup is not the owner (first pair)
+static inline bool moe2_group(constant ggml_metal_kargs_mul_mv_id & args, device const char * ids, int pz, int32_t i02,
+                              ushort tiisg, thread int * grp, thread int & ng) {
+    const int n_pairs = args.nei0*args.nei1;
+    ng = 0;
+    for (int base = 0; base < n_pairs; base += 32) {
+        const int p = base + tiisg;
+        const int32_t e = p < n_pairs ? ((device const int32_t *) (ids + (p/args.nei0)*args.nbi1))[p%args.nei0] : -1;
+        uint64_t m = (uint64_t) simd_ballot(e == i02);
+        m &= 0xffffffffull;
+        while (m != 0 && ng < 8) {
+            grp[ng++] = base + (int) ctz(m);
+            m &= m - 1;
+        }
+    }
+    return ng > 0 && grp[0] == pz;
+}
+
+#define MOE3_NSG  2
+#define MOE3_RS   4
+#define MOE3_PF 0
+#define MOE3_MAXT 1
+
+// q2_0: dot of the 16-weight chunk c (of 64-weight blocks) of one row with the prescaled activations
+//   yp[k] = y[k]/S[k], yp[8+k] = y[8+k]/S[k], S = {1,4,16,64,256,16,64,256}; returns sum(q*y) over the chunk
+static inline float moe3_q2_0_dotw(uint w, thread const float * yp) {
+    const uint w6 = w >> 6;
+    float s = 0.0f;
+    half2 h;
+    h = as_type<half2>((w  & 0x00030003u) | 0x64006400u) - half2(1024.0h); s = fma((float) h[0], yp[0], s); s = fma((float) h[1], yp[ 8], s);
+    h = as_type<half2>((w  & 0x000c000cu) | 0x64006400u) - half2(1024.0h); s = fma((float) h[0], yp[1], s); s = fma((float) h[1], yp[ 9], s);
+    h = as_type<half2>((w  & 0x00300030u) | 0x64006400u) - half2(1024.0h); s = fma((float) h[0], yp[2], s); s = fma((float) h[1], yp[10], s);
+    h = as_type<half2>((w  & 0x00c000c0u) | 0x64006400u) - half2(1024.0h); s = fma((float) h[0], yp[3], s); s = fma((float) h[1], yp[11], s);
+    h = as_type<half2>((w  & 0x03000300u) | 0x64006400u) - half2(1024.0h); s = fma((float) h[0], yp[4], s); s = fma((float) h[1], yp[12], s);
+    h = as_type<half2>((w6 & 0x00300030u) | 0x64006400u) - half2(1024.0h); s = fma((float) h[0], yp[5], s); s = fma((float) h[1], yp[13], s);
+    h = as_type<half2>((w6 & 0x00c000c0u) | 0x64006400u) - half2(1024.0h); s = fma((float) h[0], yp[6], s); s = fma((float) h[1], yp[14], s);
+    h = as_type<half2>((w6 & 0x03000300u) | 0x64006400u) - half2(1024.0h); s = fma((float) h[0], yp[7], s); s = fma((float) h[1], yp[15], s);
+    return s;
+}
+
+[[host_name("kernel_moe_v3_q2_0")]]
+kernel void kernel_moe_v3_q2_0(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int pz = tgpig.z;
+    const int32_t i02 = ((device const int32_t *) (ids + (pz/args.nei0)*args.nbi1))[pz%args.nei0];
+
+    int grp[8];
+    int ng = 0;
+    if (!moe2_group(args, ids, pz, i02, tiisg, grp, ng)) {
+        return;
+    }
+
+    const short lr = tiisg/8;   // row within the step
+    const short lc = tiisg%8;   // chunk lane
+    const int nch = args.ne00/16;
+
+    const int row0 = (tgpig.x*MOE3_NSG + sgitg)*(4*MOE3_RS);
+    device const char * src0 = src0s + i02*args.nb02;
+
+    device const block_q2_0 * xr[MOE3_RS];
+    for (short r = 0; r < MOE3_RS; ++r) {
+        xr[r] = (device const block_q2_0 *) (src0 + min(row0 + 4*r + lr, args.ne01 - 1)*args.nb01);
+    }
+
+    const float S[8] = { 1.0f, 0.25f, 1.0f/16, 1.0f/64, 1.0f/256, 1.0f/16, 1.0f/64, 1.0f/256 };
+
+    for (int t0 = 0; t0 < ng; t0 += MOE3_MAXT) {
+        const int nt = min(ng - t0, MOE3_MAXT);
+
+        device const float * yb[MOE3_MAXT];
+        for (short t = 0; t < MOE3_MAXT; ++t) {
+            const int q = grp[t0 + min((int) t, nt - 1)];
+            yb[t] = (device const float *) (src1 + ((q%args.nei0)%args.ne11)*args.nb11 + (q/args.nei0)*args.nb12);
+        }
+
+        float acc[MOE3_RS][MOE3_MAXT];
+        for (short r = 0; r < MOE3_RS; ++r) for (short t = 0; t < MOE3_MAXT; ++t) acc[r][t] = 0.0f;
+
+        uint  wn[MOE3_RS];
+        float dn[MOE3_RS];
+        for (short r = 0; r < MOE3_RS; ++r) {
+            device const block_q2_0 * xb = xr[r] + lc/4;
+            device const uint16_t * q16 = (device const uint16_t *) xb->qs + 2*(lc%4);
+            wn[r] = (uint) q16[0] | ((uint) q16[1] << 16);
+            dn[r] = (float) xb->d;
+        }
+
+        for (int c = lc; c < nch; c += 8) {
+            float yp[MOE3_MAXT][16];
+            float sy[MOE3_MAXT];
+            for (short t = 0; t < MOE3_MAXT; ++t) {
+                if (t < nt) {
+                    device const float4 * y4 = (device const float4 *) (yb[t] + 16*c);
+                    const float4 a = y4[0], b = y4[1], e = y4[2], f = y4[3];
+                    sy[t] = (a[0] + a[1] + a[2] + a[3]) + (b[0] + b[1] + b[2] + b[3]) + (e[0] + e[1] + e[2] + e[3]) + (f[0] + f[1] + f[2] + f[3]);
+                    yp[t][ 0] = a[0]*S[0]; yp[t][ 1] = a[1]*S[1]; yp[t][ 2] = a[2]*S[2]; yp[t][ 3] = a[3]*S[3];
+                    yp[t][ 4] = b[0]*S[4]; yp[t][ 5] = b[1]*S[5]; yp[t][ 6] = b[2]*S[6]; yp[t][ 7] = b[3]*S[7];
+                    yp[t][ 8] = e[0]*S[0]; yp[t][ 9] = e[1]*S[1]; yp[t][10] = e[2]*S[2]; yp[t][11] = e[3]*S[3];
+                    yp[t][12] = f[0]*S[4]; yp[t][13] = f[1]*S[5]; yp[t][14] = f[2]*S[6]; yp[t][15] = f[3]*S[7];
+                }
+            }
+            // current pass: use the prefetched words, then prefetch the next pass
+            uint  wc[MOE3_RS];
+            float dc[MOE3_RS];
+            for (short r = 0; r < MOE3_RS; ++r) {
+                if (MOE3_PF) {
+                    wc[r] = wn[r]; dc[r] = dn[r];
+                } else {
+                    device const block_q2_0 * xb = xr[r] + c/4;
+                    device const uint16_t * q16 = (device const uint16_t *) xb->qs + 2*(c%4);
+                    wc[r] = (uint) q16[0] | ((uint) q16[1] << 16);
+                    dc[r] = (float) xb->d;
+                }
+            }
+            if (MOE3_PF && c + 8 < nch) {
+                for (short r = 0; r < MOE3_RS; ++r) {
+                    device const block_q2_0 * xb = xr[r] + (c + 8)/4;
+                    device const uint16_t * q16 = (device const uint16_t *) xb->qs + 2*((c + 8)%4);
+                    wn[r] = (uint) q16[0] | ((uint) q16[1] << 16);
+                    dn[r] = (float) xb->d;
+                }
+            }
+            for (short r = 0; r < MOE3_RS; ++r) {
+                for (short t = 0; t < MOE3_MAXT; ++t) {
+                    if (t < nt) {
+                        acc[r][t] = fma(dc[r], moe3_q2_0_dotw(wc[r], yp[t]) - sy[t], acc[r][t]);
+                    }
+                }
+            }
+        }
+
+        // reduce over the 8 chunk lanes of each row
+        for (short r = 0; r < MOE3_RS; ++r) {
+            for (short t = 0; t < MOE3_MAXT; ++t) {
+                if (t < nt) {
+                    float v = acc[r][t];
+                    v += simd_shuffle_xor(v, 1);
+                    v += simd_shuffle_xor(v, 2);
+                    v += simd_shuffle_xor(v, 4);
+                    const int row = row0 + 4*r + lr;
+                    if (lc == 0 && row < args.ne01) {
+                        const int q = grp[t0 + t];
+                        device float * dst_f32 = (device float *) dst + ((q%args.nei0)*args.ne0 + (q/args.nei0)*args.ne1*args.ne0);
+                        dst_f32[row] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+
 template<mul_mv_disp_fn_t disp_fn>
 kernel void kernel_mul_mv_id(
         constant ggml_metal_kargs_mul_mv_id & args,
@@ -3314,7 +3483,11 @@ kernel void kernel_mul_mv_id(
 
     tgpig.z = 0;
 
+#if GGML_METAL_PROF_NOIDS
+    const int32_t i02 = idx;
+#else
     const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
+#endif
 
     // dedup: only the first pair selecting this expert runs; it then covers all later pairs
     // (pairs are loaded two per lane; n_pairs <= 64 is guaranteed by the host)
