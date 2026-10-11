@@ -670,8 +670,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
         ggml_tensor * gate,
         int           layer) {
     // the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu
-    ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
+    // the gate first, so that RMS_NORM -> MUL(w) -> MUL(gate) are adjacent in the graph and run as one fused kernel
     ggml_tensor * gated = ggml_sigmoid(ctx0, gate);
+    ggml_build_forward_expand(gf, gated);
+    ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
 
     return ggml_mul(ctx0, normalized, gated);
 }

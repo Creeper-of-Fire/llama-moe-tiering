@@ -417,3 +417,25 @@ kernel void kernel_scale_silu_f32(
     dst_t[tid] = t;
     dst_y[tid] = (float) (t / (1 + exp(-t)));
 }
+
+// GDN decay gate: v = alpha + dt (broadcast rows), sp = softplus(v), g = sp*A (broadcast rows); every intermediate written
+kernel void kernel_gdn_gate_f32(
+        constant int2 & nm,              // n elements, row length m (dt and A have m elements)
+        device const float * alpha,
+        device const float * dt,
+        device const float * A,
+        device       float * out_add,
+        device       float * out_sp,
+        device       float * out_mul,
+        uint tid[[thread_position_in_grid]]) {
+    if ((int) tid >= nm.x) {
+        return;
+    }
+    const int j = tid % nm.y;
+    const float v = alpha[tid] + dt[j];
+    out_add[tid] = v;
+    const float x  = v;
+    const float sp = (float) select(log(1 + exp(x)), x, x > 20);
+    out_sp[tid]  = sp;
+    out_mul[tid] = sp * A[j];
+}

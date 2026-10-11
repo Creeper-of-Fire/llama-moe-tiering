@@ -4704,6 +4704,45 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
 
     const bool use_fusion = ctx->use_fusion();
 
+    // GDN decay gate: ADD(alpha, dt) -> SOFTPLUS -> MUL(., A) in one dispatch
+    if (use_fusion && idx + 2 < ctx->n_nodes()) {
+        static const bool en = getenv("GGML_METAL_FUSE_GDN_GATE") == nullptr || atoi(getenv("GGML_METAL_FUSE_GDN_GATE")) != 0;
+        ggml_tensor * ad = ctx->node(idx);
+        ggml_tensor * sp = ctx->node(idx + 1);
+        ggml_tensor * ml = ctx->node(idx + 2);
+        if (en && ad->op == GGML_OP_ADD && sp->op == GGML_OP_UNARY && ggml_get_unary_op(sp) == GGML_UNARY_OP_SOFTPLUS &&
+            sp->src[0] == ad && ml->op == GGML_OP_MUL && ml->src[0] == sp &&
+            ad->type == GGML_TYPE_F32 && sp->type == GGML_TYPE_F32 && ml->type == GGML_TYPE_F32 &&
+            ad->src[0]->type == GGML_TYPE_F32 && ad->src[1]->type == GGML_TYPE_F32 && ml->src[1]->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(ad->src[0]) && ggml_is_contiguous(ad) && ggml_is_contiguous(sp) && ggml_is_contiguous(ml) &&
+            ggml_are_same_shape(ad, ad->src[0]) && ggml_are_same_shape(sp, ad) && ggml_are_same_shape(ml, ad) &&
+            ggml_nelements(ad->src[1]) == ad->ne[0] && ggml_is_contiguous(ad->src[1]) &&
+            ggml_nelements(ml->src[1]) == ad->ne[0] && ggml_is_contiguous(ml->src[1])) {
+            if (ctx->mem_ranges && (!ggml_mem_ranges_check(ctx->mem_ranges, sp) || !ggml_mem_ranges_check(ctx->mem_ranges, ml))) {
+                ggml_metal_op_concurrency_reset(ctx);
+            }
+            static ggml_metal_pipeline_with_params pl = {};
+            if (!pl.pipeline) {
+                pl = ggml_metal_library_get_pipeline(ctx->lib, "kernel_gdn_gate_f32");
+                if (!pl.pipeline) {
+                    pl = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_gdn_gate_f32", "kernel_gdn_gate_f32", nullptr);
+                }
+            }
+            const int nm[2] = { (int) ggml_nelements(ad), (int) ad->ne[0] };
+            ggml_metal_encoder_set_pipeline(ctx->enc, pl);
+            ggml_metal_encoder_set_bytes   (ctx->enc, (void *) nm, sizeof(nm), 0);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(ad->src[0]), 1);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(ad->src[1]), 2);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(ml->src[1]), 3);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(ad), 4);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(sp), 5);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(ml), 6);
+            const int nth = std::min(256, nm[0]);
+            ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (nm[0] + nth - 1)/nth, 1, 1, nth, 1, 1);
+            return 3;
+        }
+    }
+
     if (use_fusion) {
         int n = 1;
         fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
