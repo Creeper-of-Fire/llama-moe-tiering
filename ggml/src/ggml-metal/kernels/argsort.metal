@@ -473,7 +473,36 @@ kernel void kernel_moe_reduce_f32(
     const int64_t base = token * (int64_t) n_expert_used * args.ne00 + col;
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
-        sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
+        // product rounded on its own, then added: bit-identical to the unfused MUL + ADD chain (no fma contraction)
+        sum = sum + metal::precise::fma(experts[base + e * args.ne00], weights[token * n_expert_used + e], 0.0f);
     }
     dst[token * args.ne00 + col] = sum;
+}
+
+// MoE reduce and the following residual-style ADD: dst = sum_e(experts[e]*weights[e]); dst2 = dst + other
+kernel void kernel_moe_reduce_add_f32(
+        constant   ggml_metal_kargs_moe_reduce & args,
+        device const float * experts,
+        device const float * weights,
+        device       float * dst,
+        device const float * other,
+        device       float * dst2,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int64_t token = tgpig.x;
+    const int64_t col   = (int64_t) tgpig.y * ntg.x + tpitg.x;
+    if (token >= args.ne02 || col >= args.ne00) {
+        return;
+    }
+
+    const int n_expert_used = FC_moe_reduce_n_expert_used;
+
+    const int64_t base = token * (int64_t) n_expert_used * args.ne00 + col;
+    float sum = 0.0f;
+    FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
+        sum = sum + metal::precise::fma(experts[base + e * args.ne00], weights[token * n_expert_used + e], 0.0f);
+    }
+    dst[token * args.ne00 + col] = sum;
+    dst2[token * args.ne00 + col] = sum + other[token * args.ne00 + col];
 }

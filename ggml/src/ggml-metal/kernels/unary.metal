@@ -401,3 +401,19 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+// fused SCALE + SILU over contiguous f32: t = scale*x + bias (written), y = t/(1 + exp(-t)) (written)
+kernel void kernel_scale_silu_f32(
+        constant ggml_metal_kargs_unary & args,
+        device const float * src0,
+        device       float * dst_t,
+        device       float * dst_y,
+        uint tid[[thread_position_in_grid]]) {
+    if ((int) tid >= args.ne0) {
+        return;
+    }
+    const float x = src0[tid];
+    const float t = (float) (args.scale * x + args.bias);
+    dst_t[tid] = t;
+    dst_y[tid] = (float) (t / (1 + exp(-t)));
+}

@@ -486,6 +486,22 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_CONT:
             case GGML_OP_REPEAT:
                 return true;
+            // GGML_METAL_REORDER_EXT (default on): ops of the hybrid models whose memory access is fully described by src/dst
+            case GGML_OP_CONCAT:
+            case GGML_OP_SOFT_MAX:
+            case GGML_OP_DSV4_HC_PRE:
+            case GGML_OP_DSV4_HC_POST:
+            case GGML_OP_FILL:
+            case GGML_OP_CUMSUM:
+            case GGML_OP_ARGSORT:
+            case GGML_OP_TOP_K:
+            case GGML_OP_GATED_DELTA_NET:
+            case GGML_OP_FLASH_ATTN_EXT:
+            case GGML_OP_LIGHTNING_INDEXER:
+                {
+                    static const bool ext = getenv("GGML_METAL_REORDER_EXT") == nullptr || atoi(getenv("GGML_METAL_REORDER_EXT")) != 0;
+                    return ext;
+                }
             default:
                 return ggml_op_is_empty(op);
         }
@@ -524,7 +540,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             h_add(mrs1, node0);
 
             // that many nodes forward to search for a concurrent node
-            constexpr int N_FORWARD = 64;
+            static const int N_FORWARD = getenv("GGML_METAL_REORDER_FWD") ? atoi(getenv("GGML_METAL_REORDER_FWD")) : 64;
 
             for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n; i1++) {
                 if (used[i1]) {
