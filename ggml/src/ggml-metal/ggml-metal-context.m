@@ -335,10 +335,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
             }
             gsum += s1 - s0;
         }
-        fprintf(stderr, "metal-timing: nodes=%d n_cb=%d encode=%.3f gpu_span=%.3f gpu_sum=%.3f first_gpu=%.3f wall=%.3f ms\n",
+        fprintf(stderr, "metal-timing: nodes=%d n_cb=%d encode=%.3f gpu_span=%.3f gpu_sum=%.3f first_gpu=%.3f wall=%.3f ms t=%.3f\n",
                 ctx->t_nodes, ctx->n_cb,
                 1e3*(ctx->t_encoded - ctx->t_submit), 1e3*(g1 - g0), 1e3*gsum,
-                1e3*(g0 - ctx->t_submit), 1e3*(t_done - ctx->t_submit));
+                1e3*(g0 - ctx->t_submit), 1e3*(t_done - ctx->t_submit), 1e3*ctx->t_submit);
         ctx->t_submit = 0.0;
     }
 

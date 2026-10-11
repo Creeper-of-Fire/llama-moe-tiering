@@ -208,6 +208,20 @@ static bool ggml_metal_prof_nobarrier() {
 
 // GGML_METAL_PROF_SKIP: comma separated op descriptions, optionally with ".<src0 type>"
 static bool ggml_metal_prof_skip(const ggml_tensor * node) {
+    // GGML_METAL_PROF_SKIPNAME: comma separated substrings of node names
+    static const char * envn = getenv("GGML_METAL_PROF_SKIPNAME");
+    if (envn) {
+        std::string list(envn);
+        size_t a = 0;
+        while (a <= list.size()) {
+            size_t b = list.find(',', a);
+            if (b == std::string::npos) b = list.size();
+            if (b > a && strstr(node->name, list.substr(a, b - a).c_str())) {
+                return true;
+            }
+            a = b + 1;
+        }
+    }
     static const char * env = getenv("GGML_METAL_PROF_SKIP");
     if (!env) {
         return false;
