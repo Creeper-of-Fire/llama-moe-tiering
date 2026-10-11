@@ -21,6 +21,14 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <time.h>
+static double llama_host_mark_ms() {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e6;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1e3 + ts.tv_nsec/1e6;
+#endif
+}
 
 //
 // llama_context
@@ -1417,7 +1425,7 @@ bool llama_context::set_adapter_cvec(
 static void llama_host_mark(const char * what, int n) {
     static const bool on = getenv("LLAMA_HOST_MARK") != nullptr;
     if (on) {
-        fprintf(stderr, "host-mark: %s n=%d t=%.3f\n", what, n, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e6);
+        fprintf(stderr, "host-mark: %s n=%d t=%.3f\n", what, n, llama_host_mark_ms());
     }
 }
 
