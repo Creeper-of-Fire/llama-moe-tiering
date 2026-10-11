@@ -880,6 +880,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
     zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
 
+    static const bool simple_mask = !getenv("LLAMA_QSA_SIMPLE_MASK") || atoi(getenv("LLAMA_QSA_SIMPLE_MASK")) != 0;
+    if (simple_mask) {
+        ggml_tensor * sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n_tokens, 1));
+        GGML_ASSERT(kq_mask->ne[0] == n_kv && kq_mask->ne[1]*kq_mask->ne[2]*kq_mask->ne[3] == n_tokens);
+        const size_t row = sel->nb[2];
+        sel = ggml_view_4d(ctx0, sel, n_kv, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
+                row, row*kq_mask->ne[1], row*kq_mask->ne[1]*kq_mask->ne[2], 0);
+        sel = ggml_add(ctx0, sel, kq_mask);
+        cb(sel, "indexer_sel", il);
+        return sel;
+    }
+
     // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and
     // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
     // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)

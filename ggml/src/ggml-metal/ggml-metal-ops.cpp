@@ -259,6 +259,18 @@ static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
     return true;
 }
 
+// true when the memory of a and b (their base tensors) overlaps
+static bool ggml_metal_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const ggml_tensor * ba = a->view_src ? a->view_src : a;
+    const ggml_tensor * bb = b->view_src ? b->view_src : b;
+    if (ba->buffer != bb->buffer || !ba->data || !bb->data) {
+        return ba == bb;
+    }
+    const uint8_t * a0 = (const uint8_t *) ba->data, * a1 = a0 + ggml_nbytes(ba);
+    const uint8_t * b0 = (const uint8_t *) bb->data, * b1 = b0 + ggml_nbytes(bb);
+    return a0 < b1 && b0 < a1;
+}
+
 static bool ggml_metal_op_concurrency_check(ggml_metal_op_t ctx, const ggml_tensor * node) {
     if (!ctx->mem_ranges) {
         return false;
@@ -1065,6 +1077,8 @@ static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n_fuse) 
                 op->ne[0] % 4 == 0 && op->ne[0]/4 <= 1024 && op->ne[1] == 4 &&
                 ggml_are_same_shape(nrm, op) && ggml_are_same_shape(mul, op) && wn->type == GGML_TYPE_F32 &&
                 wn->ne[0] == op->ne[0] && wn->ne[1] == 4 && (wn->ne[2] == 1) && wn->nb[0] == 4 &&
+                !ggml_metal_tensors_overlap(mul, x) && !ggml_metal_tensors_overlap(mul, residual) &&
+                !ggml_metal_tensors_overlap(mul, inject) && !ggml_metal_tensors_overlap(mul, op) &&
                 ggml_is_contiguous(op) && ggml_is_contiguous(mul) && x->nb[0] == 4 && residual->nb[0] == 4 &&
                 x->nb[1] % 16 == 0 && residual->nb[1] % 16 == 0 && residual->nb[2] % 16 == 0 && wn->nb[1] % 16 == 0) {
                 if (ctx->mem_ranges && (!ggml_mem_ranges_check(ctx->mem_ranges, nrm) || !ggml_mem_ranges_check(ctx->mem_ranges, mul))) {
@@ -6313,7 +6327,8 @@ static void ggml_metal_op_top_k_bitonic(ggml_metal_op_t ctx, int idx) {
     // blocks per row
     const int npr = (ne00 + nth - 1)/nth;
 
-    const size_t smem = GGML_PAD(nth*sizeof(int32_t), 16);
+    // indices + values (the register kernel exchanges both through threadgroup memory)
+    const size_t smem = GGML_PAD(2*nth*sizeof(int32_t), 16);
 
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
     ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);

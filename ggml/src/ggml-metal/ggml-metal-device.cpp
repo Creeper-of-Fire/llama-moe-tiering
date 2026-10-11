@@ -1741,7 +1741,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k(ggml_metal
         default: GGML_ABORT("fatal error");
     };
 
-    snprintf(base, 256, "kernel_argsort_%s_%s_%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->type), order_str);
+    // GGML_METAL_TOPK_REG=0: the original kernel (the register version gives the same output)
+    static const bool reg = !getenv("GGML_METAL_TOPK_REG") || atoi(getenv("GGML_METAL_TOPK_REG")) != 0;
+    snprintf(base, 256, reg ? "kernel_argsort_reg_%s_%s_%s" : "kernel_argsort_%s_%s_%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->type), order_str);
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
