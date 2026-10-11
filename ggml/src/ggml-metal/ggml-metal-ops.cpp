@@ -1130,6 +1130,68 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    // SCALE -> SILU -> bf16 MUL_MAT (4*n_embd rows) -> gated DSV4_HC_PRE in one dispatch (the HC mix tail)
+    if (op->op == GGML_OP_SCALE && ctx->use_fusion() && idx + 3 < ctx->n_nodes()) {
+        static const bool en = getenv("GGML_METAL_FUSE_HC_UP") == nullptr || atoi(getenv("GGML_METAL_FUSE_HC_UP")) != 0;
+        ggml_tensor * si = ctx->node(idx + 1);
+        ggml_tensor * mm = ctx->node(idx + 2);
+        int jp = idx + 3;
+        while (jp < ctx->n_nodes() && ggml_op_is_empty(ctx->node(jp)->op)) {
+            jp++;
+        }
+        ggml_tensor * pre = jp < ctx->n_nodes() ? ctx->node(jp) : nullptr;
+        const ggml_tensor * gate = pre ? pre->src[1] : nullptr;
+        const ggml_tensor * xn   = pre ? pre->src[0] : nullptr;
+        if (en && si->op == GGML_OP_UNARY && ggml_get_unary_op(si) == GGML_UNARY_OP_SILU && si->src[0] == op &&
+            mm->op == GGML_OP_MUL_MAT && mm->src[1] == si && mm->src[0]->type == GGML_TYPE_BF16 && mm->type == GGML_TYPE_F32 &&
+            pre && pre->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(pre, 1) == 1 && gate &&
+            (gate == mm || gate->view_src == mm) && gate->view_offs == 0 && xn->ne[1] == 4 &&
+            mm->src[0]->ne[1] == 4*xn->ne[0] && gate->ne[0] == xn->ne[0] && ggml_is_contiguous(gate) &&
+            mm->src[0]->ne[0] % 64 == 0 && mm->src[0]->ne[2] == 1 && mm->src[0]->ne[3] == 1 &&
+            si->ne[1] >= 2 && si->ne[1] <= 16 && si->ne[2] == 1 && si->ne[3] == 1 &&
+            ggml_is_contiguous(op) && ggml_is_contiguous(si) && ggml_is_contiguous(op->src[0]) && ggml_nelements(op) == ggml_nelements(op->src[0]) &&
+            xn->nb[0] == 4 && pre->nb[0] == 4 && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32) {
+            // the fused kernel reads the SCALE input and writes only the HC_PRE output: check that nothing in flight conflicts
+            if (ctx->mem_ranges && (!ggml_mem_ranges_check(ctx->mem_ranges, op) || !ggml_mem_ranges_check(ctx->mem_ranges, pre))) {
+                ggml_metal_op_concurrency_reset(ctx);
+            }
+            // the mat-mul reads the SCALE input in place of its src1: same row layout as the SILU output
+            const ggml_tensor * w = mm->src[0];
+            const ggml_tensor * in = op->src[0];
+            ggml_metal_kargs_mul_mv_ext args = {};
+            args.ne00 = (int32_t) w->ne[0];  args.ne01 = (int32_t) w->ne[1];  args.ne02 = 1;
+            args.nb00 = w->nb[0]; args.nb01 = w->nb[1]; args.nb02 = w->nb[2]; args.nb03 = w->nb[3];
+            args.ne10 = (int32_t) si->ne[0]; args.ne11 = (int32_t) si->ne[1]; args.ne12 = 1;
+            args.nb10 = in->nb[0]; args.nb11 = in->nb[1]; args.nb12 = in->nb[2]; args.nb13 = in->nb[3];
+            args.ne0  = (int32_t) mm->ne[0]; args.ne1 = (int32_t) mm->ne[1];
+            args.r2 = 1; args.r3 = 1;
+            struct {
+                float    s_in;
+                float    b_in;
+                float    pre_scale;
+                int32_t  n_embd;
+                uint64_t nb_x1;
+                uint64_t nb_x2;
+                uint64_t nb_d1;
+            } ha = {
+                ggml_get_op_params_f32(op, 0), ggml_get_op_params_f32(op, 1), ggml_get_op_params_f32(pre, 0),
+                (int32_t) xn->ne[0], xn->nb[1], xn->nb[2], pre->nb[1],
+            };
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_hc(ctx->lib, mm);
+            ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+            ggml_metal_encoder_set_bytes   (ctx->enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(w),   1);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(in),  2);
+            ggml_metal_encoder_set_bytes   (ctx->enc, &ha, sizeof(ha), 3);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(xn),  4);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(pre), 5);
+            ggml_metal_encoder_set_threadgroup_memory_size(ctx->enc, pipeline.smem, 0);
+            ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (args.ne01 + pipeline.nr0 - 1)/pipeline.nr0,
+                    (args.ne11 + pipeline.nr1 - 1)/pipeline.nr1, 1, 32, pipeline.nsg, 1);
+            return jp - idx + 1;
+        }
+    }
+
     // SCALE + SILU of its result in one dispatch
     if (op->op == GGML_OP_SCALE && ctx->use_fusion() && idx + 1 < ctx->n_nodes()) {
         static const bool en = getenv("GGML_METAL_FUSE_SCALE_SILU") == nullptr || atoi(getenv("GGML_METAL_FUSE_SCALE_SILU")) != 0;

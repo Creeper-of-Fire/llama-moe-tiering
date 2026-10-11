@@ -923,6 +923,44 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
     return res;
 }
 
+// the fused HC mix tail (SCALE -> SILU -> bf16 up -> gated HC_PRE), with the tiling of the plain mat-mul
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc(ggml_metal_library_t lib, const ggml_tensor * op) {
+    ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
+
+    ggml_metal_pipeline_with_params res = {};
+    while (true) {
+        char base[256];
+        char name[256];
+        snprintf(base, 256, "kernel_mul_mv_mma_bf16_hc_nt%d_rt%d", tiling.nt, tiling.rt);
+        snprintf(name, 256, "%s_nsg=%d", base, tiling.nsg);
+
+        res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int32(cv, 0,                 FC_MUL_MV_MMA + 4);
+            ggml_metal_cv_set_int16(cv, tiling.nsg,        FC_MUL_MV_MMA + 0);
+            ggml_metal_cv_set_int16(cv, 1,                 FC_MUL_MV_MMA + 1);
+            ggml_metal_cv_set_int16(cv, 1,                 FC_MUL_MV_MMA + 2);
+            ggml_metal_cv_set_int16(cv, 1,                 FC_MUL_MV_MMA + 3);
+            ggml_metal_cv_set_bool (cv, false,             FC_MUL_MV_MMA + 5);
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+        if (tiling.nsg > 1 && res.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(res) < tiling.nsg*32) {
+            tiling.nsg /= 2;
+            continue;
+        }
+        break;
+    }
+
+    res.nsg  = tiling.nsg;
+    res.smem = ggml_metal_mul_mv_mma_smem(tiling.nsg + 1, tiling.nt, tiling.rt);
+    res.nr0  = GGML_METAL_MMA_TILE*tiling.nt;
+    res.nr1  = GGML_METAL_MMA_TILE*tiling.rt;
+
+    return res;
+}
+
 // the pipeline for the tiling, with fewer simdgroups when the device cannot run that many threads
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add) {
     ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
