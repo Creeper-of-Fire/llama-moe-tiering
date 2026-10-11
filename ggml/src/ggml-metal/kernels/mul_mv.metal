@@ -3401,6 +3401,7 @@ static inline bool moe2_group(constant ggml_metal_kargs_mul_mv_id & args, device
     return ng > 0 && grp[0] == pz;
 }
 
+
 #define MOE3_NSG  2
 #define MOE3_RS   4
 #define MOE3_PF 0
