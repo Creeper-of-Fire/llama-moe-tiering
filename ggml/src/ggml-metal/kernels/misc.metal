@@ -1061,3 +1061,19 @@ kernel void kernel_dsv4_hc_post_f32(
         *(device float *) (dst + i0*args.nb_d0 + idst*args.nb_d1 + it*args.nb_d2) = result[idst];
     }
 }
+
+// read-only touch of a weight range (SLC prefetch); the sink write never happens in practice
+kernel void kernel_prefetch_w(
+        device const uint4 * src  [[buffer(0)]],
+        device       uint  * sink [[buffer(1)]],
+        constant     uint  & n    [[buffer(2)]],
+        uint tid  [[thread_position_in_grid]],
+        uint ntot [[threads_per_grid]]) {
+    uint4 acc = uint4(0);
+    for (uint i = tid; i < n; i += ntot) {
+        acc ^= src[i];
+    }
+    if (acc.x == 0x9E3779B9u && acc.y == 0x7F4A7C15u && acc.z == 0x85EBCA6Bu && acc.w == 0xC2B2AE35u) {
+        sink[tid & 255] = acc.x;
+    }
+}
