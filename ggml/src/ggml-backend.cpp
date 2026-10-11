@@ -1885,9 +1885,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (!sched->callback_eval) {
+            // GGML_SCHED_TIME=1: host time of every non-Metal split (profiling)
+            static const bool sched_time = getenv("GGML_SCHED_TIME") != nullptr;
+            const int64_t t0 = sched_time ? ggml_time_us() : 0;
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
+            }
+            if (sched_time && strcmp(ggml_backend_name(split_backend), "CPU") == 0) {
+                const struct ggml_tensor * n0 = split->graph.n_nodes > 0 ? split->graph.nodes[0] : NULL;
+                fprintf(stderr, "sched-time: split %d/%d %s nodes %d first %s(%s) src0 %s %lldx%lld %.3f ms\n", split_id, sched->n_splits,
+                        ggml_backend_name(split_backend), split->graph.n_nodes, n0 ? ggml_op_name(n0->op) : "-", n0 ? n0->name : "-",
+                        n0 && n0->src[0] ? ggml_type_name(n0->src[0]->type) : "-", n0 ? (long long) n0->ne[0] : 0LL, n0 ? (long long) n0->ne[1] : 0LL,
+                        (ggml_time_us() - t0)/1000.0);
             }
         } else {
             // similar to ggml_backend_compare_graph_backend
