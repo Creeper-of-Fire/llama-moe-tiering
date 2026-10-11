@@ -1054,6 +1054,56 @@ static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n_fuse) 
         /*.post_b_out =*/ ggml_get_op_params_f32(s1, 1),
     };
 
+    // the grouped RMS norm (+ gamma) of the next mixer reads this output: fold it in (same threads, same reduction order)
+    {
+        static const bool en = getenv("GGML_METAL_FUSE_HC_POST_NORM") == nullptr || atoi(getenv("GGML_METAL_FUSE_HC_POST_NORM")) != 0;
+        if (en && ctx->use_fusion() && idx + n_fuse + 1 < ctx->n_nodes()) {
+            ggml_tensor * nrm = ctx->node(idx + n_fuse);
+            ggml_tensor * mul = ctx->node(idx + n_fuse + 1);
+            const ggml_tensor * wn = mul->src[1];
+            if (nrm->op == GGML_OP_RMS_NORM && nrm->src[0] == op && mul->op == GGML_OP_MUL && mul->src[0] == nrm &&
+                op->ne[0] % 4 == 0 && op->ne[0]/4 <= 1024 && op->ne[1] == 4 &&
+                ggml_are_same_shape(nrm, op) && ggml_are_same_shape(mul, op) && wn->type == GGML_TYPE_F32 &&
+                wn->ne[0] == op->ne[0] && wn->ne[1] == 4 && (wn->ne[2] == 1) && wn->nb[0] == 4 &&
+                ggml_is_contiguous(op) && ggml_is_contiguous(mul) && x->nb[0] == 4 && residual->nb[0] == 4 &&
+                x->nb[1] % 16 == 0 && residual->nb[1] % 16 == 0 && residual->nb[2] % 16 == 0 && wn->nb[1] % 16 == 0) {
+                if (ctx->mem_ranges && (!ggml_mem_ranges_check(ctx->mem_ranges, nrm) || !ggml_mem_ranges_check(ctx->mem_ranges, mul))) {
+                    ggml_metal_op_concurrency_reset(ctx);
+                }
+                float eps;
+                memcpy(&eps, nrm->op_params, sizeof(float));
+                const uint64_t nb_w1 = wn->nb[1], nb_n1 = mul->nb[1], nb_n2 = mul->nb[2];
+                static ggml_metal_pipeline_with_params pl = {};
+                if (!pl.pipeline) {
+                    pl = ggml_metal_library_get_pipeline(ctx->lib, "kernel_hc_post_norm_f32");
+                    if (!pl.pipeline) {
+                        pl = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_hc_post_norm_f32", "kernel_hc_post_norm_f32", nullptr);
+                    }
+                }
+                ggml_metal_encoder_set_pipeline(enc, pl);
+                ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_bytes (enc, &eps, sizeof(eps), 1);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),        2);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(residual), 3);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(inject),   4);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),       5);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(wn),       6);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(mul),      7);
+                ggml_metal_encoder_set_bytes (enc, (void *) &nb_w1, sizeof(nb_w1), 8);
+                ggml_metal_encoder_set_bytes (enc, (void *) &nb_n1, sizeof(nb_n1), 9);
+                ggml_metal_encoder_set_bytes (enc, (void *) &nb_n2, sizeof(nb_n2), 10);
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+                // the norm kernel's thread count: next power of two >= n/4, capped at n/4 rounded up to the simd width
+                int nth = 32;
+                const int n4 = (int) (op->ne[0]/4);
+                while (nth < n4 && nth < 1024) nth *= 2;
+                nth = std::min(nth, (n4 + 31)/32*32);
+                ggml_metal_encoder_dispatch_threadgroups(enc, 4, args.n_tokens, 1, nth, 1, 1);
+                return n_fuse + 2;
+            }
+        }
+    }
+
     ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),        1);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(residual), 2);

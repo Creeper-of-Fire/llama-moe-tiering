@@ -1077,3 +1077,74 @@ kernel void kernel_prefetch_w(
         sink[tid & 255] = acc.x;
     }
 }
+
+// gated hyper-connection combine followed by the grouped RMS norm and its gamma of the next mixer
+//   res[s] = x*post_s + residual[s];  xn[s] = (res[s]*rsqrt(mean(res[s]^2) + eps))*w[s]
+// threadgroup (stream s, token t), args.n_embd/4 threads, one float4 each
+kernel void kernel_hc_post_norm_f32(
+        constant ggml_metal_kargs_dsv4_hc_post & args,
+        constant float & eps,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device       char * dst,
+        device const char * w,
+        device       char * dst_n,
+        constant uint64_t & nb_w1,
+        constant uint64_t & nb_n1,
+        constant uint64_t & nb_n2,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int is = tgpig.x;   // stream
+    const int it = tgpig.y;   // token
+
+    float p = *(device const float *) (post + is*args.nb_p0 + it*args.nb_p1);
+    if (args.post_gate) {
+        p = args.post_s_in*p + args.post_b_in;
+        p = 1 / (1 + exp(-p));
+        p = args.post_s_out*p + args.post_b_out;
+    }
+
+    const int i4 = tpitg.x;
+    device const float4 * xv = (device const float4 *) (x + it*args.nb_x1);
+    device const float4 * rv = (device const float4 *) (residual + is*args.nb_r1 + it*args.nb_r2);
+    device       float4 * dv = (device       float4 *) (dst + is*args.nb_d1 + it*args.nb_d2);
+
+    float4 v = 0.0f;
+    float sumf = 0.0f;
+    if (i4 < args.n_embd/4) {
+        const float4 a = xv[i4], b = rv[i4];
+        v = float4(a[0]*p + b[0], a[1]*p + b[1], a[2]*p + b[2], a[3]*p + b[3]);
+        dv[i4] = v;
+        sumf = dot(v, v);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.n_embd;
+    const float scale = 1.0f/sqrt(mean + eps);
+
+    if (i4 < args.n_embd/4) {
+        device const float4 * wv = (device const float4 *) (w + is*nb_w1);
+        device       float4 * nv = (device       float4 *) (dst_n + is*nb_n1 + it*nb_n2);
+        nv[i4] = (v*scale)*wv[i4];
+    }
+}
