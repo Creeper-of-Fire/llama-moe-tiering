@@ -462,6 +462,11 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     }
 #if GGML_METAL_EMBED_LIBRARY
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
+    // iq3_s matvec (opt-in): signed-code half2 decode with 16 live activations (2); 1 = decode only; 0 = original (default: output identical to the baseline)
+    {
+        const char * e = getenv("GGML_METAL_IQ3S_MAGIC");
+        [prep setObject:@(e ? e : "0") forKey:@"GGML_METAL_IQ3S_MAGIC"];
+    }
     if (getenv("GGML_METAL_PROF_NOIDS")) {
         [prep setObject:@"1" forKey:@"GGML_METAL_PROF_NOIDS"];
     }

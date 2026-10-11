@@ -1188,7 +1188,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_IQ3_S;
                 nr0 = N_R0_IQ3_S;
-                smem = 512*4;
+                smem = 512*4 + 64; // + sign masks (GGML_METAL_IQ3S_MAGIC)
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
@@ -1507,7 +1507,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_IQ3_S;
                 nr0 = N_R0_IQ3_S;
-                smem = 512*4;
+                smem = 512*4 + 64; // + sign masks (GGML_METAL_IQ3S_MAGIC)
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
