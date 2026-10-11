@@ -422,7 +422,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         }
         {
             static const bool stagelog = getenv("GGML_METAL_PROF_STAGELOG") != nullptr;
-            if (stagelog && ctx->n_nodes_graph() > 5000) {
+            if (stagelog && ctx->n_nodes_graph() > atoi(getenv("GGML_METAL_PROF_STAGELOG"))) {
                 fprintf(stderr, "stagelog %c %s %s %s %lld %lld %lld\n", (!is_concurrent && !nobar) ? 'B' : '.', ggml_op_desc(node), ggml_get_name(node),
                         node->src[0] ? ggml_type_name(node->src[0]->type) : "-", (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2]);
             }

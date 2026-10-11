@@ -822,6 +822,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
+    // every pool selected: the selection mask is the causal mask (selected cells add 0, the rest are masked anyway)
+    {
+        static const bool dense_short = getenv("LLAMA_QSA_DENSE_SHORT") == nullptr || atoi(getenv("LLAMA_QSA_DENSE_SHORT")) != 0;
+        if (dense_short && n_pool <= (int64_t) (hparams.indexer_top_k / kpool)) {
+            return kq_mask;
+        }
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);

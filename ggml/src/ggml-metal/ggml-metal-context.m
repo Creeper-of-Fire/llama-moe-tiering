@@ -580,10 +580,18 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             ctx->n_nodes_1      = 0;
             ctx->n_nodes_per_cb = 0;
         } else {
+            const int geo   = getenv("GGML_METAL_SPLIT_GEO") ? atoi(getenv("GGML_METAL_SPLIT_GEO")) : 0;
+            const int geo_k = getenv("GGML_METAL_SPLIT_K")   ? atoi(getenv("GGML_METAL_SPLIT_K"))   : 8;
+            if (geo > 0 && ctx->n_cb == 2 && gf->n_nodes > geo*(geo_k + 2)) {
+                ctx->n_nodes_0      = geo;
+                ctx->n_nodes_1      = gf->n_nodes - ctx->n_nodes_0;
+                ctx->n_nodes_per_cb = geo*geo_k;   // helper 0: [geo, geo + geo*k), helper 1: the rest
+            } else {
             ctx->n_nodes_0      = MIN(n_main, gf->n_nodes);
             ctx->n_nodes_1      = gf->n_nodes - ctx->n_nodes_0;
 
             ctx->n_nodes_per_cb = (ctx->n_nodes_1 + ctx->n_cb - 1) / ctx->n_cb;
+            }
         }
 
         if (ctx->capture_compute >= 0) {
@@ -788,6 +796,10 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
     // counters are race-free; override whatever the caller requested
     if (ggml_metal_fusion_info_stats(ctx->finfo)) {
         n_cb = 0;
+    }
+
+    if (getenv("GGML_METAL_N_CB")) {
+        n_cb = atoi(getenv("GGML_METAL_N_CB"));
     }
 
     if (ctx->n_cb != n_cb) {
