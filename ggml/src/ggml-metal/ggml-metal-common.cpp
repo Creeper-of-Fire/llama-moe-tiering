@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <cstring>
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -121,13 +122,24 @@ static bool ggml_metal_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
 
 // the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra)
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
+    // diagnostic override: GGML_METAL_MMA_MIN=bf16:2,q4_K:2
+    static const char * env = getenv("GGML_METAL_MMA_MIN");
+    if (env) {
+        const char * tn = ggml_type_name(type);
+        const size_t l = strlen(tn);
+        for (const char * p = strstr(env, tn); p; p = strstr(p + 1, tn)) {
+            if ((p == env || p[-1] == ',') && p[l] == ':') {
+                return atoi(p + l + 1);
+            }
+        }
+    }
     switch (type) {
         case GGML_TYPE_F32:
             return 6;
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
-            return 4;
+            return 2; // M4 Max: the MMA kernel is faster from 2 rows (B=3 verify pass 33.9 -> 30.3 ms); was 4 (M3 Ultra)
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_K:

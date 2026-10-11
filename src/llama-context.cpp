@@ -641,6 +641,8 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    graph_cache.clear();
+
     for (auto & res : gf_res_prev) {
         res.reset();
     }
@@ -1443,9 +1445,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
+        const auto t_built_us = ggml_time_us();
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1459,6 +1462,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        if (getenv("LLAMA_GRAPH_TIME")) {
+            size_t tot = 0;
+            for (size_t ib = 0; ib < backend_ptrs.size(); ++ib) {
+                tot += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[ib]);
+            }
+            fprintf(stderr, "graph sched buffers: %.1f MiB (cache entries %zu)\n", tot/1048576.0, graph_cache.size());
+            fprintf(stderr, "graph rebuild: n_tokens %d nodes %d build %.3f ms alloc %.3f ms\n", (int) ubatch.n_tokens, ggml_graph_n_nodes(gf),
+                    (t_built_us - t_start_us)/1000.0, (ggml_time_us() - t_built_us)/1000.0);
         }
 
         gf_res_prev_active = res;
@@ -1903,6 +1916,36 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         ggml_status status;
+
+        struct graph_cache_swap {
+            llama_context * ctx;
+            llama_context::graph_cache_entry * e;
+            int slot;
+            graph_cache_swap(llama_context * ctx, llama_context::graph_cache_entry * e, int slot) : ctx(ctx), e(e), slot(slot) {
+                if (!e) {
+                    return;
+                }
+                std::swap(ctx->sched, e->sched);
+                std::swap(ctx->gf_res_prev[slot], e->res);
+                std::swap(ctx->gf_res_prev_active, e->active_ptr);
+            }
+            ~graph_cache_swap() {
+                if (!e) {
+                    return;
+                }
+                std::swap(ctx->sched, e->sched);
+                std::swap(ctx->gf_res_prev[slot], e->res);
+                std::swap(ctx->gf_res_prev_active, e->active_ptr);
+            }
+        };
+
+        llama_context::graph_cache_entry * gce = nullptr;
+        if (ubatch.n_tokens <= 16 && ubatch.n_seqs_unq == 1) {
+            const uint64_t key = (uint64_t) ubatch.n_tokens | ((uint64_t) n_outputs << 8) | ((uint64_t) ctx_type_to_graph_type(cparams.ctx_type) << 16) |
+                                 ((uint64_t) (ubatch.embd != nullptr) << 24);
+            gce = graph_cache_get(key);
+        }
+        graph_cache_swap gcs(this, gce, n_outputs > 0);
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
@@ -2456,6 +2499,41 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
+}
+
+llama_context::graph_cache_entry * llama_context::graph_cache_get(uint64_t key) {
+    if (graph_cache_max < 0) {
+        const char * env = getenv("LLAMA_GRAPH_CACHE");
+        graph_cache_max = env ? atoi(env) : 0;
+    }
+    if (graph_cache_max <= 0) {
+        return nullptr;
+    }
+    for (auto & e : graph_cache) {
+        if (e.key == key) {
+            e.last_use = ++graph_cache_tick;
+            return &e;
+        }
+    }
+    graph_cache_entry * e = nullptr;
+    if ((int) graph_cache.size() < graph_cache_max) {
+        graph_cache.emplace_back();
+        e = &graph_cache.back();
+    } else {
+        e = &graph_cache[0];
+        for (auto & x : graph_cache) {
+            if (x.last_use < e->last_use) {
+                e = &x;
+            }
+        }
+    }
+    e->key      = key;
+    e->last_use = ++graph_cache_tick;
+    e->active_ptr = nullptr;
+    e->res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+    e->sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+    ggml_backend_sched_set_copy_callback(e->sched.get(), sched_copy_experts, this);
+    return e;
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {

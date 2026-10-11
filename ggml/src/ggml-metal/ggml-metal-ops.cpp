@@ -1,3 +1,4 @@
+#include <atomic>
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -73,6 +74,10 @@ struct ggml_metal_op {
         ggml_metal_encoder_end_encoding(this->enc);
         ggml_metal_encoder_free(this->enc);
         ggml_mem_ranges_free(this->mem_ranges);
+    }
+
+    int n_nodes_graph() const {
+        return ggml_graph_n_nodes(gf);
     }
 
     int n_nodes() const {
@@ -233,6 +238,12 @@ static bool ggml_metal_prof_skip(const ggml_tensor * node) {
     return list.find(key0) != std::string::npos || list.find(key1) != std::string::npos;
 }
 
+static std::atomic<int> g_metal_nbar{0};
+
+int ggml_metal_op_nbar_take(void) {
+    return g_metal_nbar.exchange(0);
+}
+
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
     if (!ctx->mem_ranges) {
         return true;
@@ -240,6 +251,7 @@ static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
 
     if (!ggml_metal_prof_nobarrier()) {
         ggml_metal_encoder_memory_barrier(ctx->enc);
+        g_metal_nbar++;
     }
 
     ggml_mem_ranges_reset(ctx->mem_ranges);
@@ -339,6 +351,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 
         if (!is_concurrent) {
             ggml_metal_op_concurrency_reset(ctx);
+            // GGML_METAL_PROF_BARLOG: the node that forced each barrier, in graphs with > 5000 nodes
+            static const bool barlog = getenv("GGML_METAL_PROF_BARLOG") != nullptr;
+            if (barlog && ctx->n_nodes_graph() > 5000) {
+                fprintf(stderr, "barlog %s %s\n", ggml_op_desc(node), ggml_get_name(node));
+            }
         }
 
         if (ctx->debug_graph > 0) {
@@ -2751,6 +2768,12 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// smallest batch that uses the few-token kernels for K-quants (GGML_METAL_KQ_EXT_MIN, diagnostic)
+static int ggml_metal_kq_ext_min() {
+    static const int v = getenv("GGML_METAL_KQ_EXT_MIN") ? atoi(getenv("GGML_METAL_KQ_EXT_MIN")) : 4;
+    return v;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2809,7 +2832,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_Q6_K ||
            op->src[0]->type == GGML_TYPE_Q2_K ||
            op->src[0]->type == GGML_TYPE_Q3_K ||
-           false) && (ne11 >= 4 && ne11 <= 8)
+           false) && (ne11 >= ggml_metal_kq_ext_min() && ne11 <= 8)
          )
         )
        ) {

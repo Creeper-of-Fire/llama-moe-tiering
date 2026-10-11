@@ -402,6 +402,19 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // graph cache (LLAMA_GRAPH_CACHE): per small-batch shape, a scheduler with its allocated graph
+    struct graph_cache_entry {
+        uint64_t key      = 0;
+        uint64_t last_use = 0;
+        llm_graph_result * active_ptr = nullptr; // == res.get() when res is the graph allocated in sched
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+    };
+    std::vector<graph_cache_entry> graph_cache;
+    uint64_t graph_cache_tick = 0;
+    int      graph_cache_max  = -1;
+    graph_cache_entry * graph_cache_get(uint64_t key);
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
