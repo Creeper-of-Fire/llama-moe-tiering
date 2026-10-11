@@ -65,7 +65,7 @@ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt)
     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1)) {
         return GGML_METAL_MMA_KIND_BLK;
     }
-    return (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K) ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN; // q4_K: the q5_K kernel with the 5th bit 0
+    return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
 }
 
 int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op) {
