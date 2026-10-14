@@ -1,3 +1,4 @@
+#include "../llama-moe-cache.h"
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -1202,6 +1203,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
+
+    // MoE cache prefetch: the router of the next layer applied to this layer's MoE input predicts its experts
+    if (moe_cache != nullptr && cur->ne[1] <= 8 && moe_cache->want_pred(il) && model.layers[il + 1].ffn_gate_inp != nullptr) {
+        ggml_tensor * pl = ggml_mul_mat(ctx0, model.layers[il + 1].ffn_gate_inp, cur);
+        ggml_tensor * pt = ggml_top_k(ctx0, pl, moe_cache->pred_k());
+        if (!ggml_is_contiguous(pt)) {
+            pt = ggml_cont(ctx0, pt);
+        }
+        ggml_set_output(pt);
+        cb(pt, "ffn_moe_pred", il);
+        ggml_build_forward_expand(gf, pt);
+        moe_cache->set_pred(il, pt);
+    }
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,

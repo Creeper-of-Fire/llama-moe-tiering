@@ -226,6 +226,7 @@ struct llama_context {
             int64_t                          t_loop_start);
 
 private:
+    double ub_time_sum[17] = {}; int ub_time_cnt[17] = {}; int64_t ub_time_n = 0;
     //
     // output
     //

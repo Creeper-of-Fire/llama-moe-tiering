@@ -1,11 +1,15 @@
 #include "llama-moe-cache.h"
 
+#include <chrono>
+#include <cstdlib>
+
 #include "llama-impl.h"
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -234,6 +238,14 @@ struct llama_moe_cache::impl {
         if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
             throw std::runtime_error("MoE cache does not support tensor parallelism");
         }
+        fetch = getenv("LLAMA_MOE_CACHE_FETCH") && atoi(getenv("LLAMA_MOE_CACHE_FETCH")) != 0;
+        if (getenv("LLAMA_MOE_FETCH_POOL")) {
+            f_pool = std::max(8, atoi(getenv("LLAMA_MOE_FETCH_POOL")));
+        }
+        if (fetch && devices.size() != 1) {
+            LLAMA_LOG_WARN("%s: the GPU-side lookup needs a single GPU, disabled\n", __func__);
+            fetch = false;
+        }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
@@ -323,12 +335,20 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
-            g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            if (fetch && g.n_slots <= f_trans + 2*n_expert_used) {
+                LLAMA_LOG_WARN("%s: MoE cache too small for the transient slots of the GPU-side lookup, disabled\n", __func__);
+                fetch = false;
+            }
+            // with the GPU-side lookup, the last f_trans slots are transient: misses beyond the free slots of a layer go there
+            g.lru.init(model.layers.size(), n_expert, fetch ? g.n_slots - f_trans : g.n_slots);
             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
             n_tensors_host  += g.layers.size();
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
+        }
+        if (fetch) {
+            n_tensors[0] += 3; // state, desc and pools
         }
 
         auto init_ctx = [](size_t n_tensors) {
@@ -384,6 +404,22 @@ struct llama_moe_cache::impl {
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
         }
 
+        if (fetch && devices[0].ctx) {
+            f_n_expert = groups[0].ref[0]->ne[2];
+            for (const group & g : groups) {
+                GGML_ASSERT(g.ref[0]->ne[2] == f_n_expert);
+            }
+            f_row   = ggml_moe_fetch_state_size(f_n_expert, f_trace);
+            f_state = ggml_new_tensor_2d(devices[0].ctx.get(), GGML_TYPE_I32, f_row, (int64_t) layers.size());
+            f_desc  = ggml_new_tensor_2d(devices[0].ctx.get(), GGML_TYPE_I64, 16, (int64_t) layers.size());
+            ggml_set_name(f_state, "moe_cache.fetch_state");
+            f_pools = ggml_new_tensor_2d(devices[0].ctx.get(), GGML_TYPE_I32, 1 + f_pool, (int64_t) groups.size());
+            ggml_set_name(f_pools, "moe_cache.fetch_pools");
+            ggml_set_name(f_desc,  "moe_cache.fetch_desc");
+        } else {
+            fetch = false;
+        }
+
         if (model.hparams.no_alloc) {
             // only used to measure the memory use, see llama_context::memory_breakdown
             for (device & d : devices) {
@@ -435,6 +471,17 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+        init_prefetch();
+
+        // optionally page-lock the host experts: the misses are then uploaded by DMA at full PCIe speed without blocking the host
+        // (the GPU-side lookup reads them from the GPU, so it needs them page-locked too)
+        if (fetch || (getenv("LLAMA_MOE_CACHE_PIN") && atoi(getenv("LLAMA_MOE_CACHE_PIN")) != 0)) {
+            pin_host_experts();
+        }
+        if (fetch && !model.hparams.no_alloc) {
+            init_fetch();
+        }
+
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
             if (d.host_bytes == 0) {
@@ -457,6 +504,327 @@ struct llama_moe_cache::impl {
 
     ~impl() {
         log_stats();
+        if (pf_event) {
+            ggml_backend_event_free(pf_event);
+        }
+        if (pf_backend) {
+            ggml_backend_free(pf_backend);
+        }
+        for (const auto & p : pinned) {
+            p.unregister_fn(p.addr);
+        }
+    }
+
+    typedef bool (*register_host_buffer_t)(void * buffer, size_t size);
+    typedef void (*unregister_host_buffer_t)(void * buffer);
+    struct pinned_range {
+        void * addr;
+        size_t size;
+        unregister_host_buffer_t unregister_fn;
+    };
+    std::vector<pinned_range> pinned;
+
+    // GPU-side lookup (LLAMA_MOE_CACHE_FETCH=1): see ggml_moe_fetch
+    bool    fetch   = false;
+    int32_t f_pool  = 256; // free slots per group, shared by its layers, refilled between forwards
+    int32_t f_trace = 96; // distinct experts per layer and forward (8 tokens x 10 experts fit)
+    int32_t f_trans = 24; // transient slots at the end of each group
+    int32_t f_row   = 0;
+    int32_t f_n_expert = 0;
+    ggml_tensor * f_state = nullptr; // I32 [f_row, n_layer]
+    ggml_tensor * f_desc  = nullptr; // I64 [16, n_layer]
+    ggml_tensor * f_pools = nullptr; // I32 [1 + f_pool, n_group]
+    std::vector<int32_t> f_pool_host;
+    std::vector<float>   f_peak; // [group] decaying peak of the misses per forward
+    std::vector<int32_t> f_host;
+    std::vector<std::vector<uint8_t>> f_reserved; // [group][slot]: in the free pool
+    size_t f_hit = 0, f_new = 0, f_tr = 0, f_evict = 0, f_forwards = 0, f_mismatch = 0, f_calls = 0;
+
+    void init_fetch() {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
+        typedef void * (*dev_ptr_t)(void *);
+        auto dev_ptr = (dev_ptr_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_buffer_device_ptr");
+        if (!dev_ptr || pinned.empty()) {
+            LLAMA_LOG_WARN("%s: no device address for the page-locked experts, GPU-side lookup disabled\n", __func__);
+            fetch = false;
+            return;
+        }
+        std::vector<uintptr_t> dev_base(pinned.size());
+        for (size_t i = 0; i < pinned.size(); ++i) {
+            dev_base[i] = (uintptr_t) dev_ptr(pinned[i].addr);
+        }
+        auto dev_of = [&](const void * p) -> uintptr_t {
+            for (size_t i = 0; i < pinned.size(); ++i) {
+                const uintptr_t a = (uintptr_t) pinned[i].addr;
+                if ((uintptr_t) p >= a && (uintptr_t) p < a + pinned[i].size && dev_base[i] != 0) {
+                    return dev_base[i] + ((uintptr_t) p - a);
+                }
+            }
+            return 0;
+        };
+        std::vector<int64_t> desc(16*layers.size(), 0);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0) {
+                continue;
+            }
+            const group & g = groups[l.ig];
+            GGML_ASSERT(l.experts.size() <= 3);
+            desc[16*il + 0] = (int64_t) l.experts.size();
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const uintptr_t d = dev_of(l.experts[ip]->data);
+                if (d == 0) {
+                    LLAMA_LOG_WARN("%s: %s is not page-locked, GPU-side lookup disabled\n", __func__, l.experts[ip]->name);
+                    fetch = false;
+                    return;
+                }
+                desc[16*il + 1 + 3*ip] = (int64_t) d;
+                desc[16*il + 2 + 3*ip] = (int64_t) l.experts[ip]->nb[2];
+                desc[16*il + 3 + 3*ip] = (int64_t) (uintptr_t) g.banks[ip]->data;
+                GGML_ASSERT(g.banks[ip]->nb[2] == l.experts[ip]->nb[2]);
+            }
+        }
+        ggml_backend_tensor_set(f_desc, desc.data(), 0, ggml_nbytes(f_desc));
+
+        f_host.assign((size_t) f_row*layers.size(), 0);
+        f_pool_host.assign((size_t) (1 + f_pool)*groups.size(), 0);
+        f_peak.assign(groups.size(), 8.0f);
+        f_reserved.resize(groups.size());
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            f_reserved[ig].assign(groups[ig].lru.n_slots, 0);
+        }
+        begin_forward_impl(/*read =*/ false);
+        LLAMA_LOG_WARN("%s: GPU-side MoE cache lookup: %d free slots per group, %d transient slots, state %.1f KiB, %zu groups, %d + %d slots in group 0\n", __func__,
+                f_pool, f_trans, ggml_nbytes(f_state)/1024.0, groups.size(), groups[0].lru.n_slots, groups.size() > 1 ? groups[1].lru.n_slots : 0);
+    }
+
+    bool fetch_enabled(int32_t il, int64_t n_tokens) const {
+        return fetch && il >= 0 && il < (int32_t) layers.size() && layers[il].ig >= 0 && n_tokens <= 8 && n_tokens*n_expert_used <= f_trace;
+    }
+
+    ggml_tensor * fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids) const {
+        const group & g = groups[layers[il].ig];
+        ggml_tensor * st = ggml_view_1d(ctx, f_state, f_row, il*f_state->nb[1]);
+        ggml_tensor * de = ggml_view_1d(ctx, f_desc, 16, il*f_desc->nb[1]);
+        ggml_tensor * po = ggml_view_1d(ctx, f_pools, 1 + f_pool, layers[il].ig*f_pools->nb[1]);
+        return ggml_moe_fetch(ctx, ids, st, de, po, f_n_expert, f_trace, g.lru.n_slots, f_trans);
+    }
+
+    void begin_forward() {
+        if (fetch) {
+            begin_forward_impl(/*read =*/ true);
+        }
+    }
+
+    void begin_forward_impl(bool read) {
+        ggml_backend_t be = devices[0].backend;
+        const int32_t NE = f_n_expert;
+        const int32_t o_nt = NE, o_tr = NE + 1, o_nm = o_tr + 2*f_trace;
+
+        if (read) {
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(f_state, f_host.data(), 0, ggml_nbytes(f_state));
+            ggml_backend_tensor_get(f_pools, f_pool_host.data(), 0, ggml_nbytes(f_pools));
+            f_forwards++;
+        }
+        f_calls++;
+
+        // 1. the trace of the last forward: the hits are touched, the new experts are bound to the slot the GPU gave them
+        std::vector<int32_t> miss_g(groups.size(), 0);
+        for (size_t il = 0; read && il < layers.size(); ++il) {
+            if (layers[il].ig < 0) {
+                continue;
+            }
+            group & g = groups[layers[il].ig];
+            const int32_t * row = &f_host[(size_t) f_row*il];
+            const int32_t nt = std::min(row[o_nt], f_trace);
+            for (int32_t t = 0; t < nt; ++t) {
+                const int32_t e = row[o_tr + 2*t];
+                const int32_t v = row[o_tr + 2*t + 1];
+                const int32_t s = v & ((1 << 29) - 1);
+                if (v & ((1 << 29) | (1 << 30))) {
+                    miss_g[layers[il].ig]++;
+                }
+                if (v & (1 << 29)) {
+                    f_tr++;
+                    continue;
+                }
+                if (s < 0 || s >= g.lru.n_slots || e < 0 || e >= NE) {
+                    continue;
+                }
+                if (v & (1 << 30)) {
+                    const int32_t key = (int32_t) il*NE + e;
+                    if (g.lru.key_of[s] >= 0 && g.lru.key_of[s] != key) {
+                        g.lru.slot_map[g.lru.key_of[s] / NE][g.lru.key_of[s] % NE] = -1;
+                    }
+                    if (g.lru.slot_map[il][e] >= 0 && g.lru.slot_map[il][e] != s) {
+                        g.lru.key_of[g.lru.slot_map[il][e]] = -1;
+                    }
+                    g.lru.key_of[s]       = key;
+                    g.lru.slot_map[il][e] = s;
+                    g.lru.touch(s);
+                    f_new++;
+                } else if (g.lru.slot_map[il][e] == s) {
+                    g.lru.touch(s);
+                    f_hit++;
+                } else {
+                    f_mismatch++;
+                }
+            }
+        }
+
+        // 2. the free pool of each group: the slots the GPU did not take stay if nothing took them since, the rest are the least
+        //    recently used slots (evicted now)
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            auto & reserved = f_reserved[ig];
+            std::fill(reserved.begin(), reserved.end(), 0);
+            int32_t * pl = &f_pool_host[(size_t) (1 + f_pool)*ig];
+            int32_t n = 0;
+            const int32_t left = read ? std::min(std::max(pl[0], 0), f_pool) : 0;
+            for (int32_t i = 0; i < left; ++i) {
+                const int32_t s = pl[1 + i];
+                if (s >= 0 && s < g.lru.n_slots && g.lru.key_of[s] < 0 && !reserved[s]) {
+                    reserved[s] = 1;
+                    pl[1 + n++] = s;
+                }
+            }
+            if (read) {
+                f_peak[ig] = std::max((float) miss_g[ig], 0.9f*f_peak[ig]);
+            }
+            const int32_t want = std::min(f_pool, std::max(8, (int32_t) (1.5f*f_peak[ig]) + 4));
+            for (int32_t guard = 0; n < want && guard < g.lru.n_slots; ++guard) {
+                const int32_t v = g.lru.head;
+                g.lru.touch(v);
+                if (reserved[v]) {
+                    continue;
+                }
+                const int32_t key = g.lru.key_of[v];
+                if (key >= 0) {
+                    g.lru.slot_map[key / NE][key % NE] = -1;
+                    g.lru.key_of[v] = -1;
+                    f_evict++;
+                }
+                reserved[v] = 1;
+                pl[1 + n++] = v;
+            }
+            pl[0] = n;
+        }
+
+        // 3. the slot maps from the host (large batches may have changed them), empty trace and miss list
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].ig < 0) {
+                continue;
+            }
+            int32_t * row = &f_host[(size_t) f_row*il];
+            memcpy(row, groups[layers[il].ig].lru.slot_map[il], NE*sizeof(int32_t));
+            row[o_nt] = 0;
+            row[o_nm] = 0;
+        }
+        ggml_backend_tensor_set_async(be, f_state, f_host.data(), 0, ggml_nbytes(f_state));
+        ggml_backend_tensor_set_async(be, f_pools, f_pool_host.data(), 0, ggml_nbytes(f_pools));
+
+        static const int log_every = getenv("LLAMA_MOE_CACHE_LOG") ? atoi(getenv("LLAMA_MOE_CACHE_LOG")) : 0;
+        if (read && log_every > 0 && f_forwards % (size_t) std::max(1, log_every/48) == 0) {
+            LLAMA_LOG_WARN("moe_cache_fetch: %zu forwards: hit %zu, new %zu, transient %zu, evicted %zu, mismatched hits %zu, calls %zu (hit %.1f%%, %.2f misses per layer-forward)\n",
+                    f_forwards, f_hit, f_new, f_tr, f_evict, f_mismatch, f_calls, 100.0*f_hit/std::max<size_t>(1, f_hit + f_new + f_tr),
+                    (double) (f_new + f_tr)/std::max<size_t>(1, f_forwards*layers.size()));
+            f_hit = f_new = f_tr = f_evict = f_mismatch = f_calls = 0; f_forwards = 0;
+        }
+    }
+
+    // prefetch of the predicted experts of the next layer (LLAMA_MOE_CACHE_PREFETCH=K)
+    int32_t pf_k = 0;
+    mutable std::vector<ggml_tensor *> pred; // [n_layer] top-K router ids of layer il+1 computed from the MoE input of layer il
+    ggml_backend_t       pf_backend = nullptr;
+    ggml_backend_event_t pf_event   = nullptr;
+    bool                 pf_pending = false;
+    std::vector<int32_t> pf_ids;
+    std::vector<moe_cache_lru::fill> pf_fills;
+    size_t pf_bytes = 0, pf_n = 0;
+    std::vector<std::vector<int32_t>> pf_last; // [n_layer] predicted ids for layer il (from layer il-1), per token
+    size_t pr_sel = 0, pr_in = 0;              // selected (token, expert) pairs and those in the prediction of the same token
+    size_t pr_miss = 0, pr_miss_in = 0;        // experts missing before this lookup (distinct) and those any token predicted
+
+    void init_prefetch() {
+        pf_k = getenv("LLAMA_MOE_CACHE_PREFETCH") ? atoi(getenv("LLAMA_MOE_CACHE_PREFETCH")) : 0;
+        pred.assign(layers.size(), nullptr);
+        if (pf_k <= 0) {
+            return;
+        }
+        if (devices.size() != 1) {
+            LLAMA_LOG_WARN("%s: prefetch needs a single GPU, disabled\n", __func__);
+            pf_k = 0;
+            return;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(devices[0].backend);
+        pf_backend = ggml_backend_dev_init(dev, nullptr);
+        pf_event   = ggml_backend_event_new(dev);
+        if (!pf_backend || !pf_event) {
+            LLAMA_LOG_WARN("%s: no second stream or events on %s, prefetch disabled\n", __func__, ggml_backend_dev_name(dev));
+            pf_k = 0;
+            return;
+        }
+        LLAMA_LOG_WARN("%s: prefetching the top %d predicted experts of the next layer on a second stream\n", __func__, pf_k);
+    }
+
+    bool want_pred(int32_t il) const {
+        return pf_k > 0 && il + 1 < (int32_t) layers.size() && layers[il].ig >= 0 && layers[il + 1].ig >= 0;
+    }
+
+    void set_pred(int32_t il, ggml_tensor * t) const {
+        pred[il] = t;
+    }
+
+    void pin_host_experts() {
+        const size_t page = 4096;
+        for (device & d : devices) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
+            auto reg_fn   = (register_host_buffer_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+            auto unreg_fn = (unregister_host_buffer_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+            if (!reg_fn || !unreg_fn) {
+                LLAMA_LOG_WARN("%s: %s cannot page-lock host memory\n", __func__, ggml_backend_name(d.backend));
+                continue;
+            }
+#ifndef _WIN32
+            setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
+#endif
+            // the address ranges of the experts of the layers this device caches, merged and page aligned
+            std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+            for (const group & g : groups) {
+                if (&devices[g.id] != &d) {
+                    continue;
+                }
+                for (int32_t il : g.layers) {
+                    for (const ggml_tensor * w : layers[il].experts) {
+                        const uintptr_t a = (uintptr_t) w->data & ~(uintptr_t) (page - 1);
+                        const uintptr_t b = ((uintptr_t) w->data + ggml_nbytes(w) + page - 1) & ~(uintptr_t) (page - 1);
+                        ranges.emplace_back(a, b);
+                    }
+                }
+            }
+            std::sort(ranges.begin(), ranges.end());
+            std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+            for (const auto & r : ranges) {
+                if (!merged.empty() && r.first <= merged.back().second) {
+                    merged.back().second = std::max(merged.back().second, r.second);
+                } else {
+                    merged.push_back(r);
+                }
+            }
+            size_t ok_bytes = 0, fail_bytes = 0;
+            const int64_t t0 = ggml_time_us();
+            for (const auto & r : merged) {
+                if (reg_fn((void *) r.first, r.second - r.first)) {
+                    pinned.push_back({ (void *) r.first, r.second - r.first, unreg_fn });
+                    ok_bytes += r.second - r.first;
+                } else {
+                    fail_bytes += r.second - r.first;
+                }
+            }
+            LLAMA_LOG_WARN("%s: page-locked %.2f GiB of host experts in %zu ranges (%.2f GiB failed) in %.2f s\n", __func__,
+                    ok_bytes/1073741824.0, pinned.size(), fail_bytes/1073741824.0, (ggml_time_us() - t0)/1e6);
+        }
     }
 
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
@@ -545,9 +913,33 @@ struct llama_moe_cache::impl {
         }
         GGML_ASSERT(ggml_is_contiguous(sel));
 
+        static const int log_every = getenv("LLAMA_MOE_CACHE_LOG") ? atoi(getenv("LLAMA_MOE_CACHE_LOG")) : 0;
+        const auto t0 = std::chrono::steady_clock::now();
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        const auto t1 = std::chrono::steady_clock::now();
+
+        // the prefetch stream may still be writing slots: the uploads and the MoE of this layer come after it
+        if (pf_pending) {
+            ggml_backend_event_wait(backend, pf_event);
+            pf_pending = false;
+        }
+
+        // prediction quality against what the router selected
+        if (pf_k > 0 && ids.size() <= (size_t) 8*n_expert_used && pf_last.size() == layers.size() && !pf_last[il].empty()) {
+            const auto & pv = pf_last[il];
+            const size_t n_tok = ids.size() / n_expert_used;
+            if (pv.size() == n_tok * (size_t) pf_k) {
+                for (size_t t = 0; t < n_tok; ++t) {
+                    for (int32_t j = 0; j < n_expert_used; ++j) {
+                        const int32_t e = ids[t*n_expert_used + j];
+                        pr_sel++;
+                        pr_in += std::find(pv.begin() + t*pf_k, pv.begin() + (t + 1)*pf_k, e) != pv.begin() + (t + 1)*pf_k;
+                    }
+                }
+            }
+        }
 
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids.data(), ids.size(), fills, n_hit)) {
@@ -578,6 +970,59 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+
+        // prefetch the predicted experts of the next layer on the second stream (small batches only)
+        const int64_t n_tok_sel = sel->ne[1];
+        ggml_tensor * pt = pred[il];
+        if (pf_k > 0 && pt != nullptr && ids.size() <= (size_t) 8*n_expert_used && pt->ne[1] == n_tok_sel && pt->type == GGML_TYPE_I32 &&
+                ggml_is_contiguous(pt) && il + 1 < (int32_t) layers.size() && layers[il + 1].ig >= 0) {
+            pf_ids.resize(ggml_nelements(pt));
+            ggml_backend_tensor_get(pt, pf_ids.data(), 0, ggml_nbytes(pt)); // computed in an earlier split, already synchronized
+            if (pf_last.size() != layers.size()) {
+                pf_last.resize(layers.size());
+            }
+            pf_last[il + 1] = pf_ids;
+            const layer & ln = layers[il + 1];
+            group & gn = groups[ln.ig];
+            size_t n_hit_pf = 0;
+            if (gn.lru.plan(il + 1, pf_ids.data(), pf_ids.size(), pf_fills, n_hit_pf) && !pf_fills.empty()) {
+                for (size_t ip = 0; ip < ln.experts.size(); ++ip) {
+                    const ggml_tensor * w    = ln.experts[ip];
+                    ggml_tensor       * bank = gn.banks[ip];
+                    const size_t expert_size = w->nb[2];
+                    for (size_t i = 0; i < pf_fills.size();) {
+                        size_t n = 1;
+                        while (i + n < pf_fills.size() && pf_fills[i + n].expert == pf_fills[i].expert + (int32_t) n && pf_fills[i + n].slot == pf_fills[i].slot + (int32_t) n) {
+                            n++;
+                        }
+                        ggml_backend_tensor_set_async(pf_backend, bank, (const uint8_t *) w->data + pf_fills[i].expert*expert_size, pf_fills[i].slot*expert_size, n*expert_size);
+                        pf_bytes += n*expert_size;
+                        i += n;
+                    }
+                }
+                pf_n += pf_fills.size();
+                ggml_backend_event_record(pf_event, pf_backend);
+                pf_pending = true;
+            }
+        }
+
+        if (log_every > 0 && ids.size() <= (size_t) 8*n_expert_used) {
+            static double t_sync = 0, t_set = 0; static size_t n_call = 0, h0 = 0, m0 = 0, b0 = 0;
+            const auto t2 = std::chrono::steady_clock::now();
+            t_sync += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            t_set  += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            if (++n_call % log_every == 0) {
+                const size_t h = stats_small.hits - h0, m = stats_small.misses - m0, b = stats_small.bytes - b0;
+                LLAMA_LOG_WARN("moe_cache_time: %zu lookups: hit %.1f%%, uploaded %.1f MiB (%.2f MiB/lookup), sync %.1f ms (%.3f/lookup), set %.1f ms (%.3f/lookup)\n",
+                        (size_t) log_every, 100.0*h/std::max<size_t>(1, h + m), b/1048576.0, b/1048576.0/log_every, t_sync, t_sync/log_every, t_set, t_set/log_every);
+                if (pf_k > 0) {
+                    LLAMA_LOG_WARN("moe_cache_time: prefetched %zu experts, %.1f MiB (%.2f MiB/lookup), selected in predicted top %d: %.1f%%\n",
+                            pf_n, pf_bytes/1048576.0, pf_bytes/1048576.0/log_every, pf_k, 100.0*pr_in/std::max<size_t>(1, pr_sel));
+                    pf_n = 0; pf_bytes = 0; pr_in = 0; pr_sel = 0;
+                }
+                t_sync = t_set = 0; h0 = stats_small.hits; m0 = stats_small.misses; b0 = stats_small.bytes;
+            }
+        }
 
         return true;
     }
@@ -611,6 +1056,30 @@ ggml_backend_t llama_moe_cache::backend(int32_t il) const {
 
 ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
     return pimpl->get_slot_map(il, n_tokens, n_expert_used);
+}
+
+bool llama_moe_cache::fetch_enabled(int32_t il, int64_t n_tokens) const {
+    return pimpl->fetch_enabled(il, n_tokens);
+}
+
+ggml_tensor * llama_moe_cache::fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids) const {
+    return pimpl->fetch_slots(ctx, il, ids);
+}
+
+void llama_moe_cache::begin_forward() {
+    pimpl->begin_forward();
+}
+
+bool llama_moe_cache::want_pred(int32_t il) const {
+    return pimpl->want_pred(il);
+}
+
+int32_t llama_moe_cache::pred_k() const {
+    return pimpl->pf_k;
+}
+
+void llama_moe_cache::set_pred(int32_t il, ggml_tensor * t) const {
+    pimpl->set_pred(il, t);
 }
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {

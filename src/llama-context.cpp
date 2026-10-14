@@ -1969,7 +1969,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         graph_cache_swap gcs(this, gce, n_outputs > 0);
 
+        static const int ub_time_every = getenv("LLAMA_UBATCH_TIME") ? atoi(getenv("LLAMA_UBATCH_TIME")) : 0;
+        const int64_t t_ub0 = ub_time_every > 0 ? ggml_time_us() : 0;
+        if (moe_cache) {
+            moe_cache->begin_forward();
+        }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (ub_time_every > 0 && ubatch.n_tokens <= 16) {
+            synchronize();
+            ub_time_sum[ubatch.n_tokens] += (ggml_time_us() - t_ub0)/1000.0;
+            ub_time_cnt[ubatch.n_tokens] += 1;
+            if (++ub_time_n % ub_time_every == 0) {
+                std::string line;
+                for (int i = 1; i <= 16; ++i) {
+                    if (ub_time_cnt[i] > 0) {
+                        line += " B" + std::to_string(i) + "=" + std::to_string(ub_time_sum[i]/ub_time_cnt[i]).substr(0, 6) + "ms(x" + std::to_string(ub_time_cnt[i]) + ")";
+                    }
+                    ub_time_sum[i] = 0; ub_time_cnt[i] = 0;
+                }
+                LLAMA_LOG_WARN("ubatch_time ctx %p:%s\n", (void *) this, line.c_str());
+            }
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module

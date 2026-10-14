@@ -1,3 +1,5 @@
+#include <set>
+#include <unordered_map>
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -62,6 +64,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
+#include "ggml-cuda/moe-fetch.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -1903,6 +1906,23 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     return true;
 }
 
+static void ggml_cuda_mmdbg(const char * path, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    static const bool on = getenv("GGML_CUDA_MMDBG") != nullptr;
+    if (!on) return;
+    static std::set<std::string> seen;
+    std::string nm = dst->name; while (!nm.empty() && isdigit((unsigned char) nm.back())) nm.pop_back();
+    char key[512];
+    snprintf(key, sizeof(key), "%s %s [%lld %lld %lld] nb[%zu %zu %zu] view=%d buf=%s x %s [%lld %lld %lld] nb[%zu %zu %zu] cont=%d -> %s",
+        nm.c_str(), ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], (long long) src0->ne[2],
+        src0->nb[0], src0->nb[1], src0->nb[2], src0->view_src != nullptr,
+        src0->buffer ? (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ? "weights" : "compute") : "-",
+        ggml_type_name(src1->type), (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2],
+        src1->nb[0], src1->nb[1], src1->nb[2], ggml_is_contiguous(src1), path);
+    if (seen.insert(key).second && seen.size() < 200) {
+        fprintf(stderr, "cuda-mmdbg: %s\n", key);
+    }
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1916,6 +1936,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        ggml_cuda_mmdbg(bad_padding_clear ? "cublas(bad padding)" : "cublas(types)", src0, src1, dst);
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
     }
@@ -1926,6 +1947,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
+        ggml_cuda_mmdbg("mmvf", src0, src1, dst);
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -1944,6 +1966,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        ggml_cuda_mmdbg("mmf", src0, src1, dst);
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -1955,6 +1978,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
     }
+    ggml_cuda_mmdbg("cublas(fallback)", src0, src1, dst);
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
@@ -2476,6 +2500,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
+            break;
+        case GGML_OP_MOE_FETCH:
+            ggml_cuda_op_moe_fetch(ctx, dst);
             break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
@@ -4396,6 +4423,196 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
+// ---- GGML_CUDA_OPPROF (profiling) ----
+#include <map>
+#include <string>
+static int ggml_cuda_opprof_every() {
+    static const int v = getenv("GGML_CUDA_OPPROF") ? atoi(getenv("GGML_CUDA_OPPROF")) : 0;
+    return v;
+}
+struct ggml_cuda_opprof_state {
+    std::vector<cudaEvent_t> ev;
+    std::vector<std::string> label;
+    std::map<std::string, std::pair<double, int64_t>> acc;
+    int n_graphs = 0;
+    double total = 0.0;
+    int n_marks = 0;
+    bool active = false;
+};
+static ggml_cuda_opprof_state & ggml_cuda_opprof() { static ggml_cuda_opprof_state st; return st; }
+static void ggml_cuda_opprof_mark(cudaStream_t stream, const ggml_tensor * node) {
+    auto & st = ggml_cuda_opprof();
+    if (!st.active) return;
+    if ((int) st.ev.size() <= st.n_marks) {
+        cudaEvent_t e; CUDA_CHECK(cudaEventCreate(&e)); st.ev.push_back(e); st.label.emplace_back();
+    }
+    std::string name = node ? node->name : "end";
+    while (!name.empty() && (isdigit((unsigned char) name.back()))) name.pop_back();
+    if (!name.empty() && name.back() == '-') name.pop_back();
+    std::string lab = node ? std::string(ggml_op_name(node->op)) : "end";
+    if (node && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]) {
+        lab += std::string("[") + ggml_type_name(node->src[0]->type) + "]";
+    }
+    if (node && node->op == GGML_OP_UNARY) lab += std::string("[") + ggml_unary_op_name(ggml_get_unary_op(node)) + "]";
+    if (node && node->op == GGML_OP_GLU) lab += std::string("[") + ggml_glu_op_name(ggml_get_glu_op(node)) + "]";
+    lab += " " + name + " B" + std::to_string(node ? node->ne[1] : 0);
+    st.label[st.n_marks] = lab;
+    CUDA_CHECK(cudaEventRecord(st.ev[st.n_marks], stream));
+    st.n_marks++;
+}
+static void ggml_cuda_opprof_begin(const ggml_cgraph * cgraph, cudaStream_t stream) {
+    auto & st = ggml_cuda_opprof();
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
+    st.active = ggml_cuda_opprof_every() > 0 && cgraph->n_nodes > 20 && cs == cudaStreamCaptureStatusNone;
+    st.n_marks = 0;
+}
+static void ggml_cuda_opprof_end(cudaStream_t stream) {
+    auto & st = ggml_cuda_opprof();
+    if (!st.active) return;
+    ggml_cuda_opprof_mark(stream, nullptr);
+    CUDA_CHECK(cudaEventSynchronize(st.ev[st.n_marks - 1]));
+    double tot = 0;
+    for (int i = 0; i + 1 < st.n_marks; ++i) {
+        float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, st.ev[i], st.ev[i + 1]));
+        auto & a = st.acc[st.label[i]]; a.first += ms; a.second += 1; tot += ms;
+    }
+    st.total += tot;
+    {
+        static int dumped = 0;
+        if (dumped < 3 && getenv("GGML_CUDA_OPPROF_DUMP") && st.n_marks > 50 && st.label[0].find(" B4") != std::string::npos) {
+            dumped++;
+            for (int i = 0; i + 1 < st.n_marks; ++i) {
+                float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, st.ev[i], st.ev[i + 1]));
+                fprintf(stderr, "cuda-dump %d: %3d %7.1f us  %s\n", dumped, i, ms*1000, st.label[i].c_str());
+            }
+        }
+    }
+    { static double marks = 0; static int ng = 0; marks += st.n_marks - 1; if (++ng % ggml_cuda_opprof_every() == 0) { fprintf(stderr, "cuda-opprof: kernels per graph %.1f\n", marks/ng); marks = 0; ng = 0; } }
+    st.active = false;
+    if (++st.n_graphs % ggml_cuda_opprof_every() == 0) {
+        std::vector<std::pair<double, std::string>> v;
+        for (auto & kv : st.acc) v.push_back({kv.second.first, kv.first});
+        std::sort(v.rbegin(), v.rend());
+        const int n = st.n_graphs;
+        fprintf(stderr, "cuda-opprof: %d graphs, GPU %.3f ms per graph\n", n, st.total/n);
+        for (size_t i = 0; i < v.size() && i < 40; ++i) {
+            fprintf(stderr, "cuda-opprof: %7.3f ms %5.1f%% %6.1f/graph  %s\n", v[i].first/n, 100*v[i].first/st.total, (double) st.acc[v[i].second].second/n, v[i].second.c_str());
+        }
+        st.acc.clear(); st.total = 0; st.n_graphs = 0;
+    }
+}
+// ---- end GGML_CUDA_OPPROF ----
+
+// ---- GGML_CUDA_GPROF (profiling with the CUDA graphs on) ----
+static int ggml_cuda_gprof_every() {
+    static const int v = getenv("GGML_CUDA_GPROF") ? atoi(getenv("GGML_CUDA_GPROF")) : 0;
+    return v;
+}
+struct ggml_cuda_gprof_graph {
+    std::vector<cudaEvent_t> ev;
+    std::vector<std::string> label;
+    int n = 0;
+};
+struct ggml_cuda_gprof_state {
+    std::unordered_map<const void *, ggml_cuda_gprof_graph> graphs;
+    ggml_cuda_gprof_graph * capturing = nullptr;
+    std::map<std::string, std::pair<double, int64_t>> acc;
+    double total = 0.0;
+    int64_t n_launch = 0, n_kernels = 0;
+};
+static ggml_cuda_gprof_state & ggml_cuda_gprof() { static ggml_cuda_gprof_state st; return st; }
+static std::string ggml_cuda_gprof_label(const ggml_tensor * node) {
+    if (!node) return "end";
+    std::string name = node->name;
+    while (!name.empty() && isdigit((unsigned char) name.back())) name.pop_back();
+    if (!name.empty() && name.back() == '-') name.pop_back();
+    std::string lab = ggml_op_name(node->op);
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]) {
+        lab += std::string("[") + ggml_type_name(node->src[0]->type) + " " + std::to_string(node->src[0]->ne[0]) + "x" + std::to_string(node->src[0]->ne[1]) + "]";
+    }
+    if (node->op == GGML_OP_UNARY) lab += std::string("[") + ggml_unary_op_name(ggml_get_unary_op(node)) + "]";
+    if (node->op == GGML_OP_GLU) lab += std::string("[") + ggml_glu_op_name(ggml_get_glu_op(node)) + "]";
+    return lab + " " + name + " B" + std::to_string(node->ne[1]);
+}
+static void ggml_cuda_gprof_capture_begin(const void * key) {
+    auto & st = ggml_cuda_gprof();
+    st.capturing = &st.graphs[key];
+    st.capturing->n = 0;
+}
+static const char * ggml_cuda_gprof_section(const ggml_tensor * node) {
+    const std::string nm = node->name;
+    auto has = [&](const char * x) { return nm.find(x) != std::string::npos; };
+    if (has("ffn_moe")) return "moe";
+    if (has("shexp") || has("shared_expert") || has("ffn_gate") || has("ffn_up") || has("ffn_swiglu") || has("ffn_out")) return "shexp";
+    if (has("hc_") || node->op == GGML_OP_DSV4_HC_PRE || node->op == GGML_OP_DSV4_HC_POST) return "hc";
+    if (node->op == GGML_OP_GATED_DELTA_NET || node->op == GGML_OP_SSM_CONV || has("conv") || has("linear_attn") || has("beta") ||
+        has("softplus") || has("cache_r") || has("z-") || nm == "z" || has("gate")) return "gdn";
+    if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_ROPE || node->op == GGML_OP_TOP_K || has("indexer") || has("cur") ||
+        has("attn") || has("kq") || has("kpool")) return "attn";
+    if (node->op == GGML_OP_MUL_MAT && node->src[0] && node->src[0]->ne[1] > 100000) return "head";
+    return "other";
+}
+
+static void ggml_cuda_gprof_mark(cudaStream_t stream, const ggml_tensor * node) {
+    auto & st = ggml_cuda_gprof();
+    auto * g = st.capturing;
+    if (!g) return;
+    static const bool sect = getenv("GGML_CUDA_GPROF_SECT") != nullptr;
+    if (sect) {
+        static std::string cur;
+        static int n_in = 0;
+        const std::string sec = node ? ggml_cuda_gprof_section(node) : "end";
+        if (g->n > 0 && sec == cur && node) { n_in++; return; }
+        if (g->n > 0) { g->label[g->n - 1] = cur + " (" + std::to_string(n_in) + " nodes)"; }
+        cur = sec; n_in = 1;
+        if ((int) g->ev.size() <= g->n) {
+            cudaEvent_t e; CUDA_CHECK(cudaEventCreate(&e)); g->ev.push_back(e); g->label.emplace_back();
+        }
+        g->label[g->n] = sec;
+        CUDA_CHECK(cudaEventRecordWithFlags(g->ev[g->n], stream, cudaEventRecordExternal));
+        g->n++;
+        return;
+    }
+    if ((int) g->ev.size() <= g->n) {
+        cudaEvent_t e; CUDA_CHECK(cudaEventCreate(&e)); g->ev.push_back(e); g->label.emplace_back();
+    }
+    g->label[g->n] = ggml_cuda_gprof_label(node);
+    CUDA_CHECK(cudaEventRecordWithFlags(g->ev[g->n], stream, cudaEventRecordExternal));
+    g->n++;
+}
+static void ggml_cuda_gprof_capture_end(cudaStream_t stream) {
+    auto & st = ggml_cuda_gprof();
+    if (!st.capturing) return;
+    ggml_cuda_gprof_mark(stream, nullptr);
+    st.capturing = nullptr;
+}
+static void ggml_cuda_gprof_after_launch(const void * key, cudaStream_t stream) {
+    auto & st = ggml_cuda_gprof();
+    auto it = st.graphs.find(key);
+    if (it == st.graphs.end() || it->second.n < 2) return;
+    auto & g = it->second;
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    for (int i = 0; i + 1 < g.n; ++i) {
+        float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, g.ev[i], g.ev[i + 1]));
+        auto & a = st.acc[g.label[i]]; a.first += ms; a.second += 1; st.total += ms;
+    }
+    st.n_kernels += g.n - 1;
+    if (++st.n_launch % ggml_cuda_gprof_every() == 0) {
+        std::vector<std::pair<double, std::string>> v;
+        for (auto & kv : st.acc) v.push_back({kv.second.first, kv.first});
+        std::sort(v.rbegin(), v.rend());
+        const double n = (double) st.n_launch;
+        fprintf(stderr, "cuda-gprof: %lld launches, GPU %.3f ms per launch, %.1f nodes per launch\n", (long long) st.n_launch, st.total/n, st.n_kernels/n);
+        for (size_t i = 0; i < v.size() && i < 45; ++i) {
+            fprintf(stderr, "cuda-gprof: %7.4f ms %5.1f%% %5.2f/launch %6.1f us each  %s\n", v[i].first/n, 100*v[i].first/st.total,
+                    st.acc[v[i].second].second/n, 1000*v[i].first/st.acc[v[i].second].second, v[i].second.c_str());
+        }
+        st.acc.clear(); st.total = 0; st.n_launch = 0; st.n_kernels = 0;
+    }
+}
+// ---- end GGML_CUDA_GPROF ----
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -4494,8 +4711,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            ggml_cuda_opprof_begin(cgraph, cuda_ctx->stream());
+            if (ggml_cuda_gprof_every() > 0 && use_cuda_graph && cuda_graph_update_required) {
+                ggml_cuda_gprof_capture_begin(graph_key);
+            }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                if (!ggml_is_empty(node) && node->op != GGML_OP_NONE && node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE &&
+                    node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
+                    ggml_cuda_opprof_mark(cuda_ctx->stream(), node);
+                    ggml_cuda_gprof_mark(cuda_ctx->stream(), node);
+                }
                 if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
 
@@ -4577,6 +4803,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
         }
 
+        ggml_cuda_opprof_end(cuda_ctx->stream());
+        ggml_cuda_gprof_capture_end(cuda_ctx->stream());
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
@@ -4607,6 +4835,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
         // Launch graph
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+        if (ggml_cuda_gprof_every() > 0) {
+            ggml_cuda_gprof_after_launch(graph_key, cuda_ctx->stream());
+        }
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
@@ -4646,7 +4877,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (graph->is_enabled() && ggml_cuda_opprof_every() == 0) {
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
@@ -4830,7 +5061,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    const bool use_cuda_graph = ggml_cuda_opprof_every() == 0 && ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 #else
     const bool use_cuda_graph = false;
     GGML_UNUSED(cuda_ctx);
@@ -5158,6 +5389,17 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     GGML_UNUSED(size);
     return false;
 #endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA)
+}
+
+// the device address of page-locked host memory (registered with ggml_backend_cuda_register_host_buffer), nullptr if it has none
+// (with WSL, the host address cannot be used by kernels: canUseHostPointerForRegisteredMem is 0)
+void * ggml_backend_cuda_host_buffer_device_ptr(void * buffer) {
+    void * dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, buffer, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return dev;
 }
 
 void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
@@ -5819,6 +6061,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
+        case GGML_OP_MOE_FETCH:
+            return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_I64 &&
+                op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32;
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:
@@ -6004,6 +6249,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_host_buffer_device_ptr") == 0) {
+        return (void *)ggml_backend_cuda_host_buffer_device_ptr;
     }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;

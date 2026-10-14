@@ -2430,6 +2430,24 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         return nullptr;
     }
 
+    // GPU-side lookup: no host slot map, so no split and no copy callback for this layer
+    if (moe_cache->fetch_enabled(il, selected_experts->ne[1])) {
+        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+            if (w != nullptr && moe_cache->get_experts(w) == nullptr) {
+                return nullptr;
+            }
+        }
+        ggml_tensor * ids = selected_experts;
+        if (!ggml_is_contiguous(ids)) {
+            ids = ggml_cont(ctx0, ids);
+        }
+        ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+        ggml_tensor * slots = moe_cache->fetch_slots(ctx0, il, ids);
+        ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+        cb(slots, "ffn_moe_fetch", il);
+        return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
+    }
+
     ggml_tensor * slot_map = moe_cache->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0]);
     if (slot_map == nullptr) {
         return nullptr;

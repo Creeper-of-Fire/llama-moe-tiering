@@ -22,6 +22,18 @@ public:
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
 
+    // GPU-side lookup (LLAMA_MOE_CACHE_FETCH=1): whether layer il looks up its experts on the GPU for n_tokens tokens, the slots
+    // of ids (I32, contiguous) computed by GGML_OP_MOE_FETCH, and the host work between forwards (trace, LRU, free slots)
+    bool fetch_enabled(int32_t il, int64_t n_tokens) const;
+    ggml_tensor * fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids) const;
+    void begin_forward();
+
+    // prefetch (LLAMA_MOE_CACHE_PREFETCH=K): whether layer il should compute the predicted experts of layer il+1, K, and the
+    // tensor (I32 [K, n_tokens]) of the graph being built that holds them
+    bool want_pred(int32_t il) const;
+    int32_t pred_k() const;
+    void set_pred(int32_t il, ggml_tensor * t) const;
+
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 

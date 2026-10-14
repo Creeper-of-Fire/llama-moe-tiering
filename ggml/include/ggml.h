@@ -600,6 +600,7 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+        GGML_OP_MOE_FETCH,
 
         GGML_OP_COUNT,
     };
@@ -2719,6 +2720,28 @@ extern "C" {
     //                       + sum_src residual[i, src, t]*comb[dst, src, t]
     //   comb == NULL uses the identity: result[i, dst, t] = x[i, t]*post[dst, t] + residual[i, dst, t]
     //
+    // MoE expert cache, GPU side (fork, CUDA only): the cache slot of each expert id of one layer (I32, same shape as ids).
+    // state (I32, the layer's row of the cache's device state) holds the slot map of the layer, its free slots, a trace for the host
+    // and the list of the misses; desc (I64) holds, per expert tensor of the layer, the device address of the page-locked host experts,
+    // the size of one expert and the device address of the bank. An expert that is not cached is copied by the GPU from host memory into
+    // a free slot of the layer, or into a transient slot when none is left. Row layout: see ggml_moe_fetch_state_size.
+    // pool (I32 [1 + n_pool]): the number of free slots left, then the free slots, shared by the layers of a group
+    GGML_API struct ggml_tensor * ggml_moe_fetch(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * desc,
+            struct ggml_tensor  * pool,
+            int                   n_expert,
+            int                   n_trace,
+            int                   transient_base,
+            int                   n_transient);
+
+    // number of I32 in a state row: slot map [n_expert], n_trace, trace [2*n_trace], n_miss, miss [2*n_trace]
+    static inline int ggml_moe_fetch_state_size(int n_expert, int n_trace) {
+        return n_expert + 1 + 2*n_trace + 1 + 2*n_trace;
+    }
+
     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,

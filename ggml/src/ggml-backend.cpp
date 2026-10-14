@@ -1856,10 +1856,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    static const int prof_every = getenv("GGML_SCHED_PROF") ? atoi(getenv("GGML_SCHED_PROF")) : 0;
+    static double prof_t[8][GGML_SCHED_MAX_BACKENDS] = {}; // 0 inputs, 1 host weights, 2 launch, 3 sync, 4 splits, 5 wall
+    static int prof_n = 0;
+    const bool prof = prof_every > 0 && sched->n_splits > 8;
+    const int64_t prof_t_start = prof ? ggml_time_us() : 0;
+    int64_t prof_ta = 0;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        if (prof) { prof_ta = ggml_time_us(); prof_t[4][split_backend_id] += 1; }
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -1871,6 +1879,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (prof) { const int64_t t = ggml_time_us(); prof_t[3][split_backend_id] += (t - prof_ta)/1000.0; prof_ta = t; }
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -1878,11 +1887,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
             }
         }
+        if (prof) { const int64_t t = ggml_time_us(); prof_t[0][split_backend_id] += (t - prof_ta)/1000.0; prof_ta = t; }
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
             }
         }
+        if (prof) { const int64_t t = ggml_time_us(); prof_t[1][split_backend_id] += (t - prof_ta)/1000.0; prof_ta = t; }
 
         if (!sched->callback_eval) {
             // GGML_SCHED_TIME=1: host time of every non-Metal split (profiling)
@@ -1933,12 +1944,42 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (prof) {
+            static const bool prof_sync = getenv("GGML_SCHED_PROF_SYNC") != nullptr;
+            if (prof_sync) {
+                ggml_backend_synchronize(split_backend);
+            }
+            bool has_hw = false;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                has_hw = has_hw || ggml_backend_sched_is_host_weight(split->inputs[input_id]);
+            }
+            const int64_t t = ggml_time_us();
+            prof_t[has_hw ? 6 : 2][split_backend_id] += (t - prof_ta)/1000.0; prof_ta = t;
+            if (has_hw) prof_t[7][split_backend_id] += 1;
+        }
+
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (prof) {
+        prof_t[5][0] += (ggml_time_us() - prof_t_start)/1000.0;
+        if (++prof_n % prof_every == 0) {
+            fprintf(stderr, "sched-prof: %d graphs, per graph: wall %.3f ms\n", prof_every, prof_t[5][0]/prof_every);
+            for (int b = 0; b < sched->n_backends; ++b) {
+                if (prof_t[4][b] == 0) continue;
+                fprintf(stderr, "sched-prof:   %-8s splits %5.1f  sync-before %.3f  inputs %.3f  host-weights %.3f  launch %.3f ms\n",
+                        ggml_backend_name(sched->backends[b]), prof_t[4][b]/prof_every, prof_t[3][b]/prof_every, prof_t[0][b]/prof_every,
+                        prof_t[1][b]/prof_every, prof_t[2][b]/prof_every);
+                fprintf(stderr, "sched-prof:   %-8s   of which MoE-cache splits %5.1f: launch %.3f ms\n", ggml_backend_name(sched->backends[b]),
+                        prof_t[7][b]/prof_every, prof_t[6][b]/prof_every);
+            }
+            memset(prof_t, 0, sizeof(prof_t));
+        }
     }
 
     return GGML_STATUS_SUCCESS;

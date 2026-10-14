@@ -1099,9 +1099,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+    "MOE_FETCH",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1214,9 +1215,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+    "moe_fetch(ids, state, desc, pool)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6571,6 +6573,36 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
 }
 
 // ggml_dsv4_hc_post
+
+struct ggml_tensor * ggml_moe_fetch(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * desc,
+        struct ggml_tensor  * pool,
+        int                   n_expert,
+        int                   n_trace,
+        int                   transient_base,
+        int                   n_transient) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    GGML_ASSERT(pool->type == GGML_TYPE_I32);
+    GGML_ASSERT(state->type == GGML_TYPE_I32 && ggml_nelements(state) >= ggml_moe_fetch_state_size(n_expert, n_trace));
+    GGML_ASSERT(desc->type == GGML_TYPE_I64 && ggml_nelements(desc) >= 10);
+    GGML_ASSERT(ggml_nelements(ids) <= n_trace);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, GGML_MAX_DIMS, ids->ne);
+
+    const int32_t params[] = { n_expert, n_trace, transient_base, n_transient };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_MOE_FETCH;
+    result->src[0] = ids;
+    result->src[1] = state;
+    result->src[2] = desc;
+    result->src[3] = pool;
+
+    return result;
+}
 
 struct ggml_tensor * ggml_dsv4_hc_post(
         struct ggml_context * ctx,
