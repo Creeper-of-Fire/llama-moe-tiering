@@ -2054,7 +2054,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // draft-only coarse LM head for qwen4exp MTP drafting (the MTP sidecar carries a Q8_0 head)
-    if (arch == LLM_ARCH_QWEN4EXP && output && output->type == GGML_TYPE_Q8_0) {
+    if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35MOE) && output && output->type == GGML_TYPE_Q8_0) {
         const char * env = getenv("LLAMA_MTP_COARSE_HEAD");
         const std::string want = env ? env : "q1_0";
         ggml_type type = GGML_TYPE_COUNT;

@@ -734,7 +734,19 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur, head_s);
+    if (model.output_coarse && head_w == model.output && !head_s && cur->ne[1] == 1) {
+        // draft readout: coarse full-vocab head -> top-32 -> exact re-score with the real head rows; every other logit is -inf
+        const int64_t n_vocab = model.output->ne[1];
+        ggml_tensor * coarse = ggml_mul_mat(ctx0, model.output_coarse, cur);          // [n_vocab, 1]
+        ggml_tensor * idx    = ggml_top_k(ctx0, coarse, 32);                          // [32, 1]
+        ggml_tensor * rows   = ggml_get_rows(ctx0, model.output, idx);                // [n_embd, 32]
+        ggml_tensor * exact  = ggml_mul_mat(ctx0, rows, cur);                         // [32, 1]
+        ggml_tensor * full   = ggml_fill(ctx0, coarse, -INFINITY);                    // [n_vocab, 1]
+        full = ggml_set_rows(ctx0, ggml_reshape_2d(ctx0, full, 1, n_vocab), ggml_reshape_2d(ctx0, exact, 1, 32), idx);
+        cur  = ggml_reshape_2d(ctx0, full, n_vocab, 1);
+    } else {
+        cur = build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
