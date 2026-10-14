@@ -1659,7 +1659,11 @@ void kernel_mul_mv_q5_K_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    // FC_mul_mv_split (host: rows of <= 2 super-blocks): the lanes with tiisg%4 >= 2, idle in the plain layout, take a
+    // second group of nr0 rows; their partials go back to the plain layout's lane positions before the reduction
+    const bool  dual = FC_mul_mv_split;
+    const short grp  = dual && (tiisg%4) >= 2 ? 1 : 0;
+    const int first_row = (r0 * NSG + sgitg) * nr0 * (dual ? 2 : 1) + grp*nr0;
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -1679,7 +1683,7 @@ void kernel_mul_mv_q5_K_f32_impl(
     constexpr uint16_t kmask3 = 0xc0c0;
 
     const short tid = tiisg/4;
-    const short ix  = tiisg%4;
+    const short ix  = tiisg%4 - 2*grp;
     const short iq  = tid/4;
     const short ir  = tid%4;
 
@@ -1750,6 +1754,23 @@ void kernel_mul_mv_q5_K_f32_impl(
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    if (dual) {
+        const int frA = first_row - grp*nr0;
+        for (int row = 0; row < nr0; ++row) {
+            const float totA = simd_sum(grp == 0 ? sumf[row] : 0.f);
+            const float totB = simd_sum(simd_shuffle_xor(grp == 1 ? sumf[row] : 0.f, 2));
+            if (tiisg == 0) {
+                if (frA + row < args.ne0) {
+                    dst_f32[frA + row] = totA;
+                }
+                if (frA + nr0 + row < args.ne0) {
+                    dst_f32[frA + nr0 + row] = totB;
+                }
+            }
+        }
+        return;
+    }
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
         const float tot = simd_sum(sumf[row]);

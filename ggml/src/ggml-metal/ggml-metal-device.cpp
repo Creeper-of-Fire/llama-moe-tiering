@@ -1498,6 +1498,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
+                // rows of <= 2 super-blocks (MoE down, K <= 512): the idle half of the lanes takes a second row group
+                static const bool dual = !getenv("GGML_METAL_Q5K_DUAL") || atoi(getenv("GGML_METAL_Q5K_DUAL")) != 0;
+                if (dual && ne00 <= 2*256) {
+                    nr0 = 2*N_R0_Q5_K;
+                    split = true;
+                }
             } break;
         case GGML_TYPE_Q6_K:
             {
