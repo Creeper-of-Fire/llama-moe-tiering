@@ -825,7 +825,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // every pool selected: the selection mask is the causal mask (selected cells add 0, the rest are masked anyway)
     {
+        #ifdef __APPLE__
         static const bool dense_short = getenv("LLAMA_QSA_DENSE_SHORT") == nullptr || atoi(getenv("LLAMA_QSA_DENSE_SHORT")) != 0;
+#else
+        // verified only on Metal; the CUDA sparse flash attention faults with the plain causal mask near 256 tokens
+        static const bool dense_short = getenv("LLAMA_QSA_DENSE_SHORT") != nullptr && atoi(getenv("LLAMA_QSA_DENSE_SHORT")) != 0;
+#endif
         if (dense_short && n_pool <= (int64_t) (hparams.indexer_top_k / kpool)) {
             return kq_mask;
         }
