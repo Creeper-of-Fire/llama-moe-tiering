@@ -11,7 +11,7 @@
 #define FETCH_COPY_BLOCKS 12
 
 static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const int n_ids, int32_t * __restrict__ st,
-        int32_t * __restrict__ pool, const int n_expert, const int n_trace, const int tbase, const int n_trans, int32_t * __restrict__ out) {
+        int32_t * __restrict__ pool, const int n_expert, const int n_trace, const int tbase, const int n_trans, int32_t * __restrict__ out, const bool fixed) {
     extern __shared__ int32_t owner[]; // [n_expert]: smallest index of the ids that select the expert, then -2 - slot
     __shared__ int s_nt, s_nm, s_tr;
 
@@ -31,12 +31,12 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-        atomicMin(&owner[ids[i]], i);
+        atomicMin(&owner[fixed ? i % 10 : ids[i]], i);
     }
     __syncthreads();
 
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-        const int e = ids[i];
+        const int e = fixed ? i % 10 : ids[i];
         if (owner[e] != i) {
             continue;
         }
@@ -69,7 +69,7 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     __syncthreads();
 
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-        out[i] = -2 - owner[ids[i]];
+        out[i] = -2 - owner[fixed ? i % 10 : ids[i]];
     }
     if (threadIdx.x == 0) {
         *p_nt = min(s_nt, n_trace);
@@ -138,9 +138,13 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     int32_t * st = (int32_t *) state->data;
     k_moe_fetch_plan<<<1, 256, n_expert*sizeof(int32_t), stream>>>((const int32_t *) ids->data, n_ids, st, (int32_t *) pool->data,
-            n_expert, n_trace, tbase, n_trans, (int32_t *) dst->data);
+            n_expert, n_trace, tbase, n_trans, (int32_t *) dst->data, getenv("GGML_MOE_FETCH_FIXED") != nullptr);
     CUDA_CHECK(cudaGetLastError());
 
+    static const bool nocopy = getenv("GGML_MOE_FETCH_NOCOPY") != nullptr; // measurement only: wrong outputs
+    if (nocopy) {
+        return;
+    }
     const int32_t * p_nm = st + n_expert + 1 + 2*n_trace;
     k_moe_fetch_copy<<<FETCH_COPY_BLOCKS, 256, 0, stream>>>(p_nm, (const int64_t *) desc->data);
     CUDA_CHECK(cudaGetLastError());

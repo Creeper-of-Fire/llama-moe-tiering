@@ -536,6 +536,8 @@ struct llama_moe_cache::impl {
     ggml_tensor * f_pools = nullptr; // I32 [1 + f_pool, n_group]
     std::vector<int32_t> f_pool_host;
     std::vector<float>   f_peak; // [group] decaying peak of the misses per forward
+    FILE * f_trace_file = nullptr;
+    size_t f_trace_fwd  = 0;
     std::vector<int32_t> f_host;
     std::vector<std::vector<uint8_t>> f_reserved; // [group][slot]: in the free pool
     size_t f_hit = 0, f_new = 0, f_tr = 0, f_evict = 0, f_forwards = 0, f_mismatch = 0, f_calls = 0;
@@ -589,6 +591,18 @@ struct llama_moe_cache::impl {
         f_host.assign((size_t) f_row*layers.size(), 0);
         f_pool_host.assign((size_t) (1 + f_pool)*groups.size(), 0);
         f_peak.assign(groups.size(), 8.0f);
+        if (getenv("LLAMA_MOE_TRACE")) {
+            f_trace_file = fopen(getenv("LLAMA_MOE_TRACE"), "a");
+            if (f_trace_file) {
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    fprintf(f_trace_file, "# group %zu %d", ig, groups[ig].lru.n_slots);
+                    for (int32_t il : groups[ig].layers) {
+                        fprintf(f_trace_file, " %d", il);
+                    }
+                    fprintf(f_trace_file, "\n");
+                }
+            }
+        }
         f_reserved.resize(groups.size());
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             f_reserved[ig].assign(groups[ig].lru.n_slots, 0);
@@ -626,6 +640,7 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_get(f_state, f_host.data(), 0, ggml_nbytes(f_state));
             ggml_backend_tensor_get(f_pools, f_pool_host.data(), 0, ggml_nbytes(f_pools));
             f_forwards++;
+            f_trace_fwd++;
         }
         f_calls++;
 
@@ -638,6 +653,13 @@ struct llama_moe_cache::impl {
             group & g = groups[layers[il].ig];
             const int32_t * row = &f_host[(size_t) f_row*il];
             const int32_t nt = std::min(row[o_nt], f_trace);
+            if (f_trace_file && nt > 0) {
+                fprintf(f_trace_file, "%zu %zu %d", f_trace_fwd, il, layers[il].ig);
+                for (int32_t t = 0; t < nt; ++t) {
+                    fprintf(f_trace_file, " %d", row[o_tr + 2*t]);
+                }
+                fprintf(f_trace_file, "\n");
+            }
             for (int32_t t = 0; t < nt; ++t) {
                 const int32_t e = row[o_tr + 2*t];
                 const int32_t v = row[o_tr + 2*t + 1];

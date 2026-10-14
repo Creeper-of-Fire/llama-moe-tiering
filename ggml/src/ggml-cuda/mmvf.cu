@@ -807,6 +807,13 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, int warp_size, const
         }
     }
 
+    {
+        static const int mmvf_max = getenv("GGML_CUDA_MMVF_MAX") ? atoi(getenv("GGML_CUDA_MMVF_MAX")) : 0;
+        if (mmvf_max > 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
+            return ne11 <= std::min(mmvf_max, MMVF_MAX_BATCH_SIZE);
+        }
+    }
+
     switch (type) {
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
