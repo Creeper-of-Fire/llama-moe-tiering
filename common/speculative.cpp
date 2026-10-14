@@ -1388,7 +1388,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 };
 
 
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 // recursion adapter for chained MTP draft steps (LLAMA_SPEC_MTP_ADAPTER)
 struct mtp_adapter {
     int ne = 0, r = 0, n_streams = 4;
@@ -1412,8 +1414,12 @@ struct mtp_adapter {
             ok = ok && fread(U.data(), 4, U.size(), f) == U.size() && fread(V.data(), 4, V.size(), f) == V.size();
         }
         fclose(f);
+#ifndef _WIN32
         void * h = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LAZY);
         sgemv = h ? (sgemv_t) dlsym(h, "cblas_sgemv") : nullptr;
+#else
+        sgemv = nullptr; // the adapter uses Accelerate (macOS only)
+#endif
         xc.resize(ne); y.resize(ne); t.resize(std::max(r, 1));
         return ok && sgemv;
     }

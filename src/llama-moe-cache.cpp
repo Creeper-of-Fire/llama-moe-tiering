@@ -810,6 +810,10 @@ struct llama_moe_cache::impl {
             }
 #ifndef _WIN32
             setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
+#else
+            if (!getenv("GGML_CUDA_REGISTER_HOST")) {
+                _putenv_s("GGML_CUDA_REGISTER_HOST", "1");
+            }
 #endif
             // the address ranges of the experts of the layers this device caches, merged and page aligned
             std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
