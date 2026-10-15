@@ -184,3 +184,11 @@ if (LLAMA_LLGUIDANCE)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
+
+if (GGML_CUDA)
+    find_package(CUDAToolkit QUIET)
+    if (CUDAToolkit_FOUND)
+        target_include_directories(${TARGET} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+        target_compile_definitions(${TARGET} PRIVATE LLAMA_NVTX)
+    endif()
+endif()

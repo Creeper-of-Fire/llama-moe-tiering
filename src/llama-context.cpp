@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-nvtx.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -1433,6 +1434,7 @@ static void llama_host_mark(const char * what, int n) {
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     llama_host_mark("pu-start", (int) ubatch.n_tokens);
+    LLAMA_NVTX_RANGE("ubatch", (int) ubatch.n_tokens);
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1466,6 +1468,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         const auto t_start_us = ggml_time_us();
+        LLAMA_NVTX_RANGE("build+alloc");
 
         gf = model.build_graph(gparams);
         const auto t_built_us = ggml_time_us();
@@ -1503,13 +1506,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         llama_host_mark("graph-ready", (int) ubatch.n_tokens);
+        LLAMA_NVTX_RANGE("set_inputs");
+        // the scheduler copies the inputs asynchronously (GGML_SCHED_ASYNC_INPUTS): the copies of the last compute must be done
+        // before the host data is written again
+        ggml_backend_sched_synchronize(sched.get());
         res->set_inputs(&ubatch);
         llama_host_mark("inputs-set", (int) ubatch.n_tokens);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    ggml_status status;
+    {
+        LLAMA_NVTX_RANGE("compute");
+        status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -1762,6 +1773,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_host_mark("decode-start", -1);
+    LLAMA_NVTX_RANGE(model.hparams.n_layer() <= 4 ? "decode-dft" : "decode-tgt");
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2029,6 +2041,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
 
+        LLAMA_NVTX_RANGE("outputs");
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
@@ -4394,6 +4407,7 @@ bool llama_memory_seq_rm(
     if (!mem) {
         return true;
     }
+    LLAMA_NVTX_RANGE("seq_rm");
 
     return mem->seq_rm(seq_id, p0, p1);
 }

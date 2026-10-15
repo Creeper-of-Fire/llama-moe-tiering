@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "llama-nvtx.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1698,6 +1699,69 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     };
 
+    // LLAMA_SPEC_PMIN_AUTO=1: the threshold of the confidence stop chosen online from the measured tokens per ms
+    struct pmin_auto {
+        bool enabled = false;
+        static constexpr int NA = 5;
+        float arm[NA]  = { 0.35f, 0.5f, 0.65f, 0.8f, 0.9f };
+        float rate[NA] = { 0, 0, 0, 0, 0 };   // tokens per ms, EMA (0 = not tried)
+        int   cur = 2;
+        int   explore_every = 8;
+        float a = 0.25f;
+        int64_t t_prev_us = 0;
+        int   warm = 0;      // rounds of the initial round-robin of this request
+        int   n_warm = 3;    // each arm this many times first
+        int   last_acc = -1;
+        uint64_t rounds = 0;
+        uint64_t played[NA] = {};
+        void init() {
+            enabled = getenv("LLAMA_SPEC_PMIN_AUTO") && atoi(getenv("LLAMA_SPEC_PMIN_AUTO")) != 0;
+            if (const char * e = getenv("LLAMA_SPEC_PMIN_EXPLORE")) explore_every = std::max(2, atoi(e));
+        }
+        float threshold() const { return arm[cur]; }
+        // a round begins: score the last one, pick the arm of this one
+        void begin_round() {
+            const int64_t now = ggml_time_us();
+            if (t_prev_us > 0 && last_acc >= 0) {
+                const float ms = (now - t_prev_us)/1000.0f;
+                if (ms > 2.0f && ms < 150.0f) {
+                    const float r = (last_acc + 1)/ms;
+                    rate[cur] = rate[cur] > 0 ? (1.0f - a)*rate[cur] + a*r : r;
+                }
+            }
+            t_prev_us = now;
+            last_acc  = -1;
+            int best = cur;
+            for (int k = 0; k < NA; ++k) {
+                if (rate[k] > rate[best]) best = k;
+            }
+            rounds++;
+            if (warm < NA*n_warm) {
+                // the initial round-robin of a request: every threshold measured on this text
+                cur = warm % NA;
+                warm++;
+            } else if (rounds % explore_every == 0) {
+                // a neighbour of the best arm, alternating sides; untried arms first
+                int nb = -1;
+                for (int k = 0; k < NA; ++k) if (rate[k] == 0) { nb = k; break; }
+                if (nb < 0) nb = ((rounds / explore_every) % 2) ? std::min(best + 1, NA - 1) : std::max(best - 1, 0);
+                cur = nb;
+            } else {
+                cur = best;
+            }
+            played[cur]++;
+            if (rounds % 400 == 0) {
+                LOG_WRN("pmin auto: rounds %llu, arm rates %.3f %.3f %.3f %.3f %.3f tok/ms, best %.2f\n", (unsigned long long) rounds,
+                        rate[0], rate[1], rate[2], rate[3], rate[4], arm[best]);
+            }
+        }
+        // a new request: what pays depends on the text, so the arms are measured again
+        void reset_request() {
+            t_prev_us = 0; last_acc = -1; warm = 0;
+            for (int k = 0; k < NA; ++k) rate[k] = 0.0f;
+        }
+    };
+
     struct depth_ctl {
         bool enabled = false;
         int  cap = 3;
@@ -1867,6 +1931,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<float>> ev_last_p;   // calibrated-input probabilities of the last draft, per seq
     std::vector<float> ev_P, ev_E;                // running chain acceptance and expected accepted, per seq
     stop_rule sr;
+    pmin_auto pa;
     std::vector<float> sr_P, sr_minlg, sr_lastp, sr_lastlm;   // per seq: chain acceptance, weakest draft, last draft p / margin
     std::vector<int>   sr_n;                                   // per seq: drafts in the last round
 
@@ -1909,6 +1974,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (const char * e = getenv("LLAMA_SPEC_STOP_LAM")) sr.lam = (float) atof(e);
             if (const char * e = getenv("LLAMA_SPEC_STOP_LAM_A")) sr.lam_a = (float) atof(e);
             if (const char * e = getenv("LLAMA_SPEC_STOP_ONLINE")) sr.online = atoi(e) != 0;
+        pa.init();
+        if (pa.enabled) {
+            LOG_INF("%s: confidence stop with an online threshold (LLAMA_SPEC_PMIN_AUTO)\n", __func__);
+        }
             if (const char * e = getenv("LLAMA_SPEC_STOP_EXPLORE")) sr.explore_every = std::max(0, atoi(e));
             sr.reset_request();
             LOG_INF("%s: draft stop rule on (cap %d, min %d)\n", __func__, sr.cap, sr.dmin);
@@ -2030,6 +2099,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (sr.enabled) {
             sr.reset_request();
         }
+        pa.reset_request();
 
         // LLAMA_SPEC_DEPTH_RESET=1: the depth controller starts from its priors for every request
         if (dctl.enabled && getenv("LLAMA_SPEC_DEPTH_RESET") && atoi(getenv("LLAMA_SPEC_DEPTH_RESET")) != 0) {
@@ -2227,6 +2297,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (pa.enabled) {
+            pa.begin_round();
+        }
         if (sr.enabled) {
             const int64_t now = ggml_time_us();
             if (sr.t_prev_us > 0 && sr.last_acc >= 0 && !sr.first_round) {
@@ -2464,8 +2537,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens (LLAMA_SPEC_PMIN_AUTO: the online threshold)
+                if (cur_p->data[0].p < (pa.enabled ? pa.threshold() : params.p_min)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2647,6 +2720,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         if (dctl.enabled) {
             dctl.last_acc = n_accepted;
+        }
+        if (pa.enabled) {
+            pa.last_acc = n_accepted;
         }
         if (sr.enabled) {
             const int n = sr_n[seq_id];
@@ -3775,6 +3851,7 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 }
 
 void common_speculative_draft(common_speculative * spec) {
+    LLAMA_NVTX_RANGE("spec-draft");
     if (spec == nullptr) {
         return;
     }
@@ -3865,6 +3942,7 @@ void common_speculative_draft(common_speculative * spec) {
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    LLAMA_NVTX_RANGE("spec-accept", (int) n_accepted);
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     if (impl == nullptr) {

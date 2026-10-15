@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "llama-nvtx.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
@@ -3435,6 +3436,7 @@ private:
 
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
+                    LLAMA_NVTX_RANGE("ckpt-save-tgt");
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
@@ -4411,6 +4413,7 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
+                LLAMA_NVTX_RANGE("verify-accept");
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
@@ -4449,6 +4452,7 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                        LLAMA_NVTX_RANGE("ckpt-restore");
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {

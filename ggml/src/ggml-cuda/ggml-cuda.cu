@@ -2796,6 +2796,11 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
 #endif // CUDART_VERSION >= 12000
 
     if (stat == cudaErrorGraphExecUpdateFailure) {
+        if (getenv("GGML_CUDA_GRAPH_STATS")) {
+#if CUDART_VERSION >= 12000
+            { cudaGraphNodeType nt = cudaGraphNodeTypeEmpty; if (result_info.errorNode) cudaGraphNodeGetType(result_info.errorNode, &nt); GGML_LOG_WARN("%s: CUDA graph update failed (result %d, node type %d), instantiating again\n", __func__, (int) result_info.result, (int) nt); if (nt == cudaGraphNodeTypeMemcpy) { cudaMemcpy3DParms mp = {}; cudaGraphMemcpyNodeGetParams(result_info.errorNode, &mp); GGML_LOG_WARN("   memcpy node: kind %d src %p dst %p extent %zu x %zu x %zu\n", (int) mp.kind, mp.srcPtr.ptr, mp.dstPtr.ptr, mp.extent.width, mp.extent.height, mp.extent.depth); } }
+#endif
+        }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
 #endif
@@ -4864,6 +4869,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     if (use_cuda_graph) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
+            if (getenv("GGML_CUDA_GRAPH_STATS")) {
+                GGML_LOG_WARN("%s: new CUDA graph instance for key %p (%zu graphs kept)\n", __func__, graph_key, cuda_ctx->cuda_graphs.size());
+            }
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
         }
         if (cuda_graph_update_required) { // Update graph executable

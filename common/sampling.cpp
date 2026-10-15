@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "llama-nvtx.h"
 
 #include "common.h"
 #include "fit.h"
@@ -603,7 +604,11 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
-    llama_synchronize(ctx);
+    {
+        LLAMA_NVTX_RANGE("sample-sync");
+        llama_synchronize(ctx);
+    }
+    LLAMA_NVTX_RANGE("sample");
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();

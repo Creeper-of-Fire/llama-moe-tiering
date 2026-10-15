@@ -1813,8 +1813,31 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+    {
+        // fork: GGML_SCHED_LOG_COPIES=N logs the first N input copies of the splits (name, size, kind)
+        static int log_left = getenv("GGML_SCHED_LOG_COPIES") ? atoi(getenv("GGML_SCHED_LOG_COPIES")) : 0;
+        if (log_left > 0) {
+            log_left--;
+            fprintf(stderr, "sched-copy: %s %s %zu B flags %d from %s (host %d) to %s, op %s\n", input->name, ggml_type_name(input->type), ggml_nbytes(input),
+                    input->flags, input_backend ? ggml_backend_name(input_backend) : "-", input->buffer ? (int) ggml_backend_buffer_is_host(input->buffer) : -1,
+                    ggml_backend_name(split_backend), ggml_op_name(input->op));
+        }
+    }
 
-    if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+    // fork: a view of a user input (e.g. a reshape) holds user data too
+    const struct ggml_tensor * input_root = input;
+    while (input_root->view_src) {
+        input_root = input_root->view_src;
+    }
+    if ((input->flags & GGML_TENSOR_FLAG_INPUT) || (input_root->flags & GGML_TENSOR_FLAG_INPUT)) {
+        // fork: host inputs to a backend with asynchronous set: copy in stream order without waiting (the user, llama, synchronizes the
+        // scheduler before it writes the inputs again). GGML_SCHED_ASYNC_INPUTS=0: the synchronous copies below.
+        static const bool async_inputs = !getenv("GGML_SCHED_ASYNC_INPUTS") || atoi(getenv("GGML_SCHED_ASYNC_INPUTS")) != 0;
+        if (async_inputs && split_backend->iface.set_tensor_async && input->buffer && ggml_backend_buffer_is_host(input->buffer) &&
+            input_cpy->buffer && !ggml_backend_buffer_is_host(input_cpy->buffer) && ggml_is_contiguous(input) && sched->n_copies == 1) {
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            return;
+        }
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
