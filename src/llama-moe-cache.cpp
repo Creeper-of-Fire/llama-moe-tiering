@@ -1074,6 +1074,10 @@ struct llama_moe_cache::impl {
 
     // admission of the CPU-computed misses by DMA (second stream)
     int32_t adm_max = 64;
+    // adaptive admission (LLAMA_MOE_CPU_ADMIT_PCIE = experts' worth of PCIe per forward, default 0 = off): the admissions of a forward
+    // are capped at that budget minus the misses the GPU copied in the last forward, so they use the link when the copies leave it idle
+    int32_t adm_pcie = 0;
+    int32_t adm_cap  = 64;
     ggml_backend_t       adm_backend = nullptr;
     ggml_backend_event_t adm_event   = nullptr;
     struct adm_entry { int32_t ig, il, e, s; };
@@ -1175,6 +1179,10 @@ struct llama_moe_cache::impl {
         if (getenv("LLAMA_MOE_CPU_ADMIT")) {
             adm_max = std::max(0, atoi(getenv("LLAMA_MOE_CPU_ADMIT")));
         }
+        if (getenv("LLAMA_MOE_CPU_ADMIT_PCIE")) {
+            adm_pcie = std::max(0, atoi(getenv("LLAMA_MOE_CPU_ADMIT_PCIE")));
+        }
+        adm_cap = adm_max;
         adm_lock.resize(groups.size());
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             adm_lock[ig].assign(groups[ig].lru.n_slots, 0);
@@ -1353,7 +1361,7 @@ struct llama_moe_cache::impl {
                 const int32_t v = row[o_tr + 2*t + 1];
                 if (v & (1 << 28)) {
                     f_cpu++;
-                    if (adm_max > 0 && (int32_t) adm_want.size() < adm_max && e >= 0 && e < NE) {
+                    if (adm_max > 0 && (int32_t) adm_want.size() < adm_cap && e >= 0 && e < NE) {
                         adm_want.emplace_back((int32_t) il, e);
                     }
                     continue;
@@ -1426,6 +1434,15 @@ struct llama_moe_cache::impl {
                 pl[1 + n++] = v;
             }
             pl[0] = n;
+        }
+
+        // the admission budget of the next forward from this forward's GPU copies
+        if (read && adm_pcie > 0) {
+            int32_t copies = 0;
+            for (int32_t m : miss_g) {
+                copies += m;
+            }
+            adm_cap = std::min(adm_max, std::max(0, adm_pcie - copies));
         }
 
         // 2b. admission of the CPU misses of the last forward: each gets the least recently used slot that is not in a pool, the copy

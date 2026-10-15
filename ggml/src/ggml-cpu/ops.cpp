@@ -11680,7 +11680,10 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         const int64_t it     = ir / (n_embd * hc);
 
         const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        if (ggml_get_op_params_i32(dst, 0)) {
+            pv = ggml_get_op_params_f32(dst, 2) / (1.0f + expf(-pv*ggml_get_op_params_f32(dst, 1)));
+        }
 
         float sum = xv * pv;
         if (comb) {

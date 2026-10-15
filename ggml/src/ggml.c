@@ -6729,6 +6729,21 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     return result;
 }
 
+struct ggml_tensor * ggml_dsv4_hc_post_sig(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * inject,
+        float                 in_scale,
+        float                 out_scale) {
+    struct ggml_tensor * result = ggml_dsv4_hc_post(ctx, x, residual, inject, NULL);
+    const int32_t flag = 1;
+    ggml_set_op_params_i32(result, 0, flag);
+    ggml_set_op_params_f32(result, 1, in_scale);
+    ggml_set_op_params_f32(result, 2, out_scale);
+    return result;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct ggml_hash_set ggml_hash_set_new(size_t size) {

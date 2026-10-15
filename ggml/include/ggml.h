@@ -2826,6 +2826,15 @@ extern "C" {
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
 
+    // fork: hc_post with the weights from the raw injection, post = out_scale * sigmoid(inject * in_scale), identity comb
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post_sig(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * inject,
+            float                 in_scale,
+            float                 out_scale);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
