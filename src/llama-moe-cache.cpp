@@ -743,6 +743,9 @@ struct llama_moe_cache::impl {
         if (getenv("LLAMA_MOE_CPU_VERIFY") && atoi(getenv("LLAMA_MOE_CPU_VERIFY")) != 0) {
             cpu_flags |= GGML_MOE_CPU_VERIFY;
         }
+        if (getenv("LLAMA_MOE_CACHE_LOG") && atoi(getenv("LLAMA_MOE_CACHE_LOG")) > 0) {
+            cpu_flags |= GGML_MOE_CPU_STATS;
+        }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }

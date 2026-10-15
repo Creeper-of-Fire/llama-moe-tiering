@@ -6672,13 +6672,20 @@ struct ggml_tensor * ggml_moe_cpu_recv(
     // in place: only the rows the CPU computed change
     struct ggml_tensor * result = ggml_view_tensor(ctx, experts);
 
+    // the job count and the bell's sequence number are at the end of the fetch's state row (device memory)
+    struct ggml_tensor * fetch = slots->op == GGML_OP_MOE_FETCH ? slots : slots->view_src;
+    GGML_ASSERT(fetch && fetch->op == GGML_OP_MOE_FETCH);
+    const int32_t * fp = (const int32_t *) fetch->op_params;
+    const int32_t i_jobs = ggml_moe_fetch_state_size(fp[0], fp[1]) - 2;
+
     const uint64_t b = (uint64_t) (uintptr_t) box;
-    const int32_t params[] = { (int32_t) (b & 0xffffffffu), (int32_t) (b >> 32), flags };
+    const int32_t params[] = { (int32_t) (b & 0xffffffffu), (int32_t) (b >> 32), flags, i_jobs };
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_MOE_CPU_RECV;
     result->src[0] = experts;
     result->src[1] = slots;
+    result->src[2] = fetch->src[1];
 
     return result;
 }

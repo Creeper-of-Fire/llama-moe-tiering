@@ -2739,9 +2739,10 @@ extern "C" {
             int                   transient_base,
             int                   n_transient);
 
-    // number of I32 in a state row: slot map [n_expert], n_trace, trace [2*n_trace], n_miss, miss [2*n_trace]
+    // number of I32 in a state row: slot map [n_expert], n_trace, trace [2*n_trace], n_miss, miss [2*n_trace],
+    // then (CPU help) the jobs of this layer's lookup and the bell's sequence number, both in device memory
     static inline int ggml_moe_fetch_state_size(int n_expert, int n_trace) {
-        return n_expert + 1 + 2*n_trace + 1 + 2*n_trace;
+        return n_expert + 1 + 2*n_trace + 1 + 2*n_trace + 2;
     }
 
     // MoE expert cache with CPU help (fork, CUDA only). The fetch of a layer may leave some of its misses to a CPU worker instead of
@@ -2758,6 +2759,7 @@ extern "C" {
 #define GGML_MOE_CPU_HDR       4096
 #define GGML_MOE_CPU_VERIFY    1
 #define GGML_MOE_CPU_TIMEOUT   2   // set by the GPU in the box when it stopped waiting for the CPU (the CPU rows are then left out)
+#define GGML_MOE_CPU_STATS     4   // flag: keep the GPU-side timing statistics in the box (costs host-memory accesses on every layer)
     struct ggml_moe_cpu_box {
         uint32_t req;        uint32_t pad0[15];
         uint32_t ack;        uint32_t pad1[15];

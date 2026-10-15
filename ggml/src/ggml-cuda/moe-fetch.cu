@@ -207,11 +207,35 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
             bx[k] = cpu.x[k];
         }
     }
+    int32_t * dev_jobs = st + n_expert + 1 + 2*n_trace + 1 + 2*n_trace; // [0] jobs, [1] bell sequence
+    if (nj == 0) {
+        // no job: nothing crosses PCIe
+        if (threadIdx.x == 0) {
+            dev_jobs[0] = 0;
+            if (cpu.flags & GGML_MOE_CPU_STATS) {
+                volatile ggml_moe_cpu_box * b = cpu.box;
+                const uint64_t now = moe_globaltimer();
+                if (cpu.il == 0) {
+                    b->sum_copy_ns = b->sum_copy_ns + g_cp_ns;
+                    b->n_copy      = b->n_copy + g_cp_n;
+                    g_cp_ns = 0;
+                    g_cp_n  = 0;
+                    if (b->t_first != 0 && b->t_lastplan > b->t_first) {
+                        b->sum_span = b->sum_span + (b->t_lastplan - b->t_first);
+                        b->n_span   = b->n_span + 1;
+                    }
+                    b->t_first = now;
+                }
+                b->t_lastplan = now;
+            }
+        }
+        return;
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
         volatile ggml_moe_cpu_box * b = cpu.box;
-        {
+        if (cpu.flags & GGML_MOE_CPU_STATS) {
             const uint64_t now = moe_globaltimer();
             if (cpu.il == 0) {
                 b->sum_copy_ns = b->sum_copy_ns + g_cp_ns;
@@ -225,21 +249,21 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
                 b->t_first = now;
             }
             b->t_lastplan = now;
+            b->t_send = now;
+            b->sum_plan_ns = b->sum_plan_ns + (now - s_t0);
+            b->n_plan      = b->n_plan + 1;
         }
+        const uint32_t seq = (uint32_t) dev_jobs[1] + 1;
+        dev_jobs[0] = nj;
+        dev_jobs[1] = (int32_t) seq;
         b->il     = cpu.il;
         b->n_jobs = nj;
         b->n_tok  = cpu.n_tok;
         b->n_used = n_ids / cpu.n_tok;
         b->n_embd = cpu.n_embd;
         b->flags  = cpu.flags & GGML_MOE_CPU_VERIFY;
-        if (nj > 0) {
-            b->t_send = moe_globaltimer();
-            b->sum_plan_ns = b->sum_plan_ns + (b->t_send - s_t0);
-            b->n_plan      = b->n_plan + 1;
-            __threadfence_system();
-            b->req = b->req + 1;
-        }
         __threadfence_system();
+        b->req = seq;
     }
 }
 
@@ -349,23 +373,24 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 // One block per possible job (blockIdx.y): blocks past the job count leave after one read of the header; the others wait for the
 // acknowledgement, read their job's index once and add the row with 16-byte loads (the rows are in page-locked host memory, so
 // every load crosses PCIe: they are issued together, not one after another).
-static __global__ void k_moe_cpu_recv(float * __restrict__ experts, ggml_moe_cpu_box * box, const int verify) {
+static __global__ void k_moe_cpu_recv(float * __restrict__ experts, ggml_moe_cpu_box * box, const int32_t * __restrict__ dev_jobs,
+        const int verify, const int stats, const int n_embd) {
     __shared__ int   s_go, s_i, s_nj, s_ne;
     __shared__ float s_dmax[32], s_gmax[32];
     volatile ggml_moe_cpu_box * b = box;
     const int j = blockIdx.y;
     if (threadIdx.x == 0) {
         s_go = 0;
-        const int nj = b->n_jobs;
+        const int nj = dev_jobs[0];
         s_nj = nj;
         if (j < nj) {
-            const uint32_t want = b->req;
+            const uint32_t want = (uint32_t) dev_jobs[1];
             const long long t0 = clock64();
             const uint64_t g0 = moe_globaltimer();
             for (;;) {
                 if (b->ack == want) {
                     s_go = 1;
-                    if (j == 0) {
+                    if (j == 0 && stats) {
                         const uint64_t g1 = moe_globaltimer();
                         b->sum_window = b->sum_window + (g0 - b->t_send);
                         b->sum_wait   = b->sum_wait + (g1 - g0);
@@ -385,7 +410,7 @@ static __global__ void k_moe_cpu_recv(float * __restrict__ experts, ggml_moe_cpu
             if (s_go) {
                 __threadfence_system();
                 s_i  = b->job_i[j];
-                s_ne = b->n_embd;
+                s_ne = n_embd;
             }
         }
     }
@@ -393,7 +418,7 @@ static __global__ void k_moe_cpu_recv(float * __restrict__ experts, ggml_moe_cpu
     if (!s_go) {
         return;
     }
-    const int n_embd = s_ne;
+    // n_embd: kernel argument
     const float * d  = (const float *) ((const char *) box + GGML_MOE_CPU_HDR) + (size_t) GGML_MOE_CPU_MAX_TOK*n_embd;
     float       * row = experts + (size_t) s_i*n_embd;
     const float * src = d + (size_t) j*n_embd;
@@ -441,6 +466,8 @@ void ggml_cuda_op_moe_cpu_recv(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_moe_cpu_box * box = moe_cpu_box_ptr(p);
     // in place: dst is a view of the expert outputs [n_embd, n_used, n_tokens]: one block column per possible job
     const int n_jobs_max = (int) std::min<int64_t>(dst->ne[1]*dst->ne[2], GGML_MOE_CPU_MAX_JOBS);
-    k_moe_cpu_recv<<<dim3(1, n_jobs_max), 256, 0, ctx.stream()>>>((float *) dst->data, box, p[2] & GGML_MOE_CPU_VERIFY);
+    const int32_t * dev_jobs = (const int32_t *) dst->src[2]->data + p[3];
+    k_moe_cpu_recv<<<dim3(1, n_jobs_max), 256, 0, ctx.stream()>>>((float *) dst->data, box, dev_jobs, p[2] & GGML_MOE_CPU_VERIFY,
+            (p[2] & GGML_MOE_CPU_STATS) != 0, (int) dst->ne[0]);
     CUDA_CHECK(cudaGetLastError());
 }
