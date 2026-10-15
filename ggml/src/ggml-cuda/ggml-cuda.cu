@@ -4942,6 +4942,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    {
+        // fork: GGML_CUDA_GRAPH_STATS=N prints every N computes how many ran as a graph launch, as a new capture, or eagerly
+        static const int every = getenv("GGML_CUDA_GRAPH_STATS") ? atoi(getenv("GGML_CUDA_GRAPH_STATS")) : 0;
+        if (every > 0) {
+            static int n = 0, n_graph = 0, n_capture = 0, n_eager = 0;
+            n++;
+            if (use_cuda_graph && !cuda_graph_update_required) n_graph++;
+            else if (use_cuda_graph) n_capture++;
+            else n_eager++;
+            if (n % every == 0) {
+                GGML_LOG_WARN("cuda graph stats: %d computes: %d graph launches, %d captures, %d eager (%zu graphs kept)\n", n, n_graph, n_capture, n_eager,
+                        cuda_ctx->cuda_graphs.size());
+                n = n_graph = n_capture = n_eager = 0;
+            }
+        }
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -5429,6 +5446,13 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
 
 // the device address of page-locked host memory (registered with ggml_backend_cuda_register_host_buffer), nullptr if it has none
 // (with WSL, the host address cannot be used by kernels: canUseHostPointerForRegisteredMem is 0)
+// fork: one copy kernel for a list of copies (see moe-fetch.cu), on the stream of this backend
+void ggml_backend_cuda_copy_list(ggml_backend_t backend, const void * list_dev, int n) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_copy_list(ctx->stream(), list_dev, n);
+}
+
 void * ggml_backend_cuda_host_buffer_device_ptr(void * buffer) {
     void * dev = nullptr;
     if (cudaHostGetDevicePointer(&dev, buffer, 0) != cudaSuccess) {
@@ -6292,6 +6316,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_host_buffer_device_ptr") == 0) {
         return (void *)ggml_backend_cuda_host_buffer_device_ptr;
+    }
+    if (strcmp(name, "ggml_backend_copy_list") == 0) {
+        return (void *)ggml_backend_cuda_copy_list;
     }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;

@@ -461,6 +461,26 @@ static __global__ void k_moe_cpu_recv(float * __restrict__ experts, ggml_moe_cpu
     }
 }
 
+// a list of copies (src device address, dst device address, bytes, all multiples of 16), read from page-locked host memory
+struct moe_copy_entry { const uint4 * src; uint4 * dst; long long n16; };
+
+static __global__ void k_copy_list(const moe_copy_entry * __restrict__ list, const int n) {
+    for (int e = 0; e < n; ++e) {
+        const moe_copy_entry c = list[e];
+        for (long long u = (long long) blockIdx.x*blockDim.x + threadIdx.x; u < c.n16; u += (long long) gridDim.x*blockDim.x) {
+            c.dst[u] = c.src[u];
+        }
+    }
+}
+
+void ggml_cuda_copy_list(cudaStream_t stream, const void * list_dev, int n) {
+    if (n <= 0) {
+        return;
+    }
+    k_copy_list<<<FETCH_COPY_BLOCKS, 256, 0, stream>>>((const moe_copy_entry *) list_dev, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_op_moe_cpu_recv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int32_t * p = (const int32_t *) dst->op_params;
     ggml_moe_cpu_box * box = moe_cpu_box_ptr(p);

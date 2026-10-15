@@ -1088,6 +1088,15 @@ struct llama_moe_cache::impl {
     std::vector<std::vector<uint8_t>> adm_lock; // [group][slot]: being written
     std::vector<std::pair<int32_t, int32_t>> adm_want; // (il, e) of the CPU misses of the last forward
     size_t f_admit = 0, f_admit_dup = 0;
+    // batched admission copies: the list lives in page-locked host memory the GPU reads (LLAMA_MOE_CPU_ADMIT_BATCH=0: memcpy each)
+    struct copy_entry { const void * src; void * dst; long long n16; };
+    typedef void (*copy_list_t)(ggml_backend_t, const void *, int);
+    copy_list_t adm_copy_list = nullptr;
+    ggml_backend_buffer_ptr adm_list_buf;
+    copy_entry * adm_list_host = nullptr;
+    void       * adm_list_dev  = nullptr;
+    int32_t      adm_list_cap  = 0;
+    std::vector<int64_t> f_desc_host; // [16*n_layer]: the device addresses of the page-locked host experts (see init_fetch)
 
     void init_cpu(const llama_model & model) {
         ggml_backend_dev_t dev = ggml_backend_get_device(devices[0].backend);
@@ -1198,6 +1207,19 @@ struct llama_moe_cache::impl {
                 adm_max = 0;
             }
         }
+        const bool batch = !getenv("LLAMA_MOE_CPU_ADMIT_BATCH") || atoi(getenv("LLAMA_MOE_CPU_ADMIT_BATCH")) != 0;
+        if (adm_max > 0 && batch) {
+            adm_copy_list = (copy_list_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_copy_list");
+            adm_list_cap  = adm_max*3;
+            adm_list_buf.reset(ggml_backend_buft_alloc_buffer(hbt, sizeof(copy_entry)*adm_list_cap));
+            if (adm_copy_list && adm_list_buf) {
+                adm_list_host = (copy_entry *) ggml_backend_buffer_get_base(adm_list_buf.get());
+                adm_list_dev  = dev_ptr(adm_list_host);
+            }
+            if (!adm_copy_list || !adm_list_dev || f_desc_host.empty()) {
+                adm_copy_list = nullptr;
+            }
+        }
         LLAMA_LOG_WARN("%s: CPU help for the MoE cache misses: %d layers, %d threads, the first %d misses of a layer over PCIe, then up to %d jobs of experts with at most %d tokens%s\n", __func__,
                 n_ok, cpu_threads, cpu_pcie, cpu_jobs, cpu_maxtok, (cpu_flags & GGML_MOE_CPU_VERIFY) ? ", VERIFY (all misses copied, the CPU results are compared)" : "");
     }
@@ -1255,6 +1277,7 @@ struct llama_moe_cache::impl {
             }
         }
         ggml_backend_tensor_set(f_desc, desc.data(), 0, ggml_nbytes(f_desc));
+        f_desc_host = desc;
 
         f_host.assign((size_t) f_row*layers.size(), 0);
         f_pool_host.assign((size_t) (1 + f_pool)*groups.size(), 0);
@@ -1451,6 +1474,7 @@ struct llama_moe_cache::impl {
         // 2b. admission of the CPU misses of the last forward: each gets the least recently used slot that is not in a pool, the copy
         //     runs by DMA on the second stream while the next forward computes; the slot is mapped at the next begin_forward
         if (read && !adm_want.empty()) {
+            int32_t n_list = 0;
             for (const auto & w : adm_want) {
                 const int32_t il = w.first, e = w.second;
                 const int32_t ig = layers[il].ig;
@@ -1487,9 +1511,19 @@ struct llama_moe_cache::impl {
                 const layer & l = layers[il];
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const size_t es = l.experts[ip]->nb[2];
-                    ggml_backend_tensor_set_async(adm_backend, g.banks[ip], (const uint8_t *) l.experts[ip]->data + (size_t) e*es, (size_t) v*es, es);
+                    if (adm_copy_list && n_list < adm_list_cap && es % 16 == 0) {
+                        copy_entry & c = adm_list_host[n_list++];
+                        c.src = (const void *) (uintptr_t) (f_desc_host[16*il + 1 + 3*ip] + (int64_t) ((size_t) e*es));
+                        c.dst = (uint8_t *) g.banks[ip]->data + (size_t) v*es;
+                        c.n16 = (long long) (es/16);
+                    } else {
+                        ggml_backend_tensor_set_async(adm_backend, g.banks[ip], (const uint8_t *) l.experts[ip]->data + (size_t) e*es, (size_t) v*es, es);
+                    }
                 }
                 adm_pending.push_back({ ig, il, e, v });
+            }
+            if (n_list > 0) {
+                adm_copy_list(adm_backend, adm_list_dev, n_list);
             }
             if (!adm_pending.empty()) {
                 ggml_backend_event_record(adm_event, adm_backend);
