@@ -20,6 +20,10 @@ static __device__ __forceinline__ uint64_t moe_globaltimer() {
     return t;
 }
 
+// statistics of the copies (folded into the box by the plan of layer 0 when the CPU help is on)
+static __device__ unsigned long long g_cp_t0, g_cp_ns, g_cp_n;
+static __device__ unsigned int g_cp_done;
+
 struct moe_fetch_cpu_args {
     bool                      on;
     int                       zero_slot;
@@ -38,6 +42,10 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
         int32_t * __restrict__ pool, const int n_expert, const int n_trace, const int tbase, const int n_trans, int32_t * __restrict__ out,
         const bool fixed, const moe_fetch_cpu_args cpu) {
     extern __shared__ int32_t shm[];
+    __shared__ uint64_t s_t0;
+    if (threadIdx.x == 0) {
+        s_t0 = moe_globaltimer();
+    }
     int32_t * owner = shm;            // [n_expert]: smallest index of the ids that select the expert, then -2 - slot
     int32_t * cnt   = shm + n_expert; // [n_expert]: number of ids that select the expert (CPU help only)
     __shared__ int s_nt, s_nm, s_tr, s_nmo, s_nj;
@@ -203,6 +211,21 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     __syncthreads();
     if (threadIdx.x == 0) {
         volatile ggml_moe_cpu_box * b = cpu.box;
+        {
+            const uint64_t now = moe_globaltimer();
+            if (cpu.il == 0) {
+                b->sum_copy_ns = b->sum_copy_ns + g_cp_ns;
+                b->n_copy      = b->n_copy + g_cp_n;
+                g_cp_ns = 0;
+                g_cp_n  = 0;
+                if (b->t_first != 0 && b->t_lastplan > b->t_first) {
+                    b->sum_span = b->sum_span + (b->t_lastplan - b->t_first);
+                    b->n_span   = b->n_span + 1;
+                }
+                b->t_first = now;
+            }
+            b->t_lastplan = now;
+        }
         b->il     = cpu.il;
         b->n_jobs = nj;
         b->n_tok  = cpu.n_tok;
@@ -211,6 +234,8 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
         b->flags  = cpu.flags & GGML_MOE_CPU_VERIFY;
         if (nj > 0) {
             b->t_send = moe_globaltimer();
+            b->sum_plan_ns = b->sum_plan_ns + (b->t_send - s_t0);
+            b->n_plan      = b->n_plan + 1;
             __threadfence_system();
             b->req = b->req + 1;
         }
@@ -222,6 +247,9 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
     const int n_miss = p_nm[0];
     if (n_miss == 0) {
         return;
+    }
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        g_cp_t0 = moe_globaltimer();
     }
     const int32_t * miss = p_nm + 1;
     const int n_w = (int) desc[0];
@@ -243,6 +271,15 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
         const uint4 * src = (const uint4 *) ((const uint8_t *) desc[1 + 3*w] + (int64_t) miss[2*m + 0]*size);
         uint4       * dst = (uint4 *)       ((uint8_t *)       desc[3 + 3*w] + (int64_t) miss[2*m + 1]*size);
         dst[r] = src[r];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        if (atomicAdd(&g_cp_done, 1u) == gridDim.x - 1) {
+            g_cp_ns += moe_globaltimer() - g_cp_t0;
+            g_cp_n  += n_miss;
+            g_cp_done = 0;
+        }
     }
     // tails (sizes not a multiple of 16)
     if (blockIdx.x == 0) {
@@ -281,7 +318,7 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     if (cpu.on) {
         cpu.zero_slot = p[5];
         cpu.max_pcie  = p[6];
-        cpu.max_jobs  = p[11] > 0 ? p[11] : GGML_MOE_CPU_MAX_JOBS;
+        cpu.max_jobs  = p[11] >= 0 ? p[11] : GGML_MOE_CPU_MAX_JOBS;
         cpu.max_tok   = p[12] > 0 ? p[12] : GGML_MOE_CPU_MAX_TOK;
         cpu.flags     = p[7];
         cpu.box       = moe_cpu_box_ptr(p + 8);
@@ -308,56 +345,69 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     CUDA_CHECK(cudaGetLastError());
 }
 
-// waits for the CPU worker, then adds its rows (or, GGML_MOE_CPU_VERIFY, compares them with the GPU's)
+// waits for the CPU worker, then adds its rows (or, GGML_MOE_CPU_VERIFY, compares them with the GPU's).
+// One block per possible job (blockIdx.y): blocks past the job count leave after one read of the header; the others wait for the
+// acknowledgement, read their job's index once and add the row with 16-byte loads (the rows are in page-locked host memory, so
+// every load crosses PCIe: they are issued together, not one after another).
 static __global__ void k_moe_cpu_recv(float * __restrict__ experts, ggml_moe_cpu_box * box, const int verify) {
-    __shared__ int   s_go;
+    __shared__ int   s_go, s_i, s_nj, s_ne;
     __shared__ float s_dmax[32], s_gmax[32];
     volatile ggml_moe_cpu_box * b = box;
+    const int j = blockIdx.y;
     if (threadIdx.x == 0) {
         s_go = 0;
         const int nj = b->n_jobs;
-        if (nj > 0) {
+        s_nj = nj;
+        if (j < nj) {
             const uint32_t want = b->req;
             const long long t0 = clock64();
             const uint64_t g0 = moe_globaltimer();
             for (;;) {
                 if (b->ack == want) {
                     s_go = 1;
-                    const uint64_t g1 = moe_globaltimer();
-                    b->sum_window = b->sum_window + (g0 - b->t_send);
-                    b->sum_wait   = b->sum_wait + (g1 - g0);
-                    b->n_wait     = b->n_wait + 1;
+                    if (j == 0) {
+                        const uint64_t g1 = moe_globaltimer();
+                        b->sum_window = b->sum_window + (g0 - b->t_send);
+                        b->sum_wait   = b->sum_wait + (g1 - g0);
+                        b->n_wait     = b->n_wait + 1;
+                    }
                     break;
                 }
                 // about 1-2 s at the GPU clock: never hang the GPU (Windows resets the driver after 2 s)
                 if (clock64() - t0 > 2000000000LL) {
-                    b->flags = b->flags | GGML_MOE_CPU_TIMEOUT;
+                    if (j == 0) {
+                        b->flags = b->flags | GGML_MOE_CPU_TIMEOUT;
+                    }
                     break;
                 }
                 __nanosleep(200);
             }
+            if (s_go) {
+                __threadfence_system();
+                s_i  = b->job_i[j];
+                s_ne = b->n_embd;
+            }
         }
-        __threadfence_system();
     }
     __syncthreads();
     if (!s_go) {
         return;
     }
-    const int nj     = b->n_jobs;
-    const int n_embd = b->n_embd;
+    const int n_embd = s_ne;
     const float * d  = (const float *) ((const char *) box + GGML_MOE_CPU_HDR) + (size_t) GGML_MOE_CPU_MAX_TOK*n_embd;
+    float       * row = experts + (size_t) s_i*n_embd;
+    const float * src = d + (size_t) j*n_embd;
     float dmax = 0.0f, gmax = 0.0f;
-    for (int j = 0; j < nj; ++j) {
-        const int i = b->job_i[j];
-        float       * row = experts + (size_t) i*n_embd;
-        const float * src = d + (size_t) j*n_embd;
-        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) {
-            if (verify) {
-                dmax = fmaxf(dmax, fabsf(row[c] - src[c]));
-                gmax = fmaxf(gmax, fabsf(row[c]));
-            } else {
-                row[c] += src[c];
-            }
+    // n_embd is a multiple of 4 for the models this is used with; rows of the box are 16-byte aligned (n_embd*4 bytes each)
+    for (int c4 = blockIdx.x*blockDim.x + threadIdx.x; c4 < n_embd/4; c4 += gridDim.x*blockDim.x) {
+        const float4 v = ((const float4 *) src)[c4];
+        float4 r = ((float4 *) row)[c4];
+        if (verify) {
+            dmax = fmaxf(dmax, fmaxf(fmaxf(fabsf(r.x - v.x), fabsf(r.y - v.y)), fmaxf(fabsf(r.z - v.z), fabsf(r.w - v.w))));
+            gmax = fmaxf(gmax, fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
+        } else {
+            r.x += v.x; r.y += v.y; r.z += v.z; r.w += v.w;
+            ((float4 *) row)[c4] = r;
         }
     }
     if (!verify) {
@@ -389,7 +439,8 @@ static __global__ void k_moe_cpu_recv(float * __restrict__ experts, ggml_moe_cpu
 void ggml_cuda_op_moe_cpu_recv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int32_t * p = (const int32_t *) dst->op_params;
     ggml_moe_cpu_box * box = moe_cpu_box_ptr(p);
-    // in place: dst is a view of the expert outputs
-    k_moe_cpu_recv<<<1, 1024, 0, ctx.stream()>>>((float *) dst->data, box, p[2] & GGML_MOE_CPU_VERIFY);
+    // in place: dst is a view of the expert outputs [n_embd, n_used, n_tokens]: one block column per possible job
+    const int n_jobs_max = (int) std::min<int64_t>(dst->ne[1]*dst->ne[2], GGML_MOE_CPU_MAX_JOBS);
+    k_moe_cpu_recv<<<dim3(1, n_jobs_max), 256, 0, ctx.stream()>>>((float *) dst->data, box, p[2] & GGML_MOE_CPU_VERIFY);
     CUDA_CHECK(cudaGetLastError());
 }

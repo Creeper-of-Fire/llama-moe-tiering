@@ -2771,6 +2771,16 @@ extern "C" {
         uint32_t pad2;
         int32_t  job_i[GGML_MOE_CPU_MAX_JOBS];   // index into the ids (k + n_used*token)
         int32_t  job_e[GGML_MOE_CPU_MAX_JOBS];   // expert
+        uint64_t t_first;    // GPU timer at the plan of layer 0 of this forward
+        uint64_t t_lastplan; // GPU timer at the latest plan
+        uint64_t sum_span;   // sum over forwards of (last plan - first plan), ns (statistics)
+        uint32_t n_span;
+        uint32_t pad3;
+        uint64_t sum_copy_ns; // GPU time of the miss copies (first block start to last block end), summed (statistics)
+        uint64_t n_copy;      // experts copied
+        uint64_t sum_plan_ns; // plan kernel start to the bell, layers with jobs (statistics)
+        uint64_t sum_recv_ns; // receive kernel start to end, layers with jobs (statistics)
+        uint64_t n_plan;
         // then at GGML_MOE_CPU_HDR: x [GGML_MOE_CPU_MAX_TOK][n_embd] f32, then d [GGML_MOE_CPU_MAX_JOBS][n_embd] f32
     };
     static inline size_t ggml_moe_cpu_box_size(int n_embd) {

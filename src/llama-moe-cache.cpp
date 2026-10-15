@@ -37,6 +37,120 @@
 
 namespace {
 
+// --- AVX2 down kernels for the CPU help (x86-64 only; checked at run time) ---
+#if defined(_M_X64) || defined(__x86_64__)
+#define MOE_CPU_X86 1
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+static bool moe_cpu_has_avx2() {
+    static const bool ok = [] {
+#ifdef _MSC_VER
+        int r[4];
+        __cpuid(r, 0);
+        if (r[0] < 7) return false;
+        __cpuidex(r, 7, 0);
+        const bool avx2 = (r[1] >> 5) & 1;
+        __cpuid(r, 1);
+        const bool f16c = (r[2] >> 29) & 1, fma = (r[2] >> 12) & 1;
+        return avx2 && f16c && fma;
+#else
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+#endif
+    }();
+    return ok;
+}
+
+struct moe_bq8 { uint16_t d; int8_t  qs[32]; };   // block_q8_0
+struct moe_bq2 { uint16_t d; uint8_t qs[16]; };   // block_q2_0 (64 weights, 2 bits, value q - 1)
+struct moe_bi4 { uint16_t d; uint8_t qs[16]; };   // block_iq4_nl (32 weights)
+static_assert(sizeof(moe_bq8) == 34 && sizeof(moe_bq2) == 18 && sizeof(moe_bi4) == 18, "block layouts");
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MOE_AVX2 __attribute__((target("avx2,fma,f16c")))
+#else
+#define MOE_AVX2
+#endif
+
+static inline MOE_AVX2 float moe_hsum8(__m256 v) {
+    __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    a = _mm_add_ps(a, _mm_movehl_ps(a, a));
+    a = _mm_add_ss(a, _mm_movehdup_ps(a));
+    return _mm_cvtss_f32(a);
+}
+
+// rows [r0, r1) of a Q2_0 matrix (nb1 bytes per row, nblk blocks of 64) times T Q8_0 vectors y[t] (2*nblk blocks each);
+// yd[t][b] = scale of y block b, ys[t][b] = sum of its quants (the "-1" of every weight); out[t][r]
+static MOE_AVX2 void moe_down_q2_0(const uint8_t * w, size_t nb1, int64_t r0, int64_t r1, int nblk, int T,
+        const moe_bq8 * const * y, const float * const * yd, const int * const * ys, float * const * out) {
+    const __m256i idx0 = _mm256_setr_epi8(0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3, 4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,7);
+    const __m256i idx1 = _mm256_add_epi8(idx0, _mm256_set1_epi8(8));
+    const __m256i M0 = _mm256_set1_epi32(0x00000003), M1 = _mm256_set1_epi32(0x00000300);
+    const __m256i M2 = _mm256_set1_epi32(0x00030000), M3 = _mm256_set1_epi32(0x03000000);
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int64_t r = r0; r < r1; ++r) {
+        const moe_bq2 * x = (const moe_bq2 *) (w + r*nb1);
+        __m256 acc[8];
+        float corr[8];
+        for (int t = 0; t < T; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.0f; }
+        for (int b = 0; b < nblk; ++b) {
+            const __m256i qq = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) x[b].qs));
+            __m256i dk[2];
+            for (int k = 0; k < 2; ++k) {
+                const __m256i rep = _mm256_shuffle_epi8(qq, k ? idx1 : idx0);
+                dk[k] = _mm256_or_si256(
+                        _mm256_or_si256(_mm256_and_si256(rep, M0), _mm256_and_si256(_mm256_srli_epi32(rep, 2), M1)),
+                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(rep, 4), M2), _mm256_and_si256(_mm256_srli_epi32(rep, 6), M3)));
+            }
+            const float d0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x[b].d)));
+            for (int t = 0; t < T; ++t) {
+                const moe_bq8 * yb = y[t] + 2*b;
+                const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(dk[0], _mm256_loadu_si256((const __m256i *) yb[0].qs)), ones);
+                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(dk[1], _mm256_loadu_si256((const __m256i *) yb[1].qs)), ones);
+                const float s0 = d0*yd[t][2*b], s1 = d0*yd[t][2*b + 1];
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(s0), _mm256_cvtepi32_ps(p0), acc[t]);
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(s1), _mm256_cvtepi32_ps(p1), acc[t]);
+                corr[t] -= s0*(float) ys[t][2*b] + s1*(float) ys[t][2*b + 1];
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            out[t][r] = moe_hsum8(acc[t]) + corr[t];
+        }
+    }
+}
+
+// rows [r0, r1) of an IQ4_NL matrix (nblk blocks of 32) times T Q8_0 vectors
+static MOE_AVX2 void moe_down_iq4_nl(const uint8_t * w, size_t nb1, int64_t r0, int64_t r1, int nblk, int T,
+        const moe_bq8 * const * y, const float * const * yd, float * const * out) {
+    static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+    const __m128i values128 = _mm_loadu_si128((const __m128i *) kv);
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int64_t r = r0; r < r1; ++r) {
+        const moe_bi4 * x = (const moe_bi4 *) (w + r*nb1);
+        __m256 acc[8];
+        for (int t = 0; t < T; ++t) acc[t] = _mm256_setzero_ps();
+        for (int b = 0; b < nblk; ++b) {
+            const __m128i q4 = _mm_loadu_si128((const __m128i *) x[b].qs);
+            const __m256i v = _mm256_set_m128i(_mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4, 4), m4b)),
+                                               _mm_shuffle_epi8(values128, _mm_and_si128(q4, m4b)));
+            const __m256i av = _mm256_sign_epi8(v, v);
+            const float d0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x[b].d)));
+            for (int t = 0; t < T; ++t) {
+                const __m256i yv = _mm256_loadu_si256((const __m256i *) y[t][b].qs);
+                const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(av, _mm256_sign_epi8(yv, v)), ones);
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d0*yd[t][b]), _mm256_cvtepi32_ps(p), acc[t]);
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            out[t][r] = moe_hsum8(acc[t]);
+        }
+    }
+}
+#endif
+
 // CPU help (LLAMA_MOE_CPU=1): computes the experts the GPU left to the CPU (see ggml_moe_fetch_set_cpu in ggml.h).
 // One master thread watches the bell of the box; the master and its helpers split the rows of the gate/up and down matrices of the
 // jobs' experts. Weights are read from the (page-locked) host experts with the CPU backend's dot products, the activations are
@@ -76,6 +190,8 @@ struct moe_cpu_worker {
     std::vector<uint8_t> xq[2];    // quantized x per token, gate/up dot types
     std::vector<float> gu;         // [n_jobs][2][n_ff]
     std::vector<uint8_t> hq;       // [n_jobs] quantized activations for down
+    std::vector<float> hyd;        // [n_jobs][n_ff/32] scales of hq's blocks (own down kernels)
+    std::vector<int>   hys;        // [n_jobs][n_ff/32] sums of hq's quants
     size_t xq_row[2] = {0, 0}, hq_row = 0;
 
     // stats
@@ -318,6 +434,50 @@ struct moe_cpu_worker {
         // down: items are (expert, block of rows), written to the box
         const int RD = 64;
         const int nb_e = (int) ((n_embd + RD - 1)/RD);
+#ifdef MOE_CPU_X86
+        // our AVX2 kernels: every weight block decoded once per row for all the tokens of the expert
+        static const bool own_down = moe_cpu_has_avx2() && !(getenv("LLAMA_MOE_CPU_GGML_DOWN") && atoi(getenv("LLAMA_MOE_CPU_GGML_DOWN")) != 0);
+        const bool q2 = L.type[2] == GGML_TYPE_Q2_0, i4 = L.type[2] == GGML_TYPE_IQ4_NL;
+        if (own_down && vtd == GGML_TYPE_Q8_0 && (q2 || i4) && n_ff % 64 == 0) {
+            const int nq8 = (int) (n_ff/32);
+            hyd.resize((size_t) n_jobs*nq8);
+            hys.resize((size_t) n_jobs*nq8);
+            for (int j = 0; j < n_jobs; ++j) {
+                const moe_bq8 * yb = (const moe_bq8 *) (hq.data() + hq_row*j);
+                for (int b = 0; b < nq8; ++b) {
+                    hyd[(size_t) j*nq8 + b] = ggml_fp16_to_fp32(yb[b].d);
+                    int s = 0;
+                    for (int q = 0; q < 32; ++q) s += yb[b].qs[q];
+                    hys[(size_t) j*nq8 + b] = s;
+                }
+            }
+            run_parallel((int) ex.size()*nb_e, [&](int it) {
+                const int g  = it / nb_e;
+                const int rb = it % nb_e;
+                const expert_jobs & E = ex[g];
+                const uint8_t * w = L.w[2] + (size_t) E.e*L.nb2[2];
+                const int64_t r0 = (int64_t) rb*RD, r1 = std::min<int64_t>(n_embd, (int64_t) (rb + 1)*RD);
+                for (int q0 = 0; q0 < E.n; q0 += 8) {
+                    const int T = std::min(8, E.n - q0);
+                    const moe_bq8 * yy[8]; const float * yd[8]; const int * ys[8]; float * oo[8];
+                    for (int t = 0; t < T; ++t) {
+                        const int j = E.j[q0 + t];
+                        yy[t] = (const moe_bq8 *) (hq.data() + hq_row*j);
+                        yd[t] = &hyd[(size_t) j*nq8];
+                        ys[t] = &hys[(size_t) j*nq8];
+                        oo[t] = d + (size_t) j*n_embd;
+                    }
+                    if (q2) {
+                        moe_down_q2_0(w, L.nb1[2], r0, r1, (int) (n_ff/64), T, yy, yd, ys, oo);
+                    } else {
+                        moe_down_iq4_nl(w, L.nb1[2], r0, r1, (int) (n_ff/32), T, yy, yd, oo);
+                    }
+                }
+            });
+            lap(3);
+            return;
+        }
+#endif
         run_parallel((int) ex.size()*nb_e, [&](int it) {
             const int g  = it / nb_e;
             const int rb = it % nb_e;
@@ -575,7 +735,7 @@ struct llama_moe_cache::impl {
             cpu_pcie = std::max(0, atoi(getenv("LLAMA_MOE_CPU_PCIE")));
         }
         if (getenv("LLAMA_MOE_CPU_JOBS")) {
-            cpu_jobs = std::max(1, atoi(getenv("LLAMA_MOE_CPU_JOBS")));
+            cpu_jobs = std::max(0, atoi(getenv("LLAMA_MOE_CPU_JOBS"))); // 0: no CPU jobs (the path's own cost, for measurement)
         }
         if (getenv("LLAMA_MOE_CPU_MAXTOK")) {
             cpu_maxtok = std::max(1, atoi(getenv("LLAMA_MOE_CPU_MAXTOK")));
@@ -1345,6 +1505,17 @@ struct llama_moe_cache::impl {
                     LLAMA_LOG_WARN("moe_cache_cpu: GPU side: %u receives, window %.1f us, wait %.1f us per receive\n", nw,
                             nw ? cpu_box->sum_window/1000.0/nw : 0.0, nw ? cpu_box->sum_wait/1000.0/nw : 0.0);
                     cpu_box->sum_window = 0; cpu_box->sum_wait = 0; cpu_box->n_wait = 0;
+                    const uint32_t ns = cpu_box->n_span;
+                    LLAMA_LOG_WARN("moe_cache_cpu: GPU span of a forward (layer 0 to the last layer's lookup) %.2f ms over %u forwards\n",
+                            ns ? cpu_box->sum_span/1e6/ns : 0.0, ns);
+                    cpu_box->sum_span = 0; cpu_box->n_span = 0;
+                    LLAMA_LOG_WARN("moe_cache_cpu: miss copies on the GPU: %llu experts, %.1f us per expert\n", (unsigned long long) cpu_box->n_copy,
+                            cpu_box->n_copy ? cpu_box->sum_copy_ns/1000.0/cpu_box->n_copy : 0.0);
+                    cpu_box->sum_copy_ns = 0; cpu_box->n_copy = 0;
+                    LLAMA_LOG_WARN("moe_cache_cpu: plan %.1f us, receive %.1f us per layer with jobs (%llu)\n",
+                            cpu_box->n_plan ? cpu_box->sum_plan_ns/1000.0/cpu_box->n_plan : 0.0, cpu_box->n_plan ? cpu_box->sum_recv_ns/1000.0/cpu_box->n_plan : 0.0,
+                            (unsigned long long) cpu_box->n_plan);
+                    cpu_box->sum_plan_ns = 0; cpu_box->sum_recv_ns = 0; cpu_box->n_plan = 0;
                 }
                 uint64_t tt[4];
                 for (int k = 0; k < 4; ++k) {
