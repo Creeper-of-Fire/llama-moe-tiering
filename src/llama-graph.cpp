@@ -2212,8 +2212,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
-    // the experts of host-resident layers may be read from the MoE cache
-    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
+    // the experts of host-resident layers may be read from the MoE cache; with its CPU help, the misses past the PCIe budget are
+    // computed by the CPU (plain SwiGLU experts without biases or scales only)
+    bool moe_cpu = false;
+    ggml_tensor * moe_x = nullptr;
+    {
+        const bool plain = moe_cache != nullptr && moe_cache->cpu_enabled(il) && gate_exps && up_exps && !gate_up_exps &&
+            type_op == LLM_FFN_SILU && !weight_before_ffn && !up_exps_b && !gate_exps_b && !down_exps_b &&
+            !up_exps_s && !gate_exps_s && !down_exps_s && hparams.swiglu_clamp_exp[il] <= 1e-6f && cur->type == GGML_TYPE_F32 &&
+            n_tokens >= 1 && n_tokens <= GGML_MOE_CPU_MAX_TOK;
+        ggml_tensor * x = nullptr;
+        if (plain) {
+            x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+        }
+        moe_x = x;
+    }
+    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il, moe_x, &moe_cpu);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2363,6 +2377,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s, slots); // [n_embd, n_expert_used, n_tokens]
+    if (moe_cpu) {
+        experts = moe_cache->cpu_recv(ctx0, experts, slots);
+        cb(experts, "ffn_moe_down_cpu", il);
+    }
     if (arch == LLM_ARCH_MISTRAL4) {
         // src1 can exceed F16 range
         ggml_prec_set_src(experts, GGML_PREC_F32, 1);
@@ -2425,7 +2443,12 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
          ggml_tensor * gate_exps,
          ggml_tensor * down_exps,
          ggml_tensor * gate_up_exps,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * x,
+                bool * cpu_used) const {
+    if (cpu_used) {
+        *cpu_used = false;
+    }
     if (moe_cache == nullptr) {
         return nullptr;
     }
@@ -2442,7 +2465,10 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
             ids = ggml_cont(ctx0, ids);
         }
         ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
-        ggml_tensor * slots = moe_cache->fetch_slots(ctx0, il, ids);
+        ggml_tensor * slots = moe_cache->fetch_slots(ctx0, il, ids, x);
+        if (cpu_used) {
+            *cpu_used = x != nullptr && slots->src[4] == x;
+        }
         ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
         cb(slots, "ffn_moe_fetch", il);
         return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);

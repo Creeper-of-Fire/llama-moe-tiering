@@ -1531,7 +1531,8 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
 // requantize a 2D weight to `type` into a new buffer of the same buffer type (kept alive in `keep`)
 static ggml_tensor * llama_requantize_copy(
         const ggml_tensor * src, ggml_type type, const char * name,
-        std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & keep) {
+        std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & keep,
+        ggml_backend_buffer_type_t buft = nullptr) {
     const int64_t n_per_row = src->ne[0];
     const int64_t n_rows    = ggml_nrows(src);
     const auto * tr_src = ggml_get_type_traits(src->type);
@@ -1544,7 +1545,7 @@ static ggml_tensor * llama_requantize_copy(
     ggml_tensor * t = ggml_new_tensor_2d(ctx, type, n_per_row, n_rows);
     ggml_set_name(t, name);
 
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_buffer_get_type(src->buffer));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft ? buft : ggml_backend_buffer_get_type(src->buffer));
     if (!buf) {
         ggml_free(ctx);
         return nullptr;
@@ -2066,7 +2067,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         if (type != GGML_TYPE_COUNT) {
             const int64_t t0 = ggml_time_us();
-            output_coarse = llama_requantize_copy(output, type, "output_coarse", pimpl->ctxs_bufs);
+            // the coarse head scores the whole vocabulary every draft step: when the real head is kept in host memory
+            // (e.g. -otd output.weight=CPU, to leave VRAM to the MoE cache), the coarse copy still goes to the GPU of the output
+            ggml_backend_buffer_type_t cbuft = nullptr;
+            if (output->buffer && ggml_backend_buffer_is_host(output->buffer) && !pimpl->dev_output.buft_list->empty()) {
+                cbuft = pimpl->dev_output.buft_list->front().second;
+            }
+            output_coarse = llama_requantize_copy(output, type, "output_coarse", pimpl->ctxs_bufs, cbuft);
             if (output_coarse) {
                 LLAMA_LOG_INFO("%s: draft coarse head %s (%.1f MiB) built in %.1f s\n", __func__,
                         ggml_type_name(type), ggml_nbytes(output_coarse)/1048576.0, (ggml_time_us() - t0)/1e6);
@@ -3081,6 +3088,38 @@ void llama_model_free(llama_model * model) {
 
 int32_t llama_model_n_ctx_train(const llama_model * model) {
     return model->hparams.n_ctx_train;
+}
+
+bool llama_model_share_output(llama_model * dst, const llama_model * src) {
+    return dst && src && dst->share_output_from(*src);
+}
+
+bool llama_model::share_output_from(const llama_model & src_ref) {
+    llama_model * dst = this;
+    const llama_model * src = &src_ref;
+    if (dst == src || !dst->output || !src->output || dst->output_s || src->output_s) {
+        return false;
+    }
+    if (dst->output->ne[0] != src->output->ne[0] || dst->output->ne[1] != src->output->ne[1] ||
+            !src->output->buffer || ggml_backend_buffer_is_host(src->output->buffer)) {
+        return false;
+    }
+    ggml_tensor * coarse = nullptr;
+    if (dst->output_coarse) {
+        const ggml_type type = dst->output_coarse->type;
+        const int64_t t0 = ggml_time_us();
+        coarse = llama_requantize_copy(src->output, type, "output_coarse", dst->pimpl->ctxs_bufs, ggml_backend_buffer_get_type(src->output->buffer));
+        if (!coarse) {
+            return false;
+        }
+        LLAMA_LOG_INFO("%s: draft coarse head %s rebuilt from the target head %s in %.1f s\n", __func__,
+                ggml_type_name(type), ggml_type_name(src->output->type), (ggml_time_us() - t0)/1e6);
+    }
+    dst->output = src->output;
+    if (coarse) {
+        dst->output_coarse = coarse;
+    }
+    return true;
 }
 
 int32_t llama_model_n_embd(const llama_model * model) {

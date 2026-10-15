@@ -7,6 +7,27 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#include "ggml-cpu.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#include <immintrin.h>
+#endif
+#include <cmath>
+#include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -15,6 +36,306 @@
 #include <vector>
 
 namespace {
+
+// CPU help (LLAMA_MOE_CPU=1): computes the experts the GPU left to the CPU (see ggml_moe_fetch_set_cpu in ggml.h).
+// One master thread watches the bell of the box; the master and its helpers split the rows of the gate/up and down matrices of the
+// jobs' experts. Weights are read from the (page-locked) host experts with the CPU backend's dot products, the activations are
+// quantized to each type's dot-product type like the CPU backend does. While forwards keep coming the threads spin; after a quiet
+// period they sleep until the next forward begins.
+struct moe_cpu_layer {
+    bool ok = false;
+    const uint8_t * w[3] = {};  // gate, up, down
+    size_t nb1[3] = {}, nb2[3] = {};
+    ggml_type type[3] = {};
+    int64_t n_embd = 0, n_ff = 0;
+};
+
+struct moe_cpu_worker {
+    ggml_moe_cpu_box * box = nullptr;
+    std::vector<moe_cpu_layer> layers;
+    int n_threads = 8;
+    int64_t idle_us = 200000;
+    std::vector<int> cpus; // logical CPUs to pin the threads to (LLAMA_MOE_CPU_AFFINITY), empty: no pinning
+
+    std::vector<std::thread> threads;
+    std::atomic<bool> quit{false};
+    std::atomic<int64_t> active_until{0};
+    std::mutex mtx;
+    std::condition_variable cv;
+
+    // parallel section
+    std::atomic<uint32_t> gen{0};
+    std::atomic<int> next{0};
+    std::atomic<int> busy{0};
+    int n_items = 0;
+    std::function<void(int)> item;
+
+    // per request
+    struct expert_jobs { int e; int n; int j[GGML_MOE_CPU_MAX_JOBS]; };
+    std::vector<expert_jobs> ex;
+    std::vector<uint8_t> xq[2];    // quantized x per token, gate/up dot types
+    std::vector<float> gu;         // [n_jobs][2][n_ff]
+    std::vector<uint8_t> hq;       // [n_jobs] quantized activations for down
+    size_t xq_row[2] = {0, 0}, hq_row = 0;
+
+    // stats
+    std::atomic<uint64_t> st_req{0}, st_jobs{0}, st_us{0}, st_max_us{0};
+    std::atomic<uint64_t> st_t[4] = {}; // us: quantize x, gate/up, swiglu, down
+
+    static int64_t now_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static void relax() {
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    void start() {
+        for (int t = 0; t < n_threads; ++t) {
+            threads.emplace_back([this, t] {
+                if (!cpus.empty()) {
+                    pin(cpus[t % cpus.size()]);
+                }
+                t == 0 ? master() : helper();
+            });
+        }
+    }
+
+    static void pin(int cpu) {
+#ifdef _WIN32
+        SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#elif defined(__linux__)
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu, &set);
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#else
+        (void) cpu;
+#endif
+    }
+
+    void stop() {
+        quit = true;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+        }
+        cv.notify_all();
+        for (auto & th : threads) {
+            th.join();
+        }
+        threads.clear();
+    }
+
+    // a forward begins: wake up and stay awake for idle_us
+    void wake() {
+        const int64_t until = now_us() + idle_us;
+        if (active_until.exchange(until) < now_us()) {
+            std::lock_guard<std::mutex> lk(mtx);
+            cv.notify_all();
+        } else {
+            cv.notify_all();
+        }
+    }
+
+    bool awake() const {
+        return now_us() < active_until.load(std::memory_order_relaxed);
+    }
+
+    void sleep_until_awake() {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait_for(lk, std::chrono::milliseconds(100), [this] { return quit.load() || awake(); });
+    }
+
+    void run_parallel(int n, std::function<void(int)> fn) {
+        item    = std::move(fn);
+        n_items = n;
+        next.store(0, std::memory_order_relaxed);
+        busy.store(n_threads - 1, std::memory_order_relaxed);
+        gen.fetch_add(1, std::memory_order_release);
+        for (int i; (i = next.fetch_add(1, std::memory_order_relaxed)) < n_items; ) {
+            item(i);
+        }
+        while (busy.load(std::memory_order_acquire) > 0) {
+            relax();
+        }
+    }
+
+    void helper() {
+        uint32_t seen = gen.load();
+        while (!quit) {
+            const uint32_t g = gen.load(std::memory_order_acquire);
+            if (g == seen) {
+                if (awake()) {
+                    relax();
+                } else {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return quit.load() || awake() || gen.load() != seen; });
+                }
+                continue;
+            }
+            seen = g;
+            for (int i; (i = next.fetch_add(1, std::memory_order_relaxed)) < n_items; ) {
+                item(i);
+            }
+            busy.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    void master() {
+        volatile ggml_moe_cpu_box * b = box;
+        uint32_t last = b->req;
+        while (!quit) {
+            const uint32_t r = b->req;
+            if (r == last) {
+                if (awake()) {
+                    relax();
+                } else {
+                    sleep_until_awake();
+                }
+                continue;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const int64_t t0 = now_us();
+            static const bool noop = getenv("LLAMA_MOE_CPU_NOOP") != nullptr; // measurement only: wrong outputs
+            if (!noop) {
+                process();
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            b->ack = r;
+            last   = r;
+            const uint64_t us = (uint64_t) (now_us() - t0);
+            st_req++;
+            st_us += us;
+            if (us > st_max_us) {
+                st_max_us = us;
+            }
+            active_until.store(std::max(active_until.load(), now_us() + idle_us));
+        }
+    }
+
+    void process() {
+        const int il     = box->il;
+        const int n_jobs = std::min(box->n_jobs, GGML_MOE_CPU_MAX_JOBS);
+        const int n_used = box->n_used;
+        const int n_tok  = box->n_tok;
+        if (il < 0 || il >= (int) layers.size() || !layers[il].ok || n_jobs <= 0 || n_used <= 0 || n_tok <= 0) {
+            return;
+        }
+        const moe_cpu_layer & L = layers[il];
+        const int64_t n_embd = L.n_embd, n_ff = L.n_ff;
+        static const bool dbg = getenv("LLAMA_MOE_CPU_DEBUG") != nullptr;
+        if (dbg) {
+            fprintf(stderr, "moe_cpu: req %u il %d n_tok %d n_used %d n_jobs %d n_embd %d:", box->req, il, n_tok, n_used, n_jobs, box->n_embd);
+            for (int j = 0; j < n_jobs; ++j) {
+                fprintf(stderr, " %d:%d", box->job_i[j], box->job_e[j]);
+            }
+            fprintf(stderr, "\n");
+            fflush(stderr);
+        }
+        for (int j = 0; j < n_jobs; ++j) {
+            if (box->job_i[j] < 0 || box->job_i[j] >= n_used*n_tok || box->job_e[j] < 0 || box->job_e[j] >= 4096) {
+                fprintf(stderr, "moe_cpu: bad job %d: %d %d\n", j, box->job_i[j], box->job_e[j]);
+                fflush(stderr);
+                return;
+            }
+        }
+        GGML_ASSERT(box->n_embd == n_embd);
+        st_jobs += n_jobs;
+
+        const float * x = (const float *) ((const char *) box + GGML_MOE_CPU_HDR);
+        float       * d = (float *) ((char *) box + GGML_MOE_CPU_HDR) + (size_t) GGML_MOE_CPU_MAX_TOK*n_embd;
+
+        // jobs by expert
+        ex.clear();
+        for (int j = 0; j < n_jobs; ++j) {
+            const int e = box->job_e[j];
+            auto it = std::find_if(ex.begin(), ex.end(), [e](const expert_jobs & g) { return g.e == e; });
+            if (it == ex.end()) {
+                ex.emplace_back();
+                it = ex.end() - 1;
+                it->e = e;
+                it->n = 0;
+            }
+            it->j[it->n++] = j;
+        }
+
+        int64_t tp = now_us();
+        auto lap = [&](int k) { const int64_t t = now_us(); st_t[k] += (uint64_t) (t - tp); tp = t; };
+        // x of the tokens, quantized for gate and up
+        for (int m = 0; m < 2; ++m) {
+            const ggml_type vt = ggml_get_type_traits_cpu(L.type[m])->vec_dot_type;
+            xq_row[m] = ggml_row_size(vt, n_embd);
+            xq[m].resize(xq_row[m]*n_tok);
+            for (int t = 0; t < n_tok; ++t) {
+                ggml_get_type_traits_cpu(vt)->from_float(x + (size_t) t*n_embd, xq[m].data() + xq_row[m]*t, n_embd);
+            }
+        }
+        gu.resize((size_t) n_jobs*2*n_ff);
+        lap(0);
+
+        // gate and up: items are (expert, matrix, block of rows)
+        const int RB = 32;
+        const int nb_ff = (int) ((n_ff + RB - 1)/RB);
+        run_parallel((int) ex.size()*2*nb_ff, [&](int it) {
+            const int g  = it / (2*nb_ff);
+            const int m  = (it / nb_ff) % 2;
+            const int rb = it % nb_ff;
+            const expert_jobs & E = ex[g];
+            const auto vec_dot = ggml_get_type_traits_cpu(L.type[m])->vec_dot;
+            const uint8_t * w = L.w[m] + (size_t) E.e*L.nb2[m];
+            for (int64_t r = (int64_t) rb*RB; r < std::min<int64_t>(n_ff, (int64_t) (rb + 1)*RB); ++r) {
+                for (int q = 0; q < E.n; ++q) {
+                    const int j = E.j[q];
+                    const int t = box->job_i[j] / n_used;
+                    float s;
+                    vec_dot((int) n_embd, &s, 0, w + r*L.nb1[m], 0, xq[m].data() + xq_row[m]*t, 0, 1);
+                    gu[((size_t) j*2 + m)*n_ff + r] = s;
+                }
+            }
+        });
+
+        lap(1);
+        // swiglu, quantized for down
+        const ggml_type vtd = ggml_get_type_traits_cpu(L.type[2])->vec_dot_type;
+        hq_row = ggml_row_size(vtd, n_ff);
+        hq.resize(hq_row*n_jobs);
+        std::vector<float> h(n_ff);
+        for (int j = 0; j < n_jobs; ++j) {
+            const float * gg = &gu[((size_t) j*2 + 0)*n_ff];
+            const float * uu = &gu[((size_t) j*2 + 1)*n_ff];
+            for (int64_t r = 0; r < n_ff; ++r) {
+                h[r] = gg[r]/(1.0f + expf(-gg[r]))*uu[r];
+            }
+            ggml_get_type_traits_cpu(vtd)->from_float(h.data(), hq.data() + hq_row*j, n_ff);
+        }
+
+        lap(2);
+        // down: items are (expert, block of rows), written to the box
+        const int RD = 64;
+        const int nb_e = (int) ((n_embd + RD - 1)/RD);
+        run_parallel((int) ex.size()*nb_e, [&](int it) {
+            const int g  = it / nb_e;
+            const int rb = it % nb_e;
+            const expert_jobs & E = ex[g];
+            const auto vec_dot = ggml_get_type_traits_cpu(L.type[2])->vec_dot;
+            const uint8_t * w = L.w[2] + (size_t) E.e*L.nb2[2];
+            for (int64_t r = (int64_t) rb*RD; r < std::min<int64_t>(n_embd, (int64_t) (rb + 1)*RD); ++r) {
+                for (int q = 0; q < E.n; ++q) {
+                    const int j = E.j[q];
+                    float s;
+                    vec_dot((int) n_ff, &s, 0, w + r*L.nb1[2], 0, hq.data() + hq_row*j, 0, 1);
+                    d[(size_t) j*n_embd + r] = s;
+                }
+            }
+        });
+        lap(3);
+    }
+};
 
 // LRU of the experts of a group of layers, the slot of each expert is kept in the slot map of its layer
 struct moe_cache_lru {
@@ -246,6 +567,22 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: the GPU-side lookup needs a single GPU, disabled\n", __func__);
             fetch = false;
         }
+        cpu = fetch && getenv("LLAMA_MOE_CPU") && atoi(getenv("LLAMA_MOE_CPU")) != 0;
+        if (getenv("LLAMA_MOE_CPU_THREADS")) {
+            cpu_threads = std::max(1, atoi(getenv("LLAMA_MOE_CPU_THREADS")));
+        }
+        if (getenv("LLAMA_MOE_CPU_PCIE")) {
+            cpu_pcie = std::max(0, atoi(getenv("LLAMA_MOE_CPU_PCIE")));
+        }
+        if (getenv("LLAMA_MOE_CPU_JOBS")) {
+            cpu_jobs = std::max(1, atoi(getenv("LLAMA_MOE_CPU_JOBS")));
+        }
+        if (getenv("LLAMA_MOE_CPU_MAXTOK")) {
+            cpu_maxtok = std::max(1, atoi(getenv("LLAMA_MOE_CPU_MAXTOK")));
+        }
+        if (getenv("LLAMA_MOE_CPU_VERIFY") && atoi(getenv("LLAMA_MOE_CPU_VERIFY")) != 0) {
+            cpu_flags |= GGML_MOE_CPU_VERIFY;
+        }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
@@ -279,12 +616,12 @@ struct llama_moe_cache::impl {
             return;
         }
 
-        // one extra slot at the end, CUDA MMQ can read past the last expert
+        // one extra slot at the end, CUDA MMQ can read past the last expert; with CPU help one more before it: the all-zero slot
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (const ggml_tensor * t : g.ref) {
-                res += GGML_PAD(t->nb[2]*(n_slots + 1), alignment);
+                res += GGML_PAD(t->nb[2]*(n_slots + 1 + (cpu ? 1 : 0)), alignment);
             }
             return res;
         };
@@ -381,7 +718,7 @@ struct llama_moe_cache::impl {
             }
             ggml_context * ctx = devices[g.id].ctx.get();
             for (const ggml_tensor * t : g.ref) {
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 1);
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 1 + (cpu ? 1 : 0));
                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
@@ -392,7 +729,7 @@ struct llama_moe_cache::impl {
                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots, bank->nb[1], bank->nb[2], 0);
+                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + (cpu ? 1 : 0), bank->nb[1], bank->nb[2], 0);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
                 }
@@ -481,6 +818,12 @@ struct llama_moe_cache::impl {
         if (fetch && !model.hparams.no_alloc) {
             init_fetch();
         }
+        if (!fetch) {
+            cpu = false;
+        }
+        if (cpu && !model.hparams.no_alloc) {
+            init_cpu(model);
+        }
 
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
@@ -503,6 +846,19 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        if (worker) {
+            worker->stop();
+            worker.reset();
+        }
+        if (adm_backend) {
+            ggml_backend_synchronize(adm_backend);
+        }
+        if (adm_event) {
+            ggml_backend_event_free(adm_event);
+        }
+        if (adm_backend) {
+            ggml_backend_free(adm_backend);
+        }
         log_stats();
         if (pf_event) {
             ggml_backend_event_free(pf_event);
@@ -540,7 +896,148 @@ struct llama_moe_cache::impl {
     size_t f_trace_fwd  = 0;
     std::vector<int32_t> f_host;
     std::vector<std::vector<uint8_t>> f_reserved; // [group][slot]: in the free pool
-    size_t f_hit = 0, f_new = 0, f_tr = 0, f_evict = 0, f_forwards = 0, f_mismatch = 0, f_calls = 0;
+    size_t f_hit = 0, f_new = 0, f_tr = 0, f_evict = 0, f_forwards = 0, f_mismatch = 0, f_calls = 0, f_cpu = 0;
+
+    // CPU help (LLAMA_MOE_CPU=1, needs the GPU-side lookup)
+    bool    cpu         = false;
+    int32_t cpu_threads = 8;
+    int32_t cpu_pcie    = 0; // misses (most tokens first) that always go over PCIe
+    int32_t cpu_jobs    = 3; // max (token, expert) jobs per layer for the CPU
+    int32_t cpu_maxtok  = 1; // max tokens of the batch per CPU expert
+    int32_t cpu_flags   = 0;
+    ggml_backend_buffer_ptr cpu_box_buf;
+    ggml_moe_cpu_box * cpu_box     = nullptr; // host address
+    void             * cpu_box_dev = nullptr; // device address
+    std::unique_ptr<moe_cpu_worker> worker;
+    std::vector<uint8_t> cpu_layer_ok;
+    uint64_t cpu_log_req = 0;
+
+    // admission of the CPU-computed misses by DMA (second stream)
+    int32_t adm_max = 64;
+    ggml_backend_t       adm_backend = nullptr;
+    ggml_backend_event_t adm_event   = nullptr;
+    struct adm_entry { int32_t ig, il, e, s; };
+    std::vector<adm_entry> adm_pending;
+    std::vector<std::vector<uint8_t>> adm_lock; // [group][slot]: being written
+    std::vector<std::pair<int32_t, int32_t>> adm_want; // (il, e) of the CPU misses of the last forward
+    size_t f_admit = 0, f_admit_dup = 0;
+
+    void init_cpu(const llama_model & model) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(devices[0].backend);
+        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        typedef void * (*dev_ptr_t)(void *);
+        auto dev_ptr = (dev_ptr_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_buffer_device_ptr");
+        const int64_t n_embd = model.hparams.n_embd;
+        if (!hbt || !dev_ptr) {
+            LLAMA_LOG_WARN("%s: no page-locked host buffer for the CPU help, disabled\n", __func__);
+            cpu = false;
+            return;
+        }
+        cpu_box_buf.reset(ggml_backend_buft_alloc_buffer(hbt, ggml_moe_cpu_box_size((int) n_embd)));
+        if (!cpu_box_buf) {
+            cpu = false;
+            return;
+        }
+        cpu_box = (ggml_moe_cpu_box *) ggml_backend_buffer_get_base(cpu_box_buf.get());
+        memset((void *) cpu_box, 0, ggml_moe_cpu_box_size((int) n_embd));
+        cpu_box_dev = dev_ptr(cpu_box);
+        if (!cpu_box_dev) {
+            LLAMA_LOG_WARN("%s: no device address for the box, CPU help disabled\n", __func__);
+            cpu = false;
+            return;
+        }
+
+        auto w = std::make_unique<moe_cpu_worker>();
+        w->box       = cpu_box;
+        w->n_threads = cpu_threads;
+        if (const char * a = getenv("LLAMA_MOE_CPU_AFFINITY")) {
+            // a list like 0,2,4 or a range like 0-15 (step: 0-15:2)
+            std::string str = a, tok;
+            for (size_t i = 0; i <= str.size(); ++i) {
+                if (i == str.size() || str[i] == ',') {
+                    if (!tok.empty()) {
+                        int lo = 0, hi = 0, st = 1;
+                        if (sscanf(tok.c_str(), "%d-%d:%d", &lo, &hi, &st) >= 2) {
+                            for (int c = lo; c <= hi; c += std::max(1, st)) {
+                                w->cpus.push_back(c);
+                            }
+                        } else {
+                            w->cpus.push_back(atoi(tok.c_str()));
+                        }
+                    }
+                    tok.clear();
+                } else {
+                    tok += str[i];
+                }
+            }
+        }
+        if (getenv("LLAMA_MOE_CPU_IDLE_MS")) {
+            w->idle_us = 1000*(int64_t) std::max(1, atoi(getenv("LLAMA_MOE_CPU_IDLE_MS")));
+        }
+        w->layers.resize(layers.size());
+        cpu_layer_ok.assign(layers.size(), 0);
+        int n_ok = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].ig < 0) {
+                continue;
+            }
+            const llama_layer & ml = model.layers[il];
+            const ggml_tensor * t[3] = { ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps };
+            if (!t[0] || !t[1] || !t[2] || ml.ffn_gate_up_exps) {
+                continue;
+            }
+            moe_cpu_layer & L = w->layers[il];
+            L.n_embd = t[0]->ne[0];
+            L.n_ff   = t[0]->ne[1];
+            bool ok = L.n_embd == n_embd && t[1]->ne[0] == n_embd && t[1]->ne[1] == L.n_ff && t[2]->ne[0] == L.n_ff && t[2]->ne[1] == n_embd;
+            for (int m = 0; m < 3 && ok; ++m) {
+                const auto * tr = ggml_get_type_traits_cpu(t[m]->type);
+                ok = tr && tr->vec_dot && ggml_get_type_traits_cpu(tr->vec_dot_type)->from_float &&
+                     t[m]->ne[0] % ggml_blck_size(t[m]->type) == 0 && t[m]->ne[0] % ggml_blck_size(tr->vec_dot_type) == 0 && t[m]->data;
+                L.w[m]    = (const uint8_t *) t[m]->data;
+                L.nb1[m]  = t[m]->nb[1];
+                L.nb2[m]  = t[m]->nb[2];
+                L.type[m] = t[m]->type;
+            }
+            L.ok = ok;
+            cpu_layer_ok[il] = ok;
+            n_ok += ok;
+        }
+        if (n_ok == 0) {
+            LLAMA_LOG_WARN("%s: no layer can use the CPU help, disabled\n", __func__);
+            cpu = false;
+            return;
+        }
+        worker = std::move(w);
+        worker->start();
+
+        if (getenv("LLAMA_MOE_CPU_ADMIT")) {
+            adm_max = std::max(0, atoi(getenv("LLAMA_MOE_CPU_ADMIT")));
+        }
+        adm_lock.resize(groups.size());
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            adm_lock[ig].assign(groups[ig].lru.n_slots, 0);
+        }
+        if (adm_max > 0) {
+            adm_backend = ggml_backend_dev_init(dev, nullptr);
+            adm_event   = adm_backend ? ggml_backend_event_new(dev) : nullptr;
+            if (!adm_backend || !adm_event) {
+                LLAMA_LOG_WARN("%s: no second stream for the admission of the CPU misses, they are not cached\n", __func__);
+                adm_max = 0;
+            }
+        }
+        LLAMA_LOG_WARN("%s: CPU help for the MoE cache misses: %d layers, %d threads, the first %d misses of a layer over PCIe, then up to %d jobs of experts with at most %d tokens%s\n", __func__,
+                n_ok, cpu_threads, cpu_pcie, cpu_jobs, cpu_maxtok, (cpu_flags & GGML_MOE_CPU_VERIFY) ? ", VERIFY (all misses copied, the CPU results are compared)" : "");
+    }
+
+    bool cpu_enabled(int32_t il) const {
+        return cpu && il >= 0 && il < (int32_t) cpu_layer_ok.size() && cpu_layer_ok[il];
+    }
+
+    ggml_tensor * cpu_recv(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * slots) const {
+        return ggml_moe_cpu_recv(ctx, experts, slots, cpu_box_dev, cpu_flags);
+    }
 
     void init_fetch() {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
@@ -616,15 +1113,27 @@ struct llama_moe_cache::impl {
         return fetch && il >= 0 && il < (int32_t) layers.size() && layers[il].ig >= 0 && n_tokens <= 8 && n_tokens*n_expert_used <= f_trace;
     }
 
-    ggml_tensor * fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids) const {
+    ggml_tensor * fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids, ggml_tensor * x) const {
         const group & g = groups[layers[il].ig];
         ggml_tensor * st = ggml_view_1d(ctx, f_state, f_row, il*f_state->nb[1]);
         ggml_tensor * de = ggml_view_1d(ctx, f_desc, 16, il*f_desc->nb[1]);
         ggml_tensor * po = ggml_view_1d(ctx, f_pools, 1 + f_pool, layers[il].ig*f_pools->nb[1]);
-        return ggml_moe_fetch(ctx, ids, st, de, po, f_n_expert, f_trace, g.lru.n_slots, f_trans);
+        ggml_tensor * res = ggml_moe_fetch(ctx, ids, st, de, po, f_n_expert, f_trace, g.lru.n_slots, f_trans);
+        if (x != nullptr && cpu_enabled(il)) {
+            // the plan kernel writes il into the box for the worker
+            ggml_moe_fetch_set_cpu(res, x, cpu_box_dev, g.n_slots, cpu_pcie, cpu_flags);
+            int32_t * p = (int32_t *) res->op_params;
+            p[10] = il;
+            p[11] = cpu_jobs;
+            p[12] = cpu_maxtok;
+        }
+        return res;
     }
 
     void begin_forward() {
+        if (worker) {
+            worker->wake();
+        }
         if (fetch) {
             begin_forward_impl(/*read =*/ true);
         }
@@ -643,6 +1152,25 @@ struct llama_moe_cache::impl {
             f_trace_fwd++;
         }
         f_calls++;
+
+        // 0. the experts admitted by DMA during the last forward are mapped to their slots
+        if (!adm_pending.empty()) {
+            ggml_backend_event_synchronize(adm_event);
+            for (const adm_entry & a : adm_pending) {
+                group & g = groups[a.ig];
+                adm_lock[a.ig][a.s] = 0;
+                if (g.lru.slot_map[a.il][a.e] >= 0 || g.lru.key_of[a.s] >= 0) {
+                    f_admit_dup++; // cached meanwhile (copied by the GPU), the slot stays free
+                    continue;
+                }
+                g.lru.key_of[a.s]         = a.il*NE + a.e;
+                g.lru.slot_map[a.il][a.e] = a.s;
+                g.lru.touch(a.s);
+                f_admit++;
+            }
+            adm_pending.clear();
+        }
+        adm_want.clear();
 
         // 1. the trace of the last forward: the hits are touched, the new experts are bound to the slot the GPU gave them
         std::vector<int32_t> miss_g(groups.size(), 0);
@@ -663,6 +1191,13 @@ struct llama_moe_cache::impl {
             for (int32_t t = 0; t < nt; ++t) {
                 const int32_t e = row[o_tr + 2*t];
                 const int32_t v = row[o_tr + 2*t + 1];
+                if (v & (1 << 28)) {
+                    f_cpu++;
+                    if (adm_max > 0 && (int32_t) adm_want.size() < adm_max && e >= 0 && e < NE) {
+                        adm_want.emplace_back((int32_t) il, e);
+                    }
+                    continue;
+                }
                 const int32_t s = v & ((1 << 29) - 1);
                 if (v & ((1 << 29) | (1 << 30))) {
                     miss_g[layers[il].ig]++;
@@ -706,7 +1241,7 @@ struct llama_moe_cache::impl {
             const int32_t left = read ? std::min(std::max(pl[0], 0), f_pool) : 0;
             for (int32_t i = 0; i < left; ++i) {
                 const int32_t s = pl[1 + i];
-                if (s >= 0 && s < g.lru.n_slots && g.lru.key_of[s] < 0 && !reserved[s]) {
+                if (s >= 0 && s < g.lru.n_slots && g.lru.key_of[s] < 0 && !reserved[s] && !(!adm_lock.empty() && adm_lock[ig][s])) {
                     reserved[s] = 1;
                     pl[1 + n++] = s;
                 }
@@ -718,7 +1253,7 @@ struct llama_moe_cache::impl {
             for (int32_t guard = 0; n < want && guard < g.lru.n_slots; ++guard) {
                 const int32_t v = g.lru.head;
                 g.lru.touch(v);
-                if (reserved[v]) {
+                if (reserved[v] || (!adm_lock.empty() && adm_lock[ig][v])) {
                     continue;
                 }
                 const int32_t key = g.lru.key_of[v];
@@ -731,6 +1266,54 @@ struct llama_moe_cache::impl {
                 pl[1 + n++] = v;
             }
             pl[0] = n;
+        }
+
+        // 2b. admission of the CPU misses of the last forward: each gets the least recently used slot that is not in a pool, the copy
+        //     runs by DMA on the second stream while the next forward computes; the slot is mapped at the next begin_forward
+        if (read && !adm_want.empty()) {
+            for (const auto & w : adm_want) {
+                const int32_t il = w.first, e = w.second;
+                const int32_t ig = layers[il].ig;
+                group & g = groups[ig];
+                if (g.lru.slot_map[il][e] >= 0) {
+                    continue;
+                }
+                bool dup = false;
+                for (const adm_entry & a : adm_pending) {
+                    dup = dup || (a.il == il && a.e == e);
+                }
+                if (dup) {
+                    continue;
+                }
+                int32_t v = -1;
+                for (int32_t guard = 0; guard < g.lru.n_slots; ++guard) {
+                    const int32_t c = g.lru.head;
+                    g.lru.touch(c);
+                    if (!f_reserved[ig][c] && !adm_lock[ig][c]) {
+                        v = c;
+                        break;
+                    }
+                }
+                if (v < 0) {
+                    continue;
+                }
+                const int32_t key = g.lru.key_of[v];
+                if (key >= 0) {
+                    g.lru.slot_map[key / NE][key % NE] = -1;
+                    g.lru.key_of[v] = -1;
+                    f_evict++;
+                }
+                adm_lock[ig][v] = 1;
+                const layer & l = layers[il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const size_t es = l.experts[ip]->nb[2];
+                    ggml_backend_tensor_set_async(adm_backend, g.banks[ip], (const uint8_t *) l.experts[ip]->data + (size_t) e*es, (size_t) v*es, es);
+                }
+                adm_pending.push_back({ ig, il, e, v });
+            }
+            if (!adm_pending.empty()) {
+                ggml_backend_event_record(adm_event, adm_backend);
+            }
         }
 
         // 3. the slot maps from the host (large batches may have changed them), empty trace and miss list
@@ -748,10 +1331,29 @@ struct llama_moe_cache::impl {
 
         static const int log_every = getenv("LLAMA_MOE_CACHE_LOG") ? atoi(getenv("LLAMA_MOE_CACHE_LOG")) : 0;
         if (read && log_every > 0 && f_forwards % (size_t) std::max(1, log_every/48) == 0) {
-            LLAMA_LOG_WARN("moe_cache_fetch: %zu forwards: hit %zu, new %zu, transient %zu, evicted %zu, mismatched hits %zu, calls %zu (hit %.1f%%, %.2f misses per layer-forward)\n",
-                    f_forwards, f_hit, f_new, f_tr, f_evict, f_mismatch, f_calls, 100.0*f_hit/std::max<size_t>(1, f_hit + f_new + f_tr),
-                    (double) (f_new + f_tr)/std::max<size_t>(1, f_forwards*layers.size()));
-            f_hit = f_new = f_tr = f_evict = f_mismatch = f_calls = 0; f_forwards = 0;
+            LLAMA_LOG_WARN("moe_cache_fetch: %zu forwards: hit %zu, new %zu, transient %zu, cpu %zu, evicted %zu, mismatched hits %zu, calls %zu (hit %.1f%%, %.2f misses per layer-forward)\n",
+                    f_forwards, f_hit, f_new, f_tr, f_cpu, f_evict, f_mismatch, f_calls, 100.0*f_hit/std::max<size_t>(1, f_hit + f_new + f_tr + f_cpu),
+                    (double) (f_new + f_tr + f_cpu)/std::max<size_t>(1, f_forwards*layers.size()));
+            if (worker) {
+                const uint64_t nr = worker->st_req.exchange(0), nj = worker->st_jobs.exchange(0), us = worker->st_us.exchange(0), mx = worker->st_max_us.exchange(0);
+                LLAMA_LOG_WARN("moe_cache_cpu: %llu requests, %.2f jobs per request, %.1f us per request (max %llu us), admitted %zu (+%zu dup)%s err %.3g max %.3g\n",
+                        (unsigned long long) nr, nr ? (double) nj/nr : 0.0, nr ? (double) us/nr : 0.0, (unsigned long long) mx, f_admit, f_admit_dup,
+                        (cpu_box->flags & GGML_MOE_CPU_TIMEOUT) ? ", GPU TIMED OUT" : "", cpu_box->err, cpu_box->err_max);
+                cpu_box->err_max = 0.0f;
+                {
+                    const uint32_t nw = cpu_box->n_wait;
+                    LLAMA_LOG_WARN("moe_cache_cpu: GPU side: %u receives, window %.1f us, wait %.1f us per receive\n", nw,
+                            nw ? cpu_box->sum_window/1000.0/nw : 0.0, nw ? cpu_box->sum_wait/1000.0/nw : 0.0);
+                    cpu_box->sum_window = 0; cpu_box->sum_wait = 0; cpu_box->n_wait = 0;
+                }
+                uint64_t tt[4];
+                for (int k = 0; k < 4; ++k) {
+                    tt[k] = worker->st_t[k].exchange(0);
+                }
+                LLAMA_LOG_WARN("moe_cache_cpu: per job: quantize x %.1f us, gate/up %.1f us, swiglu %.1f us, down %.1f us\n",
+                        nj ? (double) tt[0]/nj : 0.0, nj ? (double) tt[1]/nj : 0.0, nj ? (double) tt[2]/nj : 0.0, nj ? (double) tt[3]/nj : 0.0);
+            }
+            f_hit = f_new = f_tr = f_evict = f_mismatch = f_calls = f_cpu = 0; f_forwards = 0; f_admit = f_admit_dup = 0;
         }
     }
 
@@ -1088,8 +1690,16 @@ bool llama_moe_cache::fetch_enabled(int32_t il, int64_t n_tokens) const {
     return pimpl->fetch_enabled(il, n_tokens);
 }
 
-ggml_tensor * llama_moe_cache::fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids) const {
-    return pimpl->fetch_slots(ctx, il, ids);
+ggml_tensor * llama_moe_cache::fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids, ggml_tensor * x) const {
+    return pimpl->fetch_slots(ctx, il, ids, x);
+}
+
+bool llama_moe_cache::cpu_enabled(int32_t il) const {
+    return pimpl->cpu_enabled(il);
+}
+
+ggml_tensor * llama_moe_cache::cpu_recv(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * slots) const {
+    return pimpl->cpu_recv(ctx, experts, slots);
 }
 
 void llama_moe_cache::begin_forward() {

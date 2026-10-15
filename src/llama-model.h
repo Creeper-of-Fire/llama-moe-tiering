@@ -807,6 +807,9 @@ struct llama_model {
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
+    // fork: see llama_model_share_output
+    bool share_output_from(const llama_model & src);
+
 protected:
     llama_model_params params;
 

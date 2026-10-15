@@ -598,6 +598,9 @@ extern "C" {
 
     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
+    // fork: the draft model (MTP sidecar) uses the target's output head (same shape, target head on a GPU); its coarse draft head is
+    // rebuilt from it. The draft's own head can then stay in host memory (-otd output.weight=CPU) and the VRAM goes to the MoE cache.
+    LLAMA_API bool llama_model_share_output(struct llama_model * dst, const struct llama_model * src);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);

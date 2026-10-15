@@ -65,6 +65,7 @@
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/moe-fetch.cuh"
+#include "ggml-cuda/hc-mix.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -2182,7 +2183,7 @@ static bool ggml_cuda_skip_node(const ggml_tensor * dst) {
         }
         return v;
     }();
-    if (pats.empty() || dst->op == GGML_OP_MOE_FETCH) {
+    if (pats.empty() || dst->op == GGML_OP_MOE_FETCH || dst->op == GGML_OP_MOE_CPU_RECV) {
         return false;
     }
     for (const auto & p : pats) {
@@ -2532,6 +2533,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MOE_FETCH:
             ggml_cuda_op_moe_fetch(ctx, dst);
+            break;
+        case GGML_OP_MOE_CPU_RECV:
+            ggml_cuda_op_moe_cpu_recv(ctx, dst);
+            break;
+        case GGML_OP_HC_MIX:
+            ggml_cuda_op_hc_mix(ctx, dst);
             break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
@@ -6092,7 +6099,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->type == GGML_TYPE_F32;
         case GGML_OP_MOE_FETCH:
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_I64 &&
-                op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32;
+                op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 && (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32);
+        case GGML_OP_MOE_CPU_RECV:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I32;
+        case GGML_OP_HC_MIX:
+            return ggml_cuda_hc_mix_supported(op);
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:

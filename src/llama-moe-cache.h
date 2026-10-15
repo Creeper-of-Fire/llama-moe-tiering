@@ -25,7 +25,11 @@ public:
     // GPU-side lookup (LLAMA_MOE_CACHE_FETCH=1): whether layer il looks up its experts on the GPU for n_tokens tokens, the slots
     // of ids (I32, contiguous) computed by GGML_OP_MOE_FETCH, and the host work between forwards (trace, LRU, free slots)
     bool fetch_enabled(int32_t il, int64_t n_tokens) const;
-    ggml_tensor * fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids) const;
+    // x (f32 [n_embd, n_tokens], contiguous, or nullptr): the MoE input, for the CPU help (LLAMA_MOE_CPU=1, see ggml_moe_fetch_set_cpu)
+    ggml_tensor * fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids, ggml_tensor * x = nullptr) const;
+    bool cpu_enabled(int32_t il) const;
+    // in place on the expert outputs (before the router weights): adds the experts the CPU computed
+    ggml_tensor * cpu_recv(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * slots) const;
     void begin_forward();
 
     // prefetch (LLAMA_MOE_CACHE_PREFETCH=K): whether layer il should compute the predicted experts of layer il+1, K, and the

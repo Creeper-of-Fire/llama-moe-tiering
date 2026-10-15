@@ -323,6 +323,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
 
+    // fork: the whole mix as one op for few tokens (norm, inject, down, silu, up, gated mean)
+    static const bool fused_mix = !getenv("LLAMA_HC_MIX_FUSED") || atoi(getenv("LLAMA_HC_MIX_FUSED")) != 0;
+    if (fused_mix && inject && w_inject && il >= 0 && nt >= 1 && nt <= 8 && ggml_is_contiguous(x) &&
+            w_down->type == GGML_TYPE_BF16 && w_up->type == GGML_TYPE_BF16 && w_inject->type == GGML_TYPE_BF16 && hc == 4) {
+        ggml_tensor * res_mix = ggml_hc_mix(ctx0, x, w_norm, w_down, w_up, w_inject, hparams.f_norm_rms_eps, 1.0f / (float) hc, 1.0f / (float) hc);
+        cb(res_mix, "hc_mix", il);
+        *inject = ggml_view_2d(ctx0, res_mix, hc, nt, hc*sizeof(float), n_embd*nt*sizeof(float));
+        cb(*inject, "hc_inject", il);
+        ggml_tensor * mixed = ggml_view_2d(ctx0, res_mix, n_embd, nt, n_embd*sizeof(float), 0);
+        cb(mixed, "hc_mixed", il);
+        return mixed;
+    }
+
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);

@@ -2109,6 +2109,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 GGML_ABORT("MOE_FETCH is not supported on the CPU");
             }
+        case GGML_OP_MOE_CPU_RECV:
+            {
+                GGML_ABORT("MOE_CPU_RECV is not supported on the CPU");
+            }
+        case GGML_OP_HC_MIX:
+            {
+                ggml_compute_forward_hc_mix(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2299,6 +2307,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_REPEAT_BACK:
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_MOE_FETCH:
+        case GGML_OP_MOE_CPU_RECV:
+        case GGML_OP_HC_MIX:
             {
                 n_tasks = 1;
             } break;

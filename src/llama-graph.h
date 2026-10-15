@@ -1189,13 +1189,16 @@ struct llm_graph_context {
              ggml_tensor * selected_experts_in = nullptr) const;
 
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
+    // x: the MoE input for the CPU help of the MoE cache (nullptr: no CPU help); *cpu_used tells whether the fetch uses it
     ggml_tensor * build_moe_cache_slots(
              ggml_tensor * selected_experts,
              ggml_tensor * up_exps,
              ggml_tensor * gate_exps,
              ggml_tensor * down_exps,
              ggml_tensor * gate_up_exps,
-                     int   il) const;
+                     int   il,
+             ggml_tensor * x        = nullptr,
+                    bool * cpu_used = nullptr) const;
 
     //
     // inputs

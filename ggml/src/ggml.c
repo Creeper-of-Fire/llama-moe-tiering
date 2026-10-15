@@ -1100,9 +1100,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "GLU",
     "MOE_FETCH",
+    "MOE_CPU_RECV",
+    "HC_MIX",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,9 +1218,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "glu(x)",
     "moe_fetch(ids, state, desc, pool)",
+    "moe_cpu_recv(experts)",
+    "hc_mix(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6600,6 +6604,81 @@ struct ggml_tensor * ggml_moe_fetch(
     result->src[1] = state;
     result->src[2] = desc;
     result->src[3] = pool;
+
+    return result;
+}
+
+void ggml_moe_fetch_set_cpu(
+        struct ggml_tensor  * fetch,
+        struct ggml_tensor  * x,
+        void                * box,
+        int                   zero_slot,
+        int                   max_pcie,
+        int                   flags) {
+    GGML_ASSERT(fetch->op == GGML_OP_MOE_FETCH);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[1] >= 1 && x->ne[1] <= GGML_MOE_CPU_MAX_TOK);
+    GGML_ASSERT(ggml_nelements(fetch->src[0]) <= GGML_MOE_CPU_MAX_JOBS && ggml_nelements(fetch->src[0]) % x->ne[1] == 0);
+    const uint64_t b = (uint64_t) (uintptr_t) box;
+    int32_t * p = (int32_t *) fetch->op_params;
+    p[4] = 1;
+    p[5] = zero_slot;
+    p[6] = max_pcie;
+    p[7] = flags;
+    p[8] = (int32_t) (b & 0xffffffffu);
+    p[9] = (int32_t) (b >> 32);
+    fetch->src[4] = x;
+}
+
+struct ggml_tensor * ggml_hc_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w_norm,
+        struct ggml_tensor  * w_down,
+        struct ggml_tensor  * w_up,
+        struct ggml_tensor  * w_inject,
+        float                 eps,
+        float                 scale,
+        float                 out_scale) {
+    const int64_t ne = x->ne[0], hc = x->ne[1], nt = x->ne[2];
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_nelements(w_norm) == ne*hc);
+    GGML_ASSERT(w_down->ne[0] == ne*hc && w_up->ne[1] == ne*hc && w_up->ne[0] == w_down->ne[1]);
+    GGML_ASSERT(w_inject == NULL || (w_inject->ne[0] == ne*hc && w_inject->ne[1] == hc));
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne*nt + hc*nt);
+
+    const float params[] = { eps, scale, out_scale };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_HC_MIX;
+    result->src[0] = x;
+    result->src[1] = w_norm;
+    result->src[2] = w_down;
+    result->src[3] = w_up;
+    result->src[4] = w_inject;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_cpu_recv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * experts,
+        struct ggml_tensor  * slots,
+        void                * box,
+        int                   flags) {
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 && ggml_is_contiguous(experts));
+    GGML_ASSERT(slots->type == GGML_TYPE_I32);
+
+    // in place: only the rows the CPU computed change
+    struct ggml_tensor * result = ggml_view_tensor(ctx, experts);
+
+    const uint64_t b = (uint64_t) (uintptr_t) box;
+    const int32_t params[] = { (int32_t) (b & 0xffffffffu), (int32_t) (b >> 32), flags };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_MOE_CPU_RECV;
+    result->src[0] = experts;
+    result->src[1] = slots;
 
     return result;
 }

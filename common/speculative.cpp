@@ -1594,6 +1594,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int   cap = 7, dmin = 1;
         int64_t t_prev_us = 0;
         int   last_n = 0, last_acc = -1;
+        // online verify times (LLAMA_SPEC_STOP_ONLINE, default on): the measured round time minus the draft steps updates tv at the
+        // width of that round (EMA), kept non-decreasing in the width, so the rule follows the machine and the cache state
+        bool  online = true;
+        float tv_a   = 0.1f;
+        bool  tv_seen[18] = {};
+        // exploration: every explore_every rounds one stop decision is overruled, so the width above the usual one keeps being measured
+        int   explore_every = 16;
+        int   explore_left  = 0;
+        bool  explore_now() {
+            if (explore_left > 0) {
+                explore_left--;
+                return true;
+            }
+            return false;
+        }
+        void observe_round(int n_drafts, float ms) {
+            const int w = std::min(n_drafts + 1, 17);
+            float est = ms - c_draft*n_drafts;
+            if (w < 1 || est <= 1.0f) {
+                return;
+            }
+            // one round may include other work (a prompt, a cold expert burst): it moves the table by at most -40 % / +50 %
+            if (tv[w] > 0.0f) {
+                est = std::min(std::max(est, 0.6f*tv[w]), 1.5f*tv[w]);
+            }
+            tv[w] = tv_seen[w] ? (1.0f - tv_a)*tv[w] + tv_a*est : 0.5f*(tv[w] + est);
+            tv_seen[w] = true;
+            for (int j = w + 1; j < 18; ++j) {
+                tv[j] = std::max(tv[j], tv[j - 1] + 0.3f);
+            }
+            for (int j = w - 1; j >= 1; --j) {
+                tv[j] = std::min(tv[j], tv[j + 1] - 0.3f);
+            }
+        }
         bool  first_round = true;
         int   first_pos = -1;
         uint64_t rounds = 0, n_drafted = 0, n_stop_post = 0, n_stop_pre = 0;
@@ -1874,6 +1908,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (const char * f = getenv("LLAMA_SPEC_STOP_PARAMS")) sr.load(f);
             if (const char * e = getenv("LLAMA_SPEC_STOP_LAM")) sr.lam = (float) atof(e);
             if (const char * e = getenv("LLAMA_SPEC_STOP_LAM_A")) sr.lam_a = (float) atof(e);
+            if (const char * e = getenv("LLAMA_SPEC_STOP_ONLINE")) sr.online = atoi(e) != 0;
+            if (const char * e = getenv("LLAMA_SPEC_STOP_EXPLORE")) sr.explore_every = std::max(0, atoi(e));
             sr.reset_request();
             LOG_INF("%s: draft stop rule on (cap %d, min %d)\n", __func__, sr.cap, sr.dmin);
         }
@@ -2197,11 +2233,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const float ms = (now - sr.t_prev_us)/1000.0f;
                 if (ms > 5.0f && ms < 150.0f) {
                     sr.lam = (1.0f - sr.lam_a)*sr.lam + sr.lam_a*(sr.last_acc + 1)/ms;
+                    if (sr.online) {
+                        sr.observe_round(sr.last_n, ms);
+                    }
                 }
             }
             sr.first_round = sr.t_prev_us == 0;
             sr.t_prev_us = now;
             sr.last_acc = -1;
+            sr.explore_left = (sr.online && sr.explore_every > 0 && sr.rounds % sr.explore_every == (uint64_t) sr.explore_every - 1) ? 1 : 0;
         }
         if (dctl.enabled) {
             const int64_t now = ggml_time_us();
@@ -2473,7 +2513,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const float lm  = cur_p->size > 1 ? cur_p->data[0].logit - cur_p->data[1].logit : 99.0f;
                     const int   pr  = dparams.at(seq_id).pos0 - sr.first_pos;
                     const float qk  = sr.q(true, k, p1, lm, sr_minlg[seq_id], pr);
-                    if (k > sr.dmin && sr.value(k, sr_P[seq_id], qk, true) <= 0.0f) {
+                    if (k > sr.dmin && sr.value(k, sr_P[seq_id], qk, true) <= 0.0f && !sr.explore_now()) {
                         sr.n_stop_post++;
                         drafting[seq_id] = false;
                         n_drafting--;
@@ -2536,7 +2576,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const int   k  = (int) result.size() + 1;   // the step being decided
                     const int   pr = dp.pos0 - sr.first_pos;
                     const float qp = sr.q(false, k, sr_lastp[seq_id], sr_lastlm[seq_id], sr_minlg[seq_id], pr);
-                    if (sr.value(k, sr_P[seq_id], qp, false) <= 0.0f) {
+                    if (sr.value(k, sr_P[seq_id], qp, false) <= 0.0f && !sr.explore_now()) {
                         sr.n_stop_pre++;
                         drafting[seq_id] = false;
                         n_drafting--;
@@ -2615,11 +2655,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 sr.ema[k] = 0.9f*sr.ema[k] + 0.1f*(k <= (int) n_accepted ? 1.0f : 0.0f);
             }
             sr.last_acc = n_accepted;
+            sr.last_n   = n;
             sr.rounds++; sr.n_drafted += n;
             if (sr.rounds % 200 == 0) {
-                LOG_INF("%s: stop rule rounds %llu, drafts/round %.2f, stops post %llu pre %llu, lam %.4f\n", __func__,
+                LOG_INF("%s: stop rule rounds %llu, drafts/round %.2f, stops post %llu pre %llu, lam %.4f, tv1-8 %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n", __func__,
                         (unsigned long long) sr.rounds, (double) sr.n_drafted/sr.rounds,
-                        (unsigned long long) sr.n_stop_post, (unsigned long long) sr.n_stop_pre, sr.lam);
+                        (unsigned long long) sr.n_stop_post, (unsigned long long) sr.n_stop_pre, sr.lam,
+                        sr.tv[1], sr.tv[2], sr.tv[3], sr.tv[4], sr.tv[5], sr.tv[6], sr.tv[7], sr.tv[8]);
             }
         }
         if (dctl.enabled && dctl.last_depth > 0) {
@@ -3489,6 +3531,11 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->model.reset(model_dft);
+        // fork: the draft head shares the target's before the draft context builds any graph (LLAMA_MTP_SHARE_HEAD)
+        if (getenv("LLAMA_MTP_SHARE_HEAD") && atoi(getenv("LLAMA_MTP_SHARE_HEAD")) != 0 && model_tgt) {
+            const bool ok = llama_model_share_output(model_dft, model_tgt);
+            LOG_WRN("%s: MTP draft head %s\n", __func__, ok ? "shared with the target (LLAMA_MTP_SHARE_HEAD)" : "NOT shared (shapes, scales or placement differ)");
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
