@@ -22,6 +22,10 @@ extern "C" {
 // backend API
 GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
 
+// fork: a backend that shares the cuda context of main_backend and uses a second stream of it.
+// it is used for the uploads of the host weights (FSDP/ZeRO-3 style streaming of the experts).
+GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init_upload(int device, ggml_backend_t main_backend);
+
 GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
 
 // device buffer

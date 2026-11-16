@@ -3117,6 +3117,14 @@ bool llama_model::share_output_from(const llama_model & src_ref) {
     }
     dst->output = src->output;
     if (coarse) {
+        if (dst->output_coarse && dst->output_coarse->buffer) {
+            ggml_backend_buffer_t old_buf = dst->output_coarse->buffer;
+            auto & bufs = dst->pimpl->ctxs_bufs;
+            bufs.erase(std::remove_if(bufs.begin(), bufs.end(),
+                [old_buf](const auto & entry) {
+                    return entry.second.size() == 1 && entry.second[0].get() == old_buf;
+                }), bufs.end());
+        }
         dst->output_coarse = coarse;
     }
     return true;

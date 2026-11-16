@@ -37,6 +37,9 @@ static double llama_host_mark_ms() {
 // llama_context
 //
 
+// fork: the signature of the backend specific function that creates the upload backend
+typedef ggml_backend_t (* ggml_backend_init_upload_t)(ggml_backend_dev_t device, ggml_backend_t main_backend);
+
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
@@ -440,6 +443,57 @@ llama_context::llama_context(
 
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
 
+        // second stream for the upload of the host weights (FSDP/ZeRO-3 style streaming of the experts):
+        // the upload of the experts of a layer overlaps with the compute of the previous layers
+        {
+            const char * env = getenv("LLAMA_MOE_STREAM_UPLOAD");
+            const bool enable = env ? atoi(env) != 0 : true;
+
+            ggml_backend_t   main_gpu = nullptr;
+            ggml_backend_dev_t gpu_dev = nullptr;
+            bool single_dev = true;
+            for (auto & backend : backends) {
+                const auto type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
+                if (type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                    continue;
+                }
+                if (main_gpu == nullptr) {
+                    main_gpu = backend.get();
+                    gpu_dev  = ggml_backend_get_device(backend.get());
+                } else if (ggml_backend_get_device(backend.get()) != gpu_dev) {
+                    single_dev = false;
+                }
+            }
+
+            if (enable && main_gpu != nullptr && single_dev) {
+                // fork: prefer a backend that shares the cuda context of the main backend and uses a
+                // second stream of it. a second backend instance creates a second cuda context, which
+                // has its own address space: the device buffers and the page-locked host memory of the
+                // main context are not addressable there and the copies read garbage.
+                backend_upload = nullptr;
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu_dev);
+                if (reg != nullptr) {
+                    auto init_upload = (ggml_backend_init_upload_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_init_upload");
+                    if (init_upload != nullptr) {
+                        backend_upload = init_upload(gpu_dev, main_gpu);
+                        if (backend_upload != nullptr) {
+                            LLAMA_LOG_DEBUG("%s: the host weights are uploaded on a second stream of %s\n",
+                                    __func__, ggml_backend_dev_name(gpu_dev));
+                        }
+                    }
+                }
+                if (backend_upload == nullptr) {
+                    backend_upload = ggml_backend_dev_init(gpu_dev, nullptr);
+                }
+                if (backend_upload == nullptr) {
+                    LLAMA_LOG_WARN("%s: no second stream on %s, the host weights are uploaded on the compute stream\n",
+                            __func__, ggml_backend_dev_name(gpu_dev));
+                }
+            } else if (enable) {
+                LLAMA_LOG_WARN("%s: the host weights are uploaded on the compute stream (no second stream available)\n", __func__);
+            }
+        }
+
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
         bool pipeline_parallel =
@@ -476,8 +530,31 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size);
+        // fork: the experts must be page-locked whether there is a MoE cache or not: the prefill
+        // streams them through the staging ring (FSDP/ZeRO-3 style) and never reads the cache banks.
+        // the pin used to be a side effect of the constructor of the cache, so a run with
+        // --moe-cache-mib 0 uploaded the experts from unpinned memory: 3.7 GB/s instead of 28 GB/s.
+        llama_moe_cache::pin_host_experts(model, backend_ptrs, pinned_experts);
+
+        const char * keep_env = getenv("LLAMA_MOE_CACHE_PREFILL_KEEP");
+        const char * res_env  = getenv("LLAMA_MOE_RESIDENT");
+        const char * res_mib  = getenv("LLAMA_MOE_RESIDENT_MIB");
+        const bool keep_init  = keep_env && atoi(keep_env) != 0;
+        const bool has_res    = (!res_env || atoi(res_env) != 0) &&
+                                ((res_env && atoi(res_env) > 0) || (res_mib && atoll(res_mib) > 0));
+        if (cparams.moe_cache_size > 0 || has_res) {
+            // fork: during prefill, the MoE layers stream through the 3-slot staging ring and do not
+            // read from the dynamic cache banks, so defer dynamic bank allocation until decode unless
+            // LLAMA_MOE_CACHE_PREFILL_KEEP=1. persistent resident layers are built at init; releasable
+            // prefill-only resident layers are built on demand for multi-ubatch prefills.
+            moe_cache = std::make_unique<llama_moe_cache>(
+                    model, backend_ptrs, backend_buft,
+                    keep_init ? cparams.moe_cache_size : 0,
+                    &pinned_experts,
+                    /*resident =*/ false);
+            if (has_res && !moe_cache->resident_released()) {
+                moe_cache->resize(keep_init ? cparams.moe_cache_size : 0, /*resident =*/ true);
+            }
         }
 
         sched_reserve();
@@ -504,6 +581,10 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    // the MoE cache must go before the page-locked ranges it refers to
+    moe_cache.reset();
+    llama_moe_cache::unpin_host_experts(pinned_experts);
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.hparams.no_alloc && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -522,6 +603,12 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+
+    // the second stream of the host weight upload
+    if (backend_upload) {
+        ggml_backend_free(backend_upload);
+        backend_upload = nullptr;
+    }
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
@@ -646,7 +733,14 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    // fork: a draft context (MTP/NextN) never processes a prompt batch. it runs the few tokens of one
+    // draft step at a time, so reserving the worst case of a prompt batch for it holds gigabytes of
+    // VRAM that the decode of the target model needs, and the two contexts run one after the other, not
+    // at the same time. reserve a small worst case instead: if the draft ever gets a bigger batch, the
+    // allocator grows the buffers on demand, exactly like it does for the target.
+    const bool     draft_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+    const uint32_t n_tokens  = draft_ctx ? std::min<uint32_t>(cparams.n_ctx, 16)
+                                         : std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes(n_tokens);
 
@@ -662,6 +756,7 @@ void llama_context::sched_reserve() {
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_copy_upload_backend(sched.get(), backend_upload);
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -702,6 +797,7 @@ void llama_context::sched_reserve() {
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
                 ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+                ggml_backend_sched_set_copy_upload_backend(sched.get(), backend_upload);
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -786,8 +882,140 @@ void llama_context::sched_reserve() {
 
     const int64_t t_end_us = ggml_time_us();
 
+    sched_pp_reserved = true;
+    sched_pp_buffers  = true;
+
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+// fork: the reservation above is the worst case of the prompt phase, it is several times the memory the
+// decode of one token needs. the prompt phase and the token generation phase do not overlap, so the
+// buffers are released as soon as the batches become single tokens. the buffers are NOT reserved here:
+// the next decode builds its own graph anyway, and ggml_backend_sched_alloc_splits reserves the buffers
+// of that graph because the allocator has none. building a second graph here would only cost time.
+// a later large batch reserves what it needs through the same path.
+bool llama_context::sched_shrink(bool fit_moe_cache) {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_SCHED_SHRINK_AFTER_PREFILL");
+        return env == nullptr || atoi(env) != 0; // on by default, set it to 0 to keep the prompt buffers
+    }();
+    if (!enabled || !sched || !sched_pp_buffers) {
+        return false;
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+
+    // the graphs of the released buffers must not run again, and the tensors they hold must not be reused
+    synchronize();
+
+    auto compute_size = [this]() {
+        size_t sum = 0;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            sum += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        }
+        return sum;
+    };
+
+    const size_t size_before = compute_size();
+
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    gf_res_prev_active = nullptr;
+    graph_cache.clear();
+
+    ggml_backend_sched_release_buffers(sched.get());
+
+    sched_pp_reserved = false;
+    sched_pp_buffers  = false;
+
+    LLAMA_LOG_INFO("%s: released %.2f MiB of compute buffers in %.2f ms, the next graph reserves what it needs\n",
+            __func__, size_before/1024.0/1024.0, (ggml_time_us() - t_start_us)/1000.0);
+
+    // the VRAM of the prompt phase is free again: it is the decode's VRAM, so the experts of the decode take
+    // it instead of sitting in a cache sized by a number on the command line
+    if (fit_moe_cache) {
+        moe_cache_fit_to_free();
+    }
+
+    return true;
+}
+
+// fork: the banks of the MoE cache are the one copy of the experts that the decode reads from the device, so
+// their size is not a constant: it is whatever the phase that is running does not need.
+// the graphs hold views of the banks, hence the invalidation below: rebuilding the banks moves the views.
+bool llama_context::moe_cache_resize(size_t size, bool resident) {
+    if (!moe_cache || !sched) {
+        return false;
+    }
+    const bool want_res = resident && moe_cache->resident_configured();
+    if (moe_cache->size() == size && moe_cache->has_resident() == want_res) {
+        return true;
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+
+    ggml_backend_sched_synchronize(sched.get());
+
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    gf_res_prev_active = nullptr;
+    graph_cache.clear();
+
+    const size_t size_before = moe_cache->size();
+    const bool ok = moe_cache->resize(size, resident);
+    LLAMA_LOG_INFO("%s: MoE cache banks %.2f MiB -> %.2f MiB (res=%d) in %.2f ms%s\n", __func__,
+            size_before/1024.0/1024.0, moe_cache->size()/1024.0/1024.0, moe_cache->has_resident() ? 1 : 0,
+            (ggml_time_us() - t_start_us)/1000.0, ok ? "" : " (FAILED)");
+
+    return ok;
+}
+
+// fork: grow the banks into the free VRAM, keeping a margin for the small allocations of the decode
+bool llama_context::moe_cache_fit_to_free() {
+    if (!moe_cache) {
+        return false;
+    }
+
+    // release prefill-only resident layers before measuring free VRAM so decode gets the whole budget
+    const bool keep_res = moe_cache->resident_configured() && !moe_cache->resident_released();
+    if (moe_cache->has_resident() && !keep_res) {
+        moe_cache_resize(0, false);
+    }
+    if (cparams.moe_cache_size == 0) {
+        return false;
+    }
+
+    static const size_t margin = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_GROW_MARGIN_MIB");
+        return env ? (size_t) std::max(0, atoi(env))*1024*1024 : (size_t) 1536*1024*1024;
+    }();
+
+    size_t free_max = 0;
+    for (ggml_backend_t backend : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t free_mem = 0;
+        size_t total    = 0;
+        ggml_backend_dev_memory(dev, &free_mem, &total);
+        free_max = std::max(free_max, free_mem);
+    }
+
+    if (free_max <= margin || free_max - margin < (size_t) 256*1024*1024) {
+        LLAMA_LOG_INFO("%s: %.2f MiB free, %.2f MiB of margin: the banks stay at %.2f MiB\n", __func__,
+                free_max/1024.0/1024.0, margin/1024.0/1024.0, moe_cache->size()/1024.0/1024.0);
+        return false;
+    }
+
+    LLAMA_LOG_INFO("%s: %.2f MiB free, the banks grow from %.2f MiB into %.2f MiB (margin %.2f MiB)\n", __func__,
+            free_max/1024.0/1024.0, moe_cache->size()/1024.0/1024.0,
+            (moe_cache->size() + free_max - margin)/1024.0/1024.0, margin/1024.0/1024.0);
+
+    return moe_cache_resize(moe_cache->size() + free_max - margin, keep_res);
 }
 
 void llama_context::synchronize() {
@@ -1865,7 +2093,82 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // fork: release the dynamic MoE cache banks before prefill so the prompt phase only holds the
+    // 3-slot staging ring, compute buffers, and optional prefill-resident layers instead of keeping an
+    // idle decode bank in VRAM.
+    static const bool prefill_keep = getenv("LLAMA_MOE_CACHE_PREFILL_KEEP") && atoi(getenv("LLAMA_MOE_CACHE_PREFILL_KEEP")) != 0;
+    // fork: the threshold between the two paths. the prefill path unloads the cache and streams the experts
+    // of the batch over PCIe (the bulk upload, ~28 GB/s), the cache path keeps the cache and splits the batch
+    // into small ubatches that the MoE cache serves (the per expert fetch, ~3.7 GB/s). the predictor is the
+    // share of the distinct experts of the last forward that the GPU side lookup did not find in the cache:
+    // a batch whose new tokens miss a lot is served by the bulk upload, a batch that mostly hits is served
+    // by the cache. LLAMA_MOE_MISS_THRESHOLD is the number of new tokens that are allowed to miss, 0 = off
+    // (the shipped behaviour: every batch of more than 8 tokens takes the prefill path).
+    static const int64_t miss_threshold = []() {
+        const char * env = getenv("LLAMA_MOE_MISS_THRESHOLD");
+        return env ? (int64_t) atoll(env) : (int64_t) 0;
+    }();
+    // the ubatch size of the cache path: it has to be small enough for the slot map to describe it
+    static const int64_t cache_ubatch = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_UBATCH");
+        return env ? std::max<int64_t>(1, (int64_t) atoll(env)) : (int64_t) 8;
+    }();
+    // the cache path splits the batch into small ubatches, so a long prompt would need thousands of
+    // them. this bounds the number of new tokens that the cache path may take.
+    static const int64_t cache_max_tokens = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_MAX_TOKENS");
+        return env ? (int64_t) atoll(env) : (int64_t) 1024;
+    }();
+
+    bool moe_cache_path = false;
+    if (n_tokens_all > 8 && moe_cache && !prefill_keep) {
+        const double rate = moe_cache->miss_rate();
+        // the number of new tokens that are expected to miss the cache
+        const double predicted = (double) n_tokens_all * rate;
+        moe_cache_path = miss_threshold > 0 && moe_cache->miss_rate_valid() &&
+            predicted < (double) miss_threshold && n_tokens_all <= cache_max_tokens;
+        if (miss_threshold > 0) {
+            if (moe_cache->miss_rate_valid()) {
+                LLAMA_LOG_INFO("%s: %lld new tokens, the last forward missed %.1f%% of its experts: the %s path\n",
+                        __func__, (long long) n_tokens_all, 100.0*rate, moe_cache_path ? "cache" : "prefill");
+            } else {
+                LLAMA_LOG_INFO("%s: %lld new tokens, the misses of the last forward are not known yet: the %s path\n",
+                        __func__, (long long) n_tokens_all, moe_cache_path ? "cache" : "prefill");
+            }
+        }
+        if (!moe_cache_path) {
+            const bool want_res = moe_cache->resident_configured();
+            if (moe_cache->size() > 0 || moe_cache->has_resident() != want_res) {
+                moe_cache_resize(0, want_res);
+            }
+        }
+    }
+
     sched_reserve();
+
+    // fork: the prompt phase reserved the compute buffers for the whole ubatch, but the decode of a few
+    // tokens needs a small fraction of that. once the batches are single tokens the buffers are released
+    // and reserved again for the tg graph, so the memory of the prompt phase goes back to the device
+    // during the whole decode instead of staying idle. a later large batch reserves what it needs again.
+    if (n_tokens_all > 8) {
+        sched_had_prefill = true;
+        // the graph of a large batch holds the buffers of the prompt phase: they were reserved by
+        // sched_reserve() on the first prompt, and allocated by the graph itself on the later ones
+        sched_pp_buffers = true;
+    } else if (!cparams.warmup && sched_had_prefill) {
+        // fork: the gate is the prefill, not the state of the banks. the warmup of the server decodes a
+        // couple of tokens: the banks do not exist yet at that moment, and a bank that does not exist yet
+        // must not be built, or the whole free VRAM is taken by the banks before the first prompt and the
+        // commit of the process jumps by the size of the banks. the banks are built after the first prompt,
+        // when the buffers of the prompt phase are released and their VRAM becomes free.
+        // fork: the cache path keeps the banks as they are: a resize would rebuild them and wipe their LRU,
+        // so the experts that are already in VRAM would be lost and the next request would miss them all
+        if (!sched_shrink(!moe_cache_path) && moe_cache && !moe_cache_path &&
+                ((cparams.moe_cache_size > 0 && moe_cache->size() == 0) ||
+                 (moe_cache->has_resident() && moe_cache->resident_released()))) {
+            moe_cache_fit_to_free();
+        }
+    }
 
     bool did_optimize = false;
 
@@ -1874,8 +2177,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // fork: the cache path splits the batch into small ubatches, so the slot map can describe it and the
+    // MoE cache serves the experts that are still in it
+    const int64_t n_ubatch_eff = moe_cache_path ? std::min<int64_t>(cparams.n_ubatch, cache_ubatch) : cparams.n_ubatch;
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_eff, output_all);
         llama_host_mark("init-batch", -1);
         if (!mctx) {
             return -2;
@@ -2590,6 +2897,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(uint64_t key) 
     e->res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
     e->sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
     ggml_backend_sched_set_copy_callback(e->sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_copy_upload_backend(e->sched.get(), backend_upload);
     return e;
 }
 
@@ -2773,7 +3081,7 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
-bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_copy_ctx * ctx, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
     // the slot maps of the MoE cache
@@ -2788,8 +3096,37 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
+    static const bool upload_dbg = getenv("LLAMA_MOE_UPLOAD_DEBUG") != nullptr;
+    static int upload_dbg_calls = 0;
+    if (upload_dbg && upload_dbg_calls < 400) {
+        upload_dbg_calls++;
+        const ggml_tensor * ids_dbg = node->src[2];
+        fprintf(stderr, "copy-experts: src=%-40s op=%d src0_is_dst=%d n_nodes=%d ids=[%lld,%lld,%lld] ntok=%lld\n",
+                src->name, (int) node->op, node->src[0] == dst ? 1 : 0,
+                ggml_graph_n_nodes(graph),
+                (long long) ids_dbg->ne[0], (long long) ids_dbg->ne[1], (long long) ids_dbg->ne[2],
+                (long long) (ids_dbg->ne[1]));
+    }
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
         return false;
+    }
+
+    // fork: LLAMA_MOE_UPLOAD_DEBUG=2 dumps the nodes of the split graph
+    static const bool dump_graph = getenv("LLAMA_MOE_UPLOAD_DEBUG") && atoi(getenv("LLAMA_MOE_UPLOAD_DEBUG")) == 2;
+    static int dump_count = 0;
+    if (dump_graph && dump_count < 2) {
+        dump_count++;
+        fprintf(stderr, "=== split graph dump: %d nodes ===\n", ggml_graph_n_nodes(graph));
+        for (int i = 0; i < ggml_graph_n_nodes(graph); i++) {
+            const ggml_tensor * n = ggml_graph_node(graph, i);
+            fprintf(stderr, "  node %d: op=%-16s name=%-28s dst=%p", i, ggml_op_name(n->op), n->name, (void *) n->data);
+            for (int s = 0; s < GGML_MAX_SRC; s++) {
+                if (n->src[s]) {
+                    fprintf(stderr, " | src%d=%s data=%p", s, n->src[s]->name, (void *) n->src[s]->data);
+                }
+            }
+            fprintf(stderr, "\n");
+        }
     }
 
     const ggml_tensor * ids = node->src[2];
@@ -2800,7 +3137,403 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    // number of tokens above which the ids of the experts are not read back and the layer is uploaded
+    // as a whole. in a batch of that size practically every expert of the layer is selected, so the
+    // readback is pure overhead: it forces a full device synchronization on every single layer, which
+    // stalls the DMA engine and prevents the upload from running at the full PCIe bandwidth.
+    // set to 0 to disable the fast path.
+    static const int64_t upload_min_tokens = []() {
+        const char * env = getenv("LLAMA_MOE_UPLOAD_MIN_TOKENS");
+        return env ? (int64_t) atoll(env) : (int64_t) 256;
+    }();
+
+    static const bool copy_prof = getenv("LLAMA_MOE_COPY_PROF") != nullptr;
+    static int64_t prof_readback_us = 0;
+    static int64_t prof_upload_us   = 0;
+    static int64_t prof_bytes       = 0;
+    static int64_t prof_dev         = 0;
+    static int64_t prof_calls       = 0;
+    static int64_t prof_fast        = 0;
+
+    const int64_t t_begin = copy_prof ? ggml_time_us() : 0;
+
+    const int64_t n_tok = ids->ne[1];
+
+    if (upload_min_tokens > 0 && n_tok >= upload_min_tokens) {
+        // upload the whole layer of experts in a single transfer: the destination is fully overwritten,
+        // so no padding needs to be copied and no ids readback is required.
+        // experts that are resident in the MoE cache are copied device-to-device instead, which keeps
+        // them off the PCIe bus completely. the slot map of the cache is static, so this needs no ids
+        // readback either.
+        const size_t nbytes = ggml_nbytes(src);
+        static int64_t fast_calls = 0;
+        fast_calls++;
+        if (upload_dbg || fast_calls <= 300) {
+            fprintf(stderr, "fast-upload: #%lld %-40s n_tok=%lld n_expert=%lld expert_size=%zu nbytes=%.2f MiB src=%p dst=%p\n",
+                    (long long) fast_calls, src->name, (long long) n_tok, (long long) n_expert, expert_size, nbytes/1048576.0,
+                    (void *) src->data, (void *) dst->data);
+        }
+
+        // fork: GGML_SCHED_STAGE_SIMPLE=1 is the plain model of the streaming, without any of the
+        // machinery around it: one blocking transfer into the slot of the staging buffer, with a full
+        // barrier in front of it so that the compute that read the slot before is done. no events and
+        // no second stream are involved, so this is the reference implementation of the ordering.
+        static const bool stage_simple = getenv("GGML_SCHED_STAGE_SIMPLE") != nullptr;
+        if (stage_simple) {
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_set(dst, src->data, 0, nbytes);
+            return true;
+        }
+
+        // fork: the upload is issued on a second stream, so that it overlaps with the compute of the
+        // previous layers. the compute of this split waits for the upload event before it starts.
+        // the upload can only be staged on the second stream if the destination of the copy lives on
+        // the same device as the upload backend: a destination on another device (e.g. the cpu) must
+        // not be routed through the cuda backend, it would assert in ggml_backend_cuda_set_tensor_async
+        const bool same_device = ctx && ctx->upload_backend != NULL &&
+            ggml_backend_get_device(backend) == ggml_backend_get_device(ctx->upload_backend);
+        const bool streamed = same_device && ctx->upload_event != NULL;
+        ggml_backend_t up = streamed ? ctx->upload_backend : backend;
+
+        if (streamed && ctx->reuse_event) {
+            // the destination buffer may still be in use by the compute of an older split
+            ggml_backend_event_wait(up, ctx->reuse_event);
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_PROBE=1 is a deterministic probe that tells three situations apart:
+        //   (a) the upload did not land (the destination does not match the source right after the upload)
+        //   (b) the destination was overwritten later on (it matches right after the upload but not after
+        //       the compute of the split that used it has finished)
+        //   (c) the destination is intact but the compute reads something else
+        // the probe is fully ordered: the read back of the previous user of the destination happens
+        // after the reuse event has fired, so the compute of that split is guaranteed to be done
+        static const bool upload_probe = getenv("LLAMA_MOE_UPLOAD_PROBE") != nullptr;
+        struct probe_entry {
+            int64_t  split_id = -1;
+            void *   dst_data = nullptr;
+            const ggml_tensor * src = nullptr;
+            size_t   nbytes = 0;
+        };
+        static std::vector<probe_entry> probe_ring(256);
+        static int64_t probe_seq = 0;
+        if (upload_probe) {
+            const int64_t sid = ctx ? (int64_t) ctx->copy_split_id : -1;
+            // (b) the previous user of this destination address (the same staging slot)
+            for (auto & pe : probe_ring) {
+                if (pe.dst_data == dst->data && pe.src != nullptr && pe.split_id >= 0 && pe.split_id != sid) {
+                    // the compute of that split is done (the reuse event has fired)
+                    if (ctx && ctx->reuse_event) {
+                        ggml_backend_event_synchronize(ctx->reuse_event);
+                    }
+                    ggml_backend_synchronize(backend);
+                    const size_t n = std::min((size_t) (256*1024), pe.nbytes);
+                    std::vector<uint8_t> buf(n);
+                    ggml_backend_tensor_get(dst, buf.data(), 0, n);
+                    size_t bad = 0; size_t first_bad = 0;
+                    for (size_t i = 0; i < n; i++) {
+                        if (buf[i] != ((const uint8_t *) pe.src->data)[i]) {
+                            if (!bad) first_bad = i;
+                            bad++;
+                        }
+                    }
+                    fprintf(stderr, "probe-after-compute: split %lld %-40s dst=%p bad=%zu/%zu first_bad=%zu\n",
+                            (long long) pe.split_id, pe.src->name, (void *) dst->data, bad, n, first_bad);
+                }
+            }
+            // register this split
+            probe_ring[probe_seq % probe_ring.size()] = probe_entry{ sid, (void *) dst->data, src, (size_t) ggml_nbytes(src) };
+            probe_seq++;
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_HOST_SYNC=1 waits for the compute of all the previous splits before the
+        // upload is issued. it is a diagnostic: it tells an insufficient event based ordering apart from
+        // a corruption that has nothing to do with the expert weights
+        static const bool host_sync = getenv("LLAMA_MOE_UPLOAD_HOST_SYNC") != nullptr;
+        if (host_sync) {
+            ggml_backend_synchronize(backend);
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_EVT_PROF=1 measures how long the reuse event takes to fire and how much
+        // compute is left after it, to check that the event really covers the compute of the older split
+        static const bool evt_prof = getenv("LLAMA_MOE_UPLOAD_EVT_PROF") != nullptr;
+        if (evt_prof && ctx && ctx->reuse_event) {
+            const int64_t t0 = ggml_time_us();
+            ggml_backend_event_synchronize(ctx->reuse_event);
+            const int64_t t1 = ggml_time_us();
+            ggml_backend_synchronize(backend);
+            const int64_t t2 = ggml_time_us();
+            fprintf(stderr, "evt-prof: split %d reuse event fired after %lld us, %lld us of compute left\n",
+                    ctx->copy_split_id, (long long) (t1 - t0), (long long) (t2 - t1));
+        }
+
+        int64_t next    = 0;   // first expert that still has to be uploaded
+        int64_t n_dev   = 0;   // number of experts copied from the device
+        size_t  h2d     = 0;   // bytes uploaded over PCIe
+
+        // fork: GGML_SCHED_STAGE_DECOY=1 uploads ZEROS instead of the weights, through exactly the same
+        // transfers and with exactly the same ordering. if the output stays correct, the compute does
+        // not read the destination; if it corrupts, the write itself is what damages the run.
+        static const bool decoy = getenv("GGML_SCHED_STAGE_DECOY") != nullptr;
+        // fork: GGML_SCHED_STAGE_SKIP=1 does not upload anything at all: the destination keeps whatever
+        // the previous user of the slot left there. if the output of the model does not change, the
+        // compute does not read the staged expert weights at all and the whole streaming path is dead.
+        static const bool skip_upload = getenv("GGML_SCHED_STAGE_SKIP") != nullptr;
+        if (skip_upload) {
+            return true;
+        }
+        // fork: the zero source must never be reallocated while an upload still reads it, so it is
+        // allocated once, zero filled, and big enough for every expert tensor of this model
+        static std::vector<uint8_t> decoy_zeros(512ull << 20, 0);
+        const uint8_t * payload = (const uint8_t *) src->data;
+        if (decoy && nbytes <= decoy_zeros.size()) {
+            payload = decoy_zeros.data();
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_CHECK=1 reads a sample of the destination back and compares it with
+        // the source, to tell a wrong upload apart from a destination that is overwritten later on
+        static const bool upload_check = getenv("LLAMA_MOE_UPLOAD_CHECK") != nullptr;
+
+        // fork: LLAMA_MOE_UPLOAD_CHECK=1 poisons the destination before the upload, so that a read back
+        // that shows the poison tells an upload that did not land apart from a destination that was
+        // overwritten by something else
+        if (upload_check) {
+            static const uint8_t poison[256] = {0x5a};
+            ggml_backend_tensor_set_async(up, dst, poison, 0, sizeof(poison));
+        }
+
+        for (int64_t e = 0; e < n_expert; ) {
+            // fork: the device to device copies of the MoE cache are issued on the same stream as the
+            // upload. the destination buffer of the split is reused by a later split, so all the writes
+            // into it must be ordered with respect to each other: the upload of this split and the
+            // device to device copy of the next split that reuses the buffer would otherwise race.
+            const int64_t n = (!decoy && lctx->moe_cache) ? lctx->moe_cache->copy_experts(up, src, dst, e, n_expert - 1) : 0;
+            if (n == 0) {
+                e++;
+                continue;
+            }
+            if (next < e) {
+                const size_t off = next*expert_size;
+                const size_t len = (e - next)*expert_size;
+                ggml_backend_tensor_set_async(up, dst, payload + off, off, len);
+                h2d += len;
+            }
+            e   += n;
+            next = e;
+            n_dev += n;
+        }
+        if (next < n_expert) {
+            const size_t off = next*expert_size;
+            const size_t len = nbytes > off ? nbytes - off : 0;
+            if (len > 0) {
+                ggml_backend_tensor_set_async(up, dst, payload + off, off, len);
+                h2d += len;
+            }
+        }
+
+        // fork: GGML_SCHED_STAGE_HOSTPROBE=1 writes a pattern over the WHOLE staging buffer and checks
+        // whether the bytes of the pinned host expert tensor or of a device weight tensor changed. it
+        // detects an overlap of the staging buffer with the memory that the compute really reads.
+        static const bool hostprobe = getenv("GGML_SCHED_STAGE_HOSTPROBE") != nullptr;
+        if (hostprobe) {
+            static bool done = false;
+            if (!done) {
+                done = true;
+                const size_t nb_chk = 256*1024;
+                const ggml_tensor * probe_dev = lctx->model.output;
+                std::vector<uint8_t> host_before(nb_chk), dev_before(nb_chk);
+                memcpy(host_before.data(), src->data, nb_chk);
+                const bool has_dev = probe_dev && probe_dev->data && probe_dev->buffer &&
+                                     !ggml_backend_buffer_is_host(probe_dev->buffer) &&
+                                     ggml_nbytes(probe_dev) >= nb_chk;
+                if (has_dev) {
+                    ggml_backend_tensor_get((ggml_tensor *) probe_dev, dev_before.data(), 0, nb_chk);
+                }
+                const size_t nbuf = ggml_backend_buffer_get_size(dst->buffer);
+                ggml_backend_tensor_memset(dst, 0x5b, 0, nbuf);
+                ggml_backend_synchronize(backend);
+                size_t dh = 0, dd = 0;
+                const uint8_t * ha = (const uint8_t *) src->data;
+                for (size_t i = 0; i < nb_chk; i++) {
+                    if (ha[i] != host_before[i]) dh++;
+                }
+                if (has_dev) {
+                    std::vector<uint8_t> dev_after(nb_chk);
+                    ggml_backend_tensor_get((ggml_tensor *) probe_dev, dev_after.data(), 0, nb_chk);
+                    for (size_t i = 0; i < nb_chk; i++) {
+                        if (dev_after[i] != dev_before[i]) dd++;
+                    }
+                }
+                fprintf(stderr, "hostprobe: staging %p size %.2f MiB | host src %p changed %zu/%zu | dev %s changed %zu/%zu\n",
+                        (void *) dst->data, nbuf/1048576.0, (const void *) src->data, dh, nb_chk,
+                        has_dev ? probe_dev->name : "-", dd, nb_chk);
+            }
+        }
+
+        // fork: GGML_SCHED_STAGE_ALLSLOTS=1 writes the weights of this split into EVERY slot of the
+        // staging buffer, so that the compute finds them whichever slot it reads. if the output becomes
+        // correct, the compute reads a slot other than the one that was assigned to this split.
+        static const bool allslots = getenv("GGML_SCHED_STAGE_ALLSLOTS") != nullptr;
+        if (allslots) {
+            static const size_t slot_bytes = []() {
+                const char * e = getenv("GGML_SCHED_STAGE_SLOT_MIB");
+                return e ? (size_t) atoll(e) << 20 : (size_t) (450ull << 20);
+            }();
+            uint8_t * const sbase = (uint8_t *) ggml_backend_buffer_get_base(dst->buffer);
+            uint8_t * const saved = (uint8_t *) dst->data;
+            for (int s = 0; s < 3; s++) {
+                uint8_t * p = sbase + (size_t) s * slot_bytes;
+                if (p == saved) {
+                    continue;
+                }
+                dst->data = p;
+                ggml_backend_tensor_set_async(up, dst, payload, 0, nbytes);
+            }
+            dst->data = saved;
+        }
+
+        if (streamed) {
+            // the compute of this split waits for this event
+            ggml_backend_event_record(ctx->upload_event, up);
+            ctx->staged_event = ctx->upload_event;
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_POISON=1 overwrites the first 64 KiB of the destination with a poison
+        // pattern on the upload stream, BEFORE the upload event is recorded. the compute of the split waits
+        // for that event, so the compute is guaranteed to see the poison. if the output of the model does
+        // not change, the compute does not read the staged destination at all and the whole staging is
+        // pointless. this is the deterministic version of LLAMA_MOE_UPLOAD_POISON_AFTER.
+        static const bool poison = getenv("LLAMA_MOE_UPLOAD_POISON") != nullptr;
+        if (poison) {
+            static const uint8_t pat[64*1024] = {0x5b};
+            ggml_backend_tensor_set_async(up, dst, pat, 0, sizeof(pat));
+            if (streamed) {
+                // the event must be recorded again, after the poison
+                ggml_backend_event_record(ctx->upload_event, up);
+                ctx->staged_event = ctx->upload_event;
+            } else {
+                ggml_backend_synchronize(up);
+            }
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_PROBE=1 checks that the upload landed (see the probe above)
+        if (upload_probe) {
+            ggml_backend_synchronize(up);
+            const size_t n = std::min((size_t) (256*1024), nbytes);
+            std::vector<uint8_t> buf(n);
+            ggml_backend_tensor_get(dst, buf.data(), 0, n);
+            size_t bad = 0; size_t first_bad = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (buf[i] != ((const uint8_t *) src->data)[i]) {
+                    if (!bad) first_bad = i;
+                    bad++;
+                }
+            }
+            fprintf(stderr, "probe-after-upload: split %lld %-40s dst=%p bad=%zu/%zu first_bad=%zu\n",
+                    (long long) (ctx ? (int64_t) ctx->copy_split_id : -1), src->name, (void *) dst->data, bad, n, first_bad);
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_SYNC=1 synchronizes the upload stream and the compute stream right
+        // after the upload. the destination is then stable and the upload has landed, so any
+        // corruption that survives this is not caused by the ordering of the upload
+        static const bool upload_sync = getenv("LLAMA_MOE_UPLOAD_SYNC") != nullptr;
+        if (upload_sync) {
+            ggml_backend_synchronize(up);
+            ggml_backend_synchronize(backend);
+            fprintf(stderr, "upload-sync: %s dst=%p src=%p\n", src->name, (void *) dst->data, (void *) src->data);
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_POISON_AFTER=1 overwrites the destination with a poison pattern
+        // after the upload has landed. if the output changes, the compute reads the destination. if it
+        // does not change, the compute does not read the destination at all and the whole staging is
+        // pointless
+        static const bool poison_after = getenv("LLAMA_MOE_UPLOAD_POISON_AFTER") != nullptr;
+        if (poison_after) {
+            // minimal poison: only the first kilobyte of the destination is overwritten, so that the
+            // timing of the run is barely affected. if the output changes, the compute reads the
+            // destination
+            static uint8_t pat[1024];
+            memset(pat, 0x5b, sizeof(pat));
+            const size_t l = std::min(sizeof(pat), nbytes);
+            ggml_backend_tensor_set_async(up, dst, pat, 0, l);
+            ggml_backend_synchronize(up);
+            {
+                static std::vector<uint8_t> pb;
+                pb.resize(64);
+                ggml_backend_tensor_get_async(up, dst, pb.data(), 0, pb.size());
+                ggml_backend_synchronize(up);
+                size_t n_bad = 0;
+                for (size_t i = 0; i < pb.size(); i++) {
+                    if (pb[i] != 0x5b) {
+                        n_bad++;
+                    }
+                }
+                fprintf(stderr, "poison-after: %s dst=%p nbytes=%zu landed=%zu/64 first8: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                        src->name, (void *) dst->data, nbytes, pb.size() - n_bad,
+                        pb[0], pb[1], pb[2], pb[3], pb[4], pb[5], pb[6], pb[7]);
+            }
+        }
+
+        // fork: LLAMA_MOE_UPLOAD_CHECK=1 reads a sample of the destination back and compares it with
+        // the source, to tell a wrong upload apart from a destination that is overwritten later on
+        if (upload_check) {
+            static std::vector<uint8_t> check_buf;
+            const size_t n_check = 256;
+            check_buf.resize(n_check);
+            int64_t n_bad = 0;
+            for (int64_t off_c = 0; off_c < (int64_t) nbytes; off_c += (int64_t) (nbytes > 4 ? nbytes/4 : 1)) {
+                const size_t len_c = std::min((size_t) (nbytes - off_c), n_check);
+                ggml_backend_tensor_get_async(up, dst, check_buf.data(), off_c, len_c);
+                ggml_backend_synchronize(up);
+                size_t bad_i = 0;
+                bool bad = false;
+                for (size_t i = 0; i < len_c; i++) {
+                    if (check_buf[i] != ((const uint8_t *) src->data)[off_c + i]) {
+                        bad_i = i;
+                        bad = true;
+                        break;
+                    }
+                }
+                if (bad) {
+                    // only report the first byte of the sample, but show a few bytes of both sides
+                    fprintf(stderr, "moe-check: MISMATCH %s at offset %lld (dst %p src %p, byte %zu: %02x != %02x) [dst:",
+                            src->name, (long long) off_c, (void *) dst->data, (void *) src->data,
+                            bad_i, check_buf[bad_i], ((const uint8_t *) src->data)[off_c + bad_i]);
+                    for (size_t i = 0; i < 8 && i < len_c; i++) {
+                        fprintf(stderr, " %02x", check_buf[i]);
+                    }
+                    fprintf(stderr, "] [src:");
+                    for (size_t i = 0; i < 8 && i < len_c; i++) {
+                        fprintf(stderr, " %02x", ((const uint8_t *) src->data)[off_c + i]);
+                    }
+                    fprintf(stderr, "]\n");
+                    n_bad++;
+                }
+            }
+            if (n_bad == 0 && copy_prof && prof_calls % 48 == 0) {
+                fprintf(stderr, "moe-check: %s ok\n", src->name);
+            }
+        }
+
+        if (copy_prof) {
+            prof_upload_us += ggml_time_us() - t_begin;
+            prof_bytes    += (int64_t) h2d;
+            prof_dev      += (int64_t) (nbytes - h2d);
+            prof_calls    += 1;
+            prof_fast     += 1;
+            if (prof_calls % 48 == 0) {
+                fprintf(stderr, "%s: moe-copy fast=%lld/%lld  upload=%.1f ms  h2d=%.2f GiB  d2d=%.2f GiB  (%.1f GB/s)\n",
+                        __func__, (long long) prof_fast, (long long) prof_calls,
+                        prof_upload_us/1000.0, prof_bytes/(1024.0*1024.0*1024.0), prof_dev/(1024.0*1024.0*1024.0),
+                        prof_bytes/1e9/(prof_upload_us/1e6 > 0 ? prof_upload_us/1e6 : 1));
+                prof_readback_us = 0; prof_upload_us = 0; prof_bytes = 0; prof_dev = 0; prof_calls = 0; prof_fast = 0;
+            }
+        }
+
+        return true;
+    }
+
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+        const int64_t t_rb0 = copy_prof ? ggml_time_us() : 0;
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
@@ -2815,6 +3548,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+        if (copy_prof) {
+            prof_readback_us += ggml_time_us() - t_rb0;
+        }
     }
 
     // group consecutive experts and copy them together
@@ -2852,6 +3588,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         first = last + 1;
+    }
+
+    if (copy_prof) {
+        prof_upload_us += ggml_time_us() - t_begin;
+        prof_bytes    += (int64_t) ggml_nbytes(src);
+        prof_calls    += 1;
+        if (prof_calls % 192 == 0) {
+            fprintf(stderr, "%s: moe-copy fast=%lld/%lld  readback=%.1f ms  total=%.1f ms  bytes=%.2f GiB\n",
+                    __func__, (long long) prof_fast, (long long) prof_calls,
+                    prof_readback_us/1000.0, prof_upload_us/1000.0,
+                    prof_bytes/(1024.0*1024.0*1024.0));
+            prof_readback_us = 0; prof_upload_us = 0; prof_bytes = 0; prof_calls = 0; prof_fast = 0;
+        }
     }
 
     return true;

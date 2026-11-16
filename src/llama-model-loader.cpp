@@ -4,15 +4,69 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
+#include "llama-moe-cache.h"
 #include "llama.h"
 
 #include <algorithm>
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
+#include <string>
+
+// MoE expert weights can be kept in private (non-mmap) host memory.
+//
+// They are uploaded to the GPU with DMA while the model runs, which requires page-locked host
+// memory.  On Windows a file-backed mapping cannot be page-locked in place: cudaHostRegister()
+// makes the driver materialize a private shadow copy of the whole range.  That copy (a) doubles
+// the host memory usage, (b) is not released when the process dies (it leaks the commit limit
+// until the next reboot) and (c) can be only partially materialized, in which case the DMA
+// reads garbage (0x7fffffff).  Private memory is page-locked in place, so it has none of
+// these problems.
+//
+// Controlled by LLAMA_MOE_PRIVATE_EXPERTS:
+//   unset -> off (the experts stay mapped)
+//   0     -> off (the experts stay mapped)
+//   N>0   -> only the first N layers are private (used for small scale experiments)
+static int llama_moe_private_expert_layers() {
+    static int n = -2;
+    if (n == -2) {
+        const char * e = getenv("LLAMA_MOE_PRIVATE_EXPERTS");
+        if (e) {
+            const int v = atoi(e);
+            n = v > 0 ? v : 0;
+        } else {
+            n = 0;
+        }
+    }
+    return n;
+}
+
+static bool llama_moe_expert_tensor(const std::string & name, int max_layers) {
+    if (name.find("ffn_gate_up_exps") == std::string::npos &&
+        name.find("ffn_gate_exps")   == std::string::npos &&
+        name.find("ffn_up_exps")     == std::string::npos &&
+        name.find("ffn_down_exps")   == std::string::npos) {
+        return false;
+    }
+    if (max_layers >= 1000000) {
+        return true;
+    }
+    // "blk.%d...." -> the layer index
+    const size_t dot1 = name.find('.');
+    if (dot1 == std::string::npos) {
+        return false;
+    }
+    const size_t dot2 = name.find('.', dot1 + 1);
+    if (dot2 == std::string::npos) {
+        return false;
+    }
+    const int il = atoi(name.substr(dot1 + 1, dot2 - dot1 - 1).c_str());
+    return il < max_layers;
+}
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1276,6 +1330,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
 
+        // the MoE expert weights are uploaded to the GPU with DMA, so they must live in
+        // page-locked host memory (see llama_moe_private_expert_layers).
+        // this has to be done after the mmap block above, which would otherwise map them again.
+        // the CPU device default buffer type would be wrapped around the file mapping
+        // (ggml_backend_dev_buffer_from_host_ptr), so use a buffer type that is always privately
+        // allocated: the loader allocates a real buffer for it and reads the weights from the file.
+        // fork: the buffer type of the cuda backend for host memory allocates page-locked memory
+        // (cudaMallocHost): it is page-locked by construction, so the dma of the experts runs at
+        // the full pcie bandwidth. cudaHostRegister on an existing range does not really lock it
+        // (39.97 GiB were "registered" in 0.6 ms) and the uploads then run at 5..16 GB/s.
+        if (llama_moe_private_expert_layers() > 0 && llama_moe_expert_tensor(tn.str(), llama_moe_private_expert_layers())) {
+            buft = llama_moe_pinned_host_buffer_type();
+            if (buft == nullptr) {
+                buft = ggml_backend_cpu_buffer_private_type();
+            }
+        }
+
         if (buft != buft_list->front().second) {
             if (n_tensors_moved == 0) {
                 first_tensor_moved_name = t_meta->name;
@@ -1410,6 +1481,17 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
+        std::vector<bool> file_has_private_experts(files.size(), false);
+        const int priv_layers = llama_moe_private_expert_layers();
+        if (priv_layers > 0) {
+            for (const auto & it : weights_map) {
+                const auto & w = it.second;
+                if (w.idx < files.size() && llama_moe_expert_tensor(it.first, priv_layers)) {
+                    file_has_private_experts[w.idx] = true;
+                }
+            }
+        }
+
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
@@ -1426,7 +1508,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            if (prefetch_size > 0 && file_has_private_experts[idx]) {
+                // Expert weights are read unbuffered directly into cudaMallocHost; prefetching the whole shard
+                // would fill ~45 GiB of OS page cache alongside 40 GiB of non-pageable pinned RAM.
+                prefetch_size = 0;
+                LLAMA_LOG_INFO("%s: skipping mmap prefetch for shard %u (private experts enabled)\n", __func__, idx);
+            }
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
@@ -1636,7 +1724,10 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
+        // the expert weights are read from the file into private host memory (not mapped),
+        // so that they can be page-locked in place for the DMA uploads
+        const bool from_mapping = (use_mmap || lazy.has(cur)) &&
+            !(llama_moe_private_expert_layers() > 0 && llama_moe_expert_tensor(ggml_get_name(cur), llama_moe_private_expert_layers()));
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
@@ -1672,8 +1763,7 @@ bool llama_model_loader::load_all_data(
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
+                file->read_at_unbuffered(weight->offs, cur->data, n_size);
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
@@ -1774,6 +1864,9 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
+        for (auto & f : files) {
+            f->release_unbuffered();
+        }
         // unmap offloaded tensors and metadata
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {

@@ -2019,6 +2019,33 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
 
+    // fork: GGML_CUDA_MMID_PROBE=N reads the first bytes of the expert weights that the kernel is
+    // about to use, to see whether the destination of the staged upload really holds the uploaded
+    // data when the kernel is launched
+    {
+        static int probe = getenv("GGML_CUDA_MMID_PROBE") ? atoi(getenv("GGML_CUDA_MMID_PROBE")) : 0;
+        // fork: GGML_CUDA_MMID_PROBE_BIG=N prints only the calls of a large batch, i.e. the prefill
+        static int probe_big = getenv("GGML_CUDA_MMID_PROBE_BIG") ? atoi(getenv("GGML_CUDA_MMID_PROBE_BIG")) : 0;
+        if (probe_big > 0 && src1->ne[1] > 64) {
+            probe_big--;
+            uint8_t hdr[8] = {0};
+            CUDA_CHECK(cudaMemcpy(hdr, src0->data, sizeof(hdr), cudaMemcpyDeviceToHost));
+            fprintf(stderr, "mmid-big: %-24s ntok=%lld src0=%-44s data=%p ids=%s first8: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                    dst->name, (long long) src1->ne[1], src0->name, (void *) src0->data, ids ? ids->name : "-",
+                    hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]);
+        }
+        if (probe > 0) {
+            probe--;
+            uint8_t hdr[8] = {0};
+            CUDA_CHECK(cudaMemcpy(hdr, src0->data, sizeof(hdr), cudaMemcpyDeviceToHost));
+            fprintf(stderr, "mmid-probe: %-24s ntok=%lld ids=[%lld,%lld] src0=%-44s data=%p ids=%s first8: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                    dst->name, (long long) src1->ne[1],
+                    (long long) (ids ? ids->ne[0] : -1), (long long) (ids ? ids->ne[1] : -1),
+                    src0->name, (void *) src0->data, ids ? ids->name : "-",
+                    hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]);
+        }
+    }
+
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
@@ -2748,10 +2775,31 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (cgraph->uid != 0 &&
-        cgraph->uid == graph->uid) {
-        GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
-        GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
-        return false;
+        cgraph->uid == graph->uid &&
+        (int)graph->node_props.size() == cgraph->n_nodes) {
+        bool ptrs_match = true;
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            const auto & prop = graph->node_props[i];
+            if (node->data != prop.node.data) {
+                ptrs_match = false;
+                break;
+            }
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                const void * src_data = node->src[j] ? node->src[j]->data : nullptr;
+                if (src_data != prop.node_src_data_ptrs[j]) {
+                    ptrs_match = false;
+                    break;
+                }
+            }
+            if (!ptrs_match) {
+                break;
+            }
+        }
+        if (ptrs_match) {
+            GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+            return false;
+        }
     }
 
     graph->uid = cgraph->uid;
@@ -4911,6 +4959,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    // fork: the stream index is a mutable member of the context. it is only reset when the graph
+    // reaches its join node, so a compute that is aborted before that would leave the context on a
+    // different stream: the next compute would run on the wrong stream and the events would be
+    // recorded and waited on the wrong stream as well. reset it defensively.
+    cuda_ctx->curr_stream_no = 0;
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -4950,6 +5004,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    // fork: GGML_CUDA_NO_GRAPH=1 disables the CUDA graphs completely. a captured CUDA graph keeps the
+    // addresses of the tensors baked in, so it does not follow a change of the address of a staged
+    // weight: this switch tells that class of defect apart from the others.
+    static const bool no_cuda_graph = getenv("GGML_CUDA_NO_GRAPH") != nullptr;
+    if (no_cuda_graph) {
+        use_cuda_graph = false;
+        cuda_graph_update_required = false;
+    }
+
     {
         // fork: GGML_CUDA_GRAPH_STATS=N prints every N computes how many ran as a graph launch, as a new capture, or eagerly
         static const int every = getenv("GGML_CUDA_GRAPH_STATS") ? atoi(getenv("GGML_CUDA_GRAPH_STATS")) : 0;
@@ -4978,6 +5041,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+    // fork: a graph that ends on a concurrent stream leaves the context there, because the stream index
+    // is only reset when the join node is reached. the scheduler records the completion event of a split
+    // with ggml_backend_event_record, which records on the CURRENT stream of the context: an event
+    // recorded on a branch stream does not cover the work that the main stream still has in flight, so
+    // the upload of a later split would overwrite the staged weights while the compute of this split is
+    // still reading them. join everything back onto the main stream before returning.
+    if (cuda_ctx->curr_stream_no != 0) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        cuda_ctx->curr_stream_no = 0;
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -5435,7 +5509,9 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     }
 
 #if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
+    const int64_t t0 = ggml_time_us();
     cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+    const int64_t t1 = ggml_time_us();
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -5443,6 +5519,29 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
         GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return false;
+    }
+    // fork: verify that the memory is really page-locked (a registered pointer reports cudaMemoryTypeHost)
+    {
+        cudaPointerAttributes attr;
+        cudaError_t attr_err = cudaPointerGetAttributes(&attr, buffer);
+        const bool registered = attr_err == cudaSuccess && attr.type == cudaMemoryTypeHost;
+        if (!registered) {
+            (void)cudaGetLastError();
+        }
+        static int reg_count = 0;
+        static size_t reg_bytes = 0;
+        static double reg_ms = 0;
+        reg_count++;
+        reg_bytes += size;
+        reg_ms += (t1 - t0)/1000.0;
+        if (reg_count % 16 == 0 || size > 1024*1024*1024) {
+            GGML_LOG_INFO("%s: registered %d ranges, %.2f GiB, %.1f ms, registered=%d (last range %.2f MiB in %.1f ms)\n",
+                    __func__, reg_count, reg_bytes/1073741824.0, reg_ms, (int) registered, size/1024.0/1024.0, (t1-t0)/1000.0);
+        }
+        if (!registered) {
+            GGML_LOG_WARN("%s: %.2f MiB reports cudaPointerGetAttributes=%s type=%d - NOT page-locked\n",
+                    __func__, size/1024.0/1024.0, cudaGetErrorString(attr_err), (int) attr.type);
+        }
     }
     return true;
 #else
@@ -5464,6 +5563,14 @@ void ggml_backend_cuda_copy_list(ggml_backend_t backend, const void * list_dev, 
 void * ggml_backend_cuda_host_buffer_device_ptr(void * buffer) {
     void * dev = nullptr;
     if (cudaHostGetDevicePointer(&dev, buffer, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        // fork: the pointer can be inside a page-locked allocation instead of being its base (the
+        // experts are allocated with cudaMallocHost and the tensor data is an offset into it).
+        // cudaPointerGetAttributes knows the allocation a pointer belongs to.
+        cudaPointerAttributes attr;
+        if (cudaPointerGetAttributes(&attr, buffer) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
+            return attr.devicePointer != nullptr ? attr.devicePointer : buffer;
+        }
         (void) cudaGetLastError();
         return nullptr;
     }
@@ -6337,6 +6444,16 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+    if (strcmp(name, "ggml_backend_init_upload") == 0) {
+        return (void *) ggml_backend_cuda_init_upload;
+    }
+    // fork: the buffer type that allocates page-locked host memory (cudaMallocHost). the model
+    // loader uses it for the expert weights: memory that is page-locked by construction can be
+    // dma'd at the full pcie bandwidth, while a range that is registered afterwards is not really
+    // locked and the uploads run at a fraction of the bandwidth.
+    if (strcmp(name, "ggml_backend_cuda_host_buffer_type") == 0) {
+        return (void *) ggml_backend_cuda_host_buffer_type;
+    }
     return nullptr;
 }
 
@@ -6414,6 +6531,38 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
         return nullptr;
     }
+
+    ggml_backend_t cuda_backend = new ggml_backend {
+        /* .guid    = */ ggml_backend_cuda_guid(),
+        /* .iface   = */ ggml_backend_cuda_interface,
+        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
+        /* .context = */ ctx,
+    };
+
+    return cuda_backend;
+}
+
+// fork: a backend for the uploads of the host weights (FSDP/ZeRO-3 style streaming of the experts).
+// it shares the cuda context and the device memory of the main backend and only uses a second
+// stream of that context. a second backend instance would create a second cuda context, which has
+// its own address space: the device buffers and the page-locked host memory of the main context are
+// not addressable there, the copies would read garbage.
+ggml_backend_t ggml_backend_cuda_init_upload(int device, ggml_backend_t main_backend) {
+    if (main_backend == NULL) {
+        return NULL;
+    }
+    ggml_backend_cuda_context * main_ctx = (ggml_backend_cuda_context *) main_backend->context;
+    if (main_ctx == NULL || main_ctx->device != device) {
+        return NULL;
+    }
+
+    ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
+    if (ctx == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
+        return NULL;
+    }
+    ctx->shared_ctx     = main_ctx;
+    ctx->shared_stream_no = GGML_CUDA_UPLOAD_STREAM;
 
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),

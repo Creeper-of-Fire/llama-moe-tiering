@@ -187,6 +187,10 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
 
 #define GGML_CUDA_MAX_STREAMS 8
 
+// fork: the stream of the upload backend (the uploads of the host weights). the last stream is used
+// so that it does not collide with the streams of the concurrent branch feature.
+#define GGML_CUDA_UPLOAD_STREAM (GGML_CUDA_MAX_STREAMS - 1)
+
 [[noreturn]]
 void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
 
@@ -1524,7 +1528,19 @@ struct ggml_backend_cuda_context {
         return streams[device][stream];
     }
 
-    cudaStream_t stream() { return stream(device, curr_stream_no); }
+    // fork: the upload backend shares the streams of the main backend, so that the uploads of the
+    // host weights run on a second stream of the *same* cuda context. a second cuda context has
+    // its own address space: the pointers of the main context (the device buffers, the page-locked
+    // host memory) are not valid there and the copies read garbage.
+    ggml_backend_cuda_context * shared_ctx = nullptr;
+    int shared_stream_no = -1;
+
+    cudaStream_t stream() {
+        if (shared_ctx != nullptr) {
+            return shared_ctx->stream(device, shared_stream_no);
+        }
+        return stream(device, curr_stream_no);
+    }
 
     ggml_cuda_stream_context & stream_context() { return concurrent_stream_context; }
 

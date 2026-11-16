@@ -3586,6 +3586,9 @@ common_speculative_init_result::common_speculative_init_result(
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
+    if (spec_mtp || has_draft) {
+        cparams.moe_cache_size = 0;
+    }
 
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
@@ -3600,6 +3603,20 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
+        const char * sh_env = getenv("LLAMA_MTP_SHARE_HEAD");
+        const bool share_head = model_tgt != nullptr && (sh_env ? atoi(sh_env) != 0 : spec_mtp);
+        std::vector<llama_model_tensor_buft_override> tbo;
+        if (share_head && mparams.n_gpu_layers != 0) {
+            if (mparams.tensor_buft_overrides) {
+                for (const auto * p = mparams.tensor_buft_overrides; p->pattern != nullptr; ++p) {
+                    tbo.push_back(*p);
+                }
+            }
+            tbo.push_back({ "^output\\.weight$", ggml_backend_cpu_buffer_type() });
+            tbo.push_back({ nullptr, nullptr });
+            mparams.tensor_buft_overrides = tbo.data();
+        }
+
         llama_model * model_dft = llama_model_load_from_file(model_path.c_str(), mparams);
         if (model_dft == NULL) {
             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
@@ -3608,7 +3625,7 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
         // fork: the draft head shares the target's before the draft context builds any graph (LLAMA_MTP_SHARE_HEAD)
-        if (getenv("LLAMA_MTP_SHARE_HEAD") && atoi(getenv("LLAMA_MTP_SHARE_HEAD")) != 0 && model_tgt) {
+        if (share_head) {
             const bool ok = llama_model_share_output(model_dft, model_tgt);
             LOG_WRN("%s: MTP draft head %s\n", __func__, ok ? "shared with the target (LLAMA_MTP_SHARE_HEAD)" : "NOT shared (shapes, scales or placement differ)");
         }

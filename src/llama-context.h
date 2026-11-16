@@ -58,6 +58,18 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // fork: release the compute buffers of the worst-case prompt graph and reserve them again for the
+    // token generation graph, so that the memory of the prompt phase goes back to the device while the
+    // decode runs. the next large batch reserves the buffers that it needs by itself.
+    bool sched_shrink(bool fit_moe_cache = true);
+
+    // fork: the device banks of the MoE cache are the VRAM of the token generation phase. while the prompt
+    // buffers are reserved that room belongs to the prompt, so the banks are rebuilt at the budget of the
+    // command line before a large batch and grown into the VRAM that the prompt buffers leave free once the
+    // decode starts. one copy of each expert in the VRAM, and no VRAM held for a phase that is not running.
+    bool moe_cache_resize(size_t size, bool resident = true);
+    bool moe_cache_fit_to_free();
+
     void synchronize();
 
     const llama_model   & get_model()   const;
@@ -275,7 +287,7 @@ private:
     llm_graph_cb graph_get_cb() const;
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
-    static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_copy_ctx * ctx, void * user_data);
 
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
@@ -303,6 +315,10 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    // fork: the page-locked ranges of the host experts. they belong to the context, not to the MoE
+    // cache: the prefill streams the experts through the staging ring (FSDP/ZeRO-3 style) and never
+    // reads the cache banks, so the experts must be page-locked even without a cache.
+    std::vector<llama_moe_cache::pinned_range> pinned_experts;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
@@ -363,6 +379,16 @@ private:
 
     bool sched_need_reserve = true;
 
+    // fork: the buffers are currently reserved for the worst-case prompt graph, not for the tg graph
+    bool sched_pp_reserved = false;
+    // fork: the scheduler holds the buffers of the prompt phase. this is not the same as sched_pp_reserved:
+    // after the first prompt the buffers are allocated by the graph of the large batch itself, because the
+    // reservation is done only once. the release of the prompt phase must work for every prompt of the
+    // session, otherwise the banks of the MoE cache never grow back after the second one.
+    bool sched_pp_buffers = false;
+    // fork: a batch with more than a few tokens was already decoded, so a prefill phase happened
+    bool sched_had_prefill = false;
+
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
@@ -380,6 +406,10 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+
+    // second stream used to upload the host weights (the experts) while the compute of the previous
+    // layers is still running, FSDP/ZeRO-3 style
+    ggml_backend_t backend_upload = nullptr;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

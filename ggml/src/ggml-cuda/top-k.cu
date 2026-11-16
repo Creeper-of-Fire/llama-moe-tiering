@@ -178,34 +178,134 @@ static __global__ void top_k_radix_reset_counters(top_k_radix_state * states, in
     }
 }
 
+// fork: the exclusive prefix of the tied flags inside the block, in the order of the columns
+template<int BLOCK_SIZE>
+static __device__ __forceinline__ int top_k_tied_prefix(int * s_warp, int tid, int tied) {
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+
+    int v = tied;
+    for (int offset = 1; offset < WARP_SIZE; offset <<= 1) {
+        const int n = __shfl_up_sync(0xffffffff, v, offset);
+        if (lane >= offset) {
+            v += n;
+        }
+    }
+    // v is the inclusive prefix inside the warp
+    if (lane == WARP_SIZE - 1) {
+        s_warp[warp] = v;
+    }
+    __syncthreads();
+
+    int base = 0;
+    for (int w = 0; w < warp; ++w) {
+        base += s_warp[w];
+    }
+
+    return base + v - tied;
+}
+
+// fork: the elements with the threshold key (the ties of the k-th largest score) used to be written
+// into the output in the order of the atomics: the set of the selected ones was therefore different
+// from one run to the next whenever the scores were equal. the sparse attention indexer of the DSA
+// models reads the selected elements as a set, so a different set means a different attention and a
+// different output: the logprob of the first generated token moved by 0.05..0.3 nats between two
+// identical requests, and a near tie flipped the generated text in about one request out of six.
+// the tied elements are now selected by their column index: every block counts its tied elements,
+// the counts are summed per row and every element takes the rank it has among the tied elements of
+// its row. the selection is then the same every time.
+template<int BLOCK_SIZE>
+static __global__ void top_k_radix_count_tied(
+        const float * __restrict__ src,
+        const top_k_radix_state * __restrict__ states,
+        int * __restrict__ block_tied,
+        int ncols,
+        int blocks_per_row) {
+    const int row  = blockIdx.x / blocks_per_row;
+    const int rblk = blockIdx.x % blocks_per_row;
+    const int tid  = threadIdx.x;
+
+    __shared__ int s_warp[BLOCK_SIZE / WARP_SIZE];
+
+    const float * row_src = src + (size_t) row * ncols;
+    const top_k_radix_state state = states[row];
+
+    // the block owns a contiguous range of the columns, so the rank of an element among the tied
+    // elements is the rank of its column
+    const int col = rblk * BLOCK_SIZE + tid;
+
+    int tied = 0;
+    if (col < ncols) {
+        tied = top_k_float_to_ordered(row_src[col]) == state.prefix ? 1 : 0;
+    }
+
+    top_k_tied_prefix<BLOCK_SIZE>(s_warp, tid, tied);
+
+    if (tid == 0) {
+        int total = 0;
+        for (int w = 0; w < BLOCK_SIZE / WARP_SIZE; ++w) {
+            total += s_warp[w];
+        }
+        block_tied[(size_t) row * blocks_per_row + rblk] = total;
+    }
+}
+
+// fork: the offset of the first tied element of every block inside its row
+static __global__ void top_k_radix_tied_offsets(
+        const int * __restrict__ block_tied,
+        int * __restrict__ block_off,
+        int blocks_per_row) {
+    const int row = blockIdx.x;
+    const int * in  = block_tied + (size_t) row * blocks_per_row;
+    int *       out = block_off  + (size_t) row * blocks_per_row;
+
+    int sum = 0;
+    for (int b = 0; b < blocks_per_row; ++b) {
+        out[b] = sum;
+        sum += in[b];
+    }
+}
+
 template<int BLOCK_SIZE>
 static __global__ void top_k_radix_gather(
         const float * __restrict__ src,
         int * __restrict__ dst,
         top_k_radix_state * __restrict__ states,
+        const int * __restrict__ block_off,
         int ncols,
         int k,
         int blocks_per_row) {
-    const int row = blockIdx.x / blocks_per_row;
-    const int row_block = blockIdx.x % blocks_per_row;
-    const int tid = threadIdx.x;
+    const int row  = blockIdx.x / blocks_per_row;
+    const int rblk = blockIdx.x % blocks_per_row;
+    const int tid  = threadIdx.x;
+
+    __shared__ int s_warp[BLOCK_SIZE / WARP_SIZE];
+
     const float * row_src = src + (size_t) row * ncols;
     int * row_dst = dst + (size_t) row * k;
     top_k_radix_state * state = &states[row];
 
-    for (int64_t col = row_block * BLOCK_SIZE + tid;
-         col < ncols;
-         col += blocks_per_row * BLOCK_SIZE) {
-        const uint32_t key = top_k_float_to_ordered(row_src[col]);
-        if (key > state->prefix) {
-            const int pos = atomicAdd(&state->greater_count, 1);
-            row_dst[pos] = col;
-        } else if (key == state->prefix) {
-            const int pos = atomicAdd(&state->equal_count, 1);
-            if (pos < state->rank) {
-                row_dst[k - state->rank + pos] = col;
-            }
-        }
+    const int col = rblk * BLOCK_SIZE + tid;
+
+    uint32_t key = 0;
+    int tied = 0;
+    if (col < ncols) {
+        key = top_k_float_to_ordered(row_src[col]);
+        tied = key == state->prefix ? 1 : 0;
+    }
+
+    // the elements above the threshold fill the first slots of the row, the set of them is fixed
+    if (col < ncols && key > state->prefix) {
+        const int pos = atomicAdd(&state->greater_count, 1);
+        row_dst[pos] = col;
+    }
+
+    // the tied elements fill the last slots of the row, in the order of their column
+    const int prefix = top_k_tied_prefix<BLOCK_SIZE>(s_warp, tid, tied);
+    const int rank   = block_off[(size_t) row * blocks_per_row + rblk] + prefix;
+
+    if (tied && rank < state->rank) {
+        row_dst[k - state->rank + rank] = col;
     }
 }
 
@@ -217,13 +317,21 @@ static void top_k_radix_cuda(
     constexpr int NBINS = 1 << RADIX_BITS;
     const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 1023) / 1024, 64);
 
+    // fork: the gather gives every block a contiguous range of the columns, so that the rank of an
+    // element among the tied elements is the rank of its column (see top_k_radix_gather)
+    const int blocks_gather = (int) (((int64_t) ncols + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
     // chunk the rows to bound the histogram memory to 64 MB
-    const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) blocks_per_row * NBINS * sizeof(int), nrows);
+    const int64_t chunk_nrows = ggml_cuda_chunk_nrows(
+        (size_t) blocks_per_row * NBINS * sizeof(int) + (size_t) 2 * blocks_gather * sizeof(int), nrows);
 
     ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, chunk_nrows);
     ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) chunk_nrows * blocks_per_row * NBINS);
+    ggml_cuda_pool_alloc<int> tied_alloc(pool, (size_t) chunk_nrows * blocks_gather * 2);
     top_k_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
+    int * block_tied = tied_alloc.get();
+    int * block_off  = tied_alloc.get() + (size_t) chunk_nrows * blocks_gather;
 
     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
         const int iter_nrows = std::min(chunk_nrows, nrows - i);
@@ -241,9 +349,17 @@ static void top_k_radix_cuda(
 
         top_k_radix_reset_counters
             <<<(iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, iter_nrows);
+
+        // fork: the ties of the threshold are selected by their column index
+        const dim3 gather_grid(blocks_gather * iter_nrows);
+        top_k_radix_count_tied<BLOCK_SIZE>
+            <<<gather_grid, BLOCK_SIZE, 0, stream>>>(
+                src, states, block_tied, ncols, blocks_gather);
+        top_k_radix_tied_offsets
+            <<<iter_nrows, 1, 0, stream>>>(block_tied, block_off, blocks_gather);
         top_k_radix_gather<BLOCK_SIZE>
-            <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                src, dst, states, ncols, k, blocks_per_row);
+            <<<gather_grid, BLOCK_SIZE, 0, stream>>>(
+                src, dst, states, block_off, ncols, k, blocks_gather);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;

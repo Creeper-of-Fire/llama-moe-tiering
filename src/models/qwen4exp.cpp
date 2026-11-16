@@ -892,24 +892,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     ggml_build_forward_expand(gf, sel_idx);
 
-    // TODO: figure out to reduce the large copmute buffer that this creates
-
-    // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
-    // seeding from sel_idx ties the scatter storage lifetime to this layer
     const int64_t n_kv = inp_kpool->n_kv;
 
-    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);
-    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
-    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
-    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
-
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
-    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
-
-    static const bool simple_mask = !getenv("LLAMA_QSA_SIMPLE_MASK") || atoi(getenv("LLAMA_QSA_SIMPLE_MASK")) != 0;
+    static const bool simple_mask = getenv("LLAMA_QSA_SIMPLE_MASK") && atoi(getenv("LLAMA_QSA_SIMPLE_MASK")) != 0;
     if (simple_mask) {
+        ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);
+        mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
+        mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
+        mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
+
+        ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1);
+        zeros = ggml_fill(ctx0, zeros, 0.0f);
+        zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
+        zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
+
         ggml_tensor * sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n_tokens, 1));
         GGML_ASSERT(kq_mask->ne[0] == n_kv && kq_mask->ne[1]*kq_mask->ne[2]*kq_mask->ne[3] == n_tokens);
         const size_t row = sel->nb[2];
@@ -931,6 +927,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
     live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
     ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
+
+    // fork: when FlashAttention runs on the GPU, pass the sparse I32 index list directly (dead slots = -1)
+    // instead of expanding it into [n_kv, n_tokens] F16 masks (mask_all, set_rows, kq_mask) which eat
+    // ~6 GiB (ub=4096) to ~24 GiB (ub=16384) of VRAM and ~2-8 GiB of host RAM at 256k context.
+    static const bool sparse_mask = !getenv("LLAMA_QSA_SPARSE_MASK") || atoi(getenv("LLAMA_QSA_SPARSE_MASK")) != 0;
+    if (sparse_mask && cparams.flash_attn && !cparams.training &&
+            ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
+        idx_f   = ggml_scale_bias(ctx0, ggml_mul(ctx0, ggml_scale_bias(ctx0, idx_f, 1.0f, 1.0f), live), 1.0f, -1.0f);
+        sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);
+        cb(sel_idx, "indexer_sel", il);
+        return sel_idx;
+    }
+
+    // fallback (dense F16 mask for non-FA / CPU):
+    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);
+    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
+    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
+    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
+
+    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1);
+    zeros = ggml_fill(ctx0, zeros, 0.0f);
+    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
+    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
 
     // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source
     ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
@@ -991,7 +1011,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection mask already carries the causal mask
     ggml_tensor * kq_mask = inp->get_kq_mask();
-    ggml_tensor * mask    = ggml_reshape_4d(ctx0, sel, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+    ggml_tensor * mask    = sel->type == GGML_TYPE_I32
+        ? ggml_reshape_4d(ctx0, sel, n_sel, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3])
+        : ggml_reshape_4d(ctx0, sel, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
     cb(mask, "kq_mask_qsa", il);
 
     ggml_tensor * q = q_cur;

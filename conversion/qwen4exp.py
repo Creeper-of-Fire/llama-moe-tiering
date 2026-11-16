@@ -127,8 +127,17 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             raise ValueError("eos_token_id is required: the PLE hash resets its n-grams on it")
         return int(eos)
 
-    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        # int64 hash constants must stay exact; 1-D tensors force F32, so use KV
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        # The PLE n-gram table is 51.2 G parameters (128 shards of 2500012x160).
+        # Left as BF16/F16 it would need 102 GB in the GGUF, which does not fit
+        # the host commit limit. Q4_0 is 4.5 bpw (18 bytes per 32 elements),
+        # the same byte size as the IQ4_NL table the published build ships, so
+        # the published table can be copied in verbatim afterwards.
+        if ".ngram_embedding.shard_" in name:
+            return gguf.GGMLQuantizationType.Q4_0
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:        # int64 hash constants must stay exact; 1-D tensors force F32, so use KV
         if name.endswith("ple_embedding.layer_multipliers"):
             self._ple_multipliers = [int(x) for x in data_torch.tolist()]
             return []

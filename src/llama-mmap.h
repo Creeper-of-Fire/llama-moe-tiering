@@ -32,6 +32,8 @@ struct llama_file {
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
     void read_aligned_chunk(void * dest, size_t size);
+    void read_at_unbuffered(size_t offset, void * ptr, size_t len);
+    void release_unbuffered();
     uint32_t read_u32();
 
     void write_raw(const void * ptr, size_t len) const;

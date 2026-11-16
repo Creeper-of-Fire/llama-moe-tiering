@@ -317,6 +317,22 @@ extern "C" {
     //
     typedef bool (*ggml_backend_sched_eval_callback)(struct ggml_tensor * t, bool ask, void * user_data);
 
+    // Context of the copy callback, used to stream the host weights of a split on a second stream
+    // (FSDP/ZeRO-3 style: the upload of the next split overlaps with the compute of the current one)
+    //
+    // upload_backend : backend on the same device whose stream is used for the upload (NULL = use `backend`)
+    // reuse_event    : event to wait for on the upload stream before writing, the destination buffer of
+    //                  the split may still be in use by an older split (NULL = no wait)
+    // upload_event   : event to record on the upload stream after the upload has been issued (NULL = none)
+    // staged_event   : (out) event that the compute stream waits for before the split is computed (NULL = none)
+    typedef struct ggml_backend_sched_copy_ctx {
+        ggml_backend_t       upload_backend;
+        ggml_backend_event_t reuse_event;
+        ggml_backend_event_t upload_event;
+        ggml_backend_event_t staged_event;
+        int                  copy_split_id;    // fork: index of the split that is being copied
+    } ggml_backend_sched_copy_ctx;
+
     // Callback while copying input weights of a split
     // if the user returns false the scheduler simply copies the entire weight
     // the callback is called only for input weights in host buffers
@@ -324,7 +340,7 @@ extern "C" {
     // `src` is the tensor in the previous split
     // `dst` is the copy of `src` in the split
     // `graph` is the compute graph of the split
-    typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
+    typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, ggml_backend_sched_copy_ctx * ctx, void * user_data);
 
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
@@ -361,11 +377,24 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
+    // fork: free the compute buffers of the scheduler together with the staging buffer of the host weight
+    // copies, and keep the scheduler usable. the next reservation allocates buffers that fit its own graph,
+    // so the memory of a graph with many tokens can be given back before a graph with a single token runs.
+    // every tensor that pointed into the freed buffers is dangling afterwards, exactly like after
+    // ggml_backend_sched_reset: the cached graphs must be dropped and the next graph must be reserved.
+    GGML_API void                 ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
+
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+
+    // Set a second backend (same device as the compute backend) that is used to upload the host weights of
+    // the splits on a separate stream, so that the upload of a split overlaps with the compute of the
+    // previous one. The scheduler keeps the copies of two splits alive at the same time, so that the upload
+    // of a split never overwrites the buffer that is still being read by the compute of an older split.
+    GGML_API void                 ggml_backend_sched_set_copy_upload_backend(ggml_backend_sched_t sched, ggml_backend_t upload_backend);
 
     //
     // Meta backend
@@ -446,6 +475,12 @@ extern "C" {
     // CPU buffer types are always available
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
+    // a CPU buffer type that is not the CPU device default: its buffers are always privately
+    // allocated (never wrapped around an existing host mapping)
+    GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void);
+    // a host buffer type whose buffers are always privately allocated: only these can be
+    // page-locked in place (cudaHostRegister on file backed memory leaks commit)
+    GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_private_type(void);
 
 #ifdef  __cplusplus
 }

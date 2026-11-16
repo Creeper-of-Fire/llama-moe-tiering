@@ -726,6 +726,10 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
+void ggml_cuda_flash_attn_ext_compact_indices(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, uint8_t * qmask,
+        int32_t n_queries, int32_t ncols1, int32_t n_kv_max, int32_t n_kv_len, cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1003,7 +1007,7 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1099,6 +1103,7 @@ void launch_fattn(
 
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
+    const bool sparse_index_mask = use_sparse && mask != nullptr && mask->type == GGML_TYPE_I32;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -1107,8 +1112,17 @@ void launch_fattn(
 
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        if (sparse_index_mask) {
+            const size_t n_qmask_ints = ncols1 > 1 ? (size_t(n_kv_max)*n_lists + 3) / 4 : 0;
+            KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_qmask_ints);
+            uint8_t * qmask_ptr = ncols1 > 1 ? (uint8_t *) (KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists) : nullptr;
+            ggml_cuda_flash_attn_ext_compact_indices(
+                mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, qmask_ptr,
+                Q->ne[1], ncols1, n_kv_max, int32_t(K->ne[1]), main_stream);
+        } else {
+            KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        }
     }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
@@ -1163,7 +1177,7 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        const bool use_stream_k = !(use_sparse && ntiles_dst >= nsm) && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
@@ -1248,11 +1262,12 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
+    const char * mask_launch = (mask && !sparse_index_mask) ? ((const char *) mask->data) : nullptr;
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const char *) Q->data,
         K_data,
         V_data,
-        mask ? ((const char *) mask->data) : nullptr,
+        mask_launch,
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
@@ -1260,8 +1275,8 @@ void launch_fattn(
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask_launch ? mask->ne[1] : 0, mask_launch ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+        mask_launch ? mask->nb[1] : 0, mask_launch ? mask->nb[2] : 0, mask_launch ? mask->nb[3] : 0
     );
     CUDA_CHECK(cudaGetLastError());
 

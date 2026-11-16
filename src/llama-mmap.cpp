@@ -69,6 +69,13 @@ static std::string llama_format_win_err(DWORD err) {
 struct llama_file::impl {
 #if defined(_WIN32)
     HANDLE fp_win32;
+    HANDLE h_unbuffered = INVALID_HANDLE_VALUE;
+    void * unbuf_stage  = nullptr;
+    size_t unbuf_cap    = 0;
+    size_t unbuf_align  = 4096;
+    bool   unbuf_tried  = false;
+    std::string fname_utf8;
+
     std::string GetErrorMessageWin32(DWORD error_code) const {
         std::string ret;
         LPSTR lpMsgBuf = NULL;
@@ -84,7 +91,8 @@ struct llama_file::impl {
         return ret;
     }
 
-    impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false) {
+    impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false)
+        : fname_utf8(fname ? fname : "") {
         fp = ggml_fopen(fname, mode);
         if (fp == NULL) {
             throw std::runtime_error(format("failed to open %s: %s", fname, strerror(errno)));
@@ -175,7 +183,137 @@ struct llama_file::impl {
         return true;
     }
 
+    void release_unbuffered() {
+        if (unbuf_stage != nullptr) {
+            VirtualFree(unbuf_stage, 0, MEM_RELEASE);
+            unbuf_stage = nullptr;
+            unbuf_cap   = 0;
+        }
+        if (h_unbuffered != INVALID_HANDLE_VALUE) {
+            CloseHandle(h_unbuffered);
+            h_unbuffered = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    bool ensure_unbuffered() {
+        if (h_unbuffered != INVALID_HANDLE_VALUE && unbuf_stage != nullptr) {
+            return true;
+        }
+        if (unbuf_tried || fname_utf8.empty()) {
+            return false;
+        }
+        unbuf_tried = true;
+
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, fname_utf8.c_str(), -1, nullptr, 0);
+        if (wlen <= 0) {
+            return false;
+        }
+        std::wstring wpath((size_t) wlen, L'\0');
+        if (MultiByteToWideChar(CP_UTF8, 0, fname_utf8.c_str(), -1, wpath.data(), wlen) <= 0) {
+            return false;
+        }
+
+        HANDLE h = CreateFileW(
+            wpath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            LLAMA_LOG_WARN("%s: CreateFileW(FILE_FLAG_NO_BUFFERING) failed for '%s': %s; falling back to buffered IO\n",
+                    __func__, fname_utf8.c_str(), GetErrorMessageWin32(GetLastError()).c_str());
+            return false;
+        }
+
+        size_t align = 4096;
+        FILE_STORAGE_INFO sinfo{};
+        if (GetFileInformationByHandleEx(h, FileStorageInfo, &sinfo, sizeof(sinfo))) {
+            if (sinfo.PhysicalBytesPerSectorForPerformance > align) {
+                align = sinfo.PhysicalBytesPerSectorForPerformance;
+            }
+            if (sinfo.LogicalBytesPerSector > align) {
+                align = sinfo.LogicalBytesPerSector;
+            }
+        }
+        // round align up to power of two if needed
+        size_t pow2 = 4096;
+        while (pow2 < align) {
+            pow2 <<= 1;
+        }
+        align = pow2;
+
+        const size_t cap = ((size_t) LLAMA_DIRECT_IO_BUFFER_SIZE + align - 1) & ~(align - 1);
+        void * stage = VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (stage == nullptr) {
+            CloseHandle(h);
+            return false;
+        }
+
+        h_unbuffered = h;
+        unbuf_stage  = stage;
+        unbuf_cap    = cap;
+        unbuf_align  = align;
+        LLAMA_LOG_INFO("%s: opened unbuffered reader for '%s' (align=%zu, stage=%.1f MiB)\n",
+                __func__, fname_utf8.c_str(), unbuf_align, unbuf_cap / (1024.0 * 1024.0));
+        return true;
+    }
+
+    void read_at_unbuffered(size_t offset, void * ptr, size_t len) {
+        if (len == 0) {
+            return;
+        }
+        if (offset + len > size) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        if (!ensure_unbuffered()) {
+            seek(offset, SEEK_SET);
+            read_raw(ptr, len);
+            return;
+        }
+
+        const size_t align        = unbuf_align;
+        const size_t aligned_off  = offset & ~(align - 1);
+        const size_t head_skip    = offset - aligned_off;
+        const size_t total_span   = head_skip + len;
+        const size_t aligned_span = (total_span + align - 1) & ~(align - 1);
+
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG) aligned_off;
+        if (!SetFilePointerEx(h_unbuffered, li, nullptr, FILE_BEGIN)) {
+            throw std::runtime_error(format("unbuffered seek error: %s", GetErrorMessageWin32(GetLastError()).c_str()));
+        }
+
+        size_t file_done = 0;
+        size_t copied    = 0;
+        size_t skip      = head_skip;
+        while (copied < len) {
+            const size_t rem_aligned = aligned_span - file_done;
+            const size_t want        = std::min<size_t>(unbuf_cap, rem_aligned);
+            DWORD got = 0;
+            if (!ReadFile(h_unbuffered, unbuf_stage, (DWORD) want, &got, nullptr)) {
+                throw std::runtime_error(format("unbuffered read error: %s", GetErrorMessageWin32(GetLastError()).c_str()));
+            }
+            if (got == 0) {
+                throw std::runtime_error("unexpectedly reached end of file during unbuffered read");
+            }
+            if ((size_t) got <= skip) {
+                throw std::runtime_error("unexpectedly short unbuffered read before payload");
+            }
+            const size_t avail      = (size_t) got - skip;
+            const size_t to_copy    = std::min(avail, len - copied);
+            std::memcpy(reinterpret_cast<char *>(ptr) + copied,
+                        reinterpret_cast<const char *>(unbuf_stage) + skip,
+                        to_copy);
+            copied    += to_copy;
+            file_done += (size_t) got;
+            skip       = 0;
+        }
+    }
+
     ~impl() {
+        release_unbuffered();
         if (fp && owns_fp) {
             std::fclose(fp);
         }
@@ -387,6 +525,13 @@ struct llama_file::impl {
         return fd != -1 && alignment > 1;
     }
 
+    void read_at_unbuffered(size_t offset, void * ptr, size_t len) {
+        seek(offset, SEEK_SET);
+        read_raw(ptr, len);
+    }
+
+    void release_unbuffered() {}
+
     ~impl() {
         if (fd != -1) {
             close(fd);
@@ -444,6 +589,8 @@ void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw(ptr, 
 #else
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
 #endif
+void llama_file::read_at_unbuffered(size_t offset, void * ptr, size_t len) { pimpl->read_at_unbuffered(offset, ptr, len); }
+void llama_file::release_unbuffered() { pimpl->release_unbuffered(); }
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 

@@ -1124,7 +1124,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
     mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
 
-    mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
+    if (inp_attn->self_kq_mask && inp_attn->self_kq_mask->buffer) {
+        mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
+    }
 
     if (inp_attn->self_k_rot) {
         mctx->get_attn()->set_input_k_rot(inp_attn->self_k_rot);
@@ -1175,7 +1177,9 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
 
-    mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
+    if (inp_attn->self_kq_mask && inp_attn->self_kq_mask->buffer) {
+        mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
+    }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -2453,6 +2457,25 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         return nullptr;
     }
 
+    // the experts of a resident layer stay in VRAM for good: the slot of an expert is the expert itself,
+    // so they are read from the cache without a host lookup and without any PCIe traffic
+    if (moe_cache->is_resident(il)) {
+        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+            if (w != nullptr && moe_cache->get_experts(w) == nullptr) {
+                return nullptr;
+            }
+        }
+        ggml_tensor * ids = selected_experts;
+        if (!ggml_is_contiguous(ids)) {
+            ids = ggml_cont(ctx0, ids);
+        }
+        ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+        ggml_tensor * slots = ggml_reshape_2d(ctx0, ids, selected_experts->ne[0], selected_experts->ne[1]);
+        ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+        cb(slots, "ffn_moe_slots_resident", il);
+        return slots;
+    }
+
     // GPU-side lookup: no host slot map, so no split and no copy callback for this layer
     if (moe_cache->fetch_enabled(il, selected_experts->ne[1])) {
         for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
@@ -2472,6 +2495,19 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
         cb(slots, "ffn_moe_fetch", il);
         return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
+    }
+
+    // fork: LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK (default 8) bounds the batch that the dynamic cache can
+    // serve. the cache has a fixed number of slots; a large batch selects far more experts than there
+    // are slots, so the slot map cannot describe it and the compute would read the experts of other
+    // slots. above that many tokens the layer reads the streamed expert tensors instead, which are
+    // prefetched layer by layer from the pinned host memory.
+    static const int64_t slotmap_max_tok = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK");
+        return env ? (int64_t) atoll(env) : (int64_t) 8;
+    }();
+    if (selected_experts->ne[1] > slotmap_max_tok) {
+        return nullptr;
     }
 
     ggml_tensor * slot_map = moe_cache->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0]);

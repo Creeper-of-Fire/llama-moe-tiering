@@ -579,6 +579,44 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc);
 }
 
+// fork: free the buffers of the last reservation but keep the allocator alive, so that the next
+// reservation can allocate buffers of a different (also a smaller) size. two buffer ids can share one
+// buffer when they share a buffer type, so a buffer is only freed once.
+void ggml_gallocr_release_buffers(ggml_gallocr_t galloc) {
+    if (galloc == NULL || galloc->buffers == NULL) {
+        return;
+    }
+
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buffers[i] == NULL) {
+            continue;
+        }
+        bool shared = false;
+        for (int j = 0; j < i; j++) {
+            if (galloc->buffers[j] == galloc->buffers[i]) {
+                shared = true;
+                break;
+            }
+        }
+        if (!shared) {
+            ggml_vbuffer_free(galloc->buffers[i]);
+        }
+    }
+
+    // null them only after every distinct buffer was freed, otherwise the shared ones are freed twice
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        galloc->buffers[i] = NULL;
+    }
+
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
+    }
+
+    // the recorded layout belongs to the freed buffers: force the next reservation to redo it
+    galloc->n_nodes = -1;
+    galloc->n_leafs = -1;
+}
+
 typedef struct ggml_gallocr * ggml_gallocr_t;
 
 static struct hash_node * ggml_gallocr_hash_get(ggml_gallocr_t galloc, struct ggml_tensor * t) {

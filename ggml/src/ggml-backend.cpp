@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -912,6 +913,16 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #define GGML_SCHED_MAX_COPIES 4
 #endif
 
+// fork: number of "split done" events kept for the streaming of the host weights
+// the upload of a split reuses the buffer of the split that was computed 2 splits ago
+#define GGML_SCHED_COPY_DONE_EVENTS 4
+// fork: one event per split, in a ring. the ring must be larger than the number of splits between two
+// uses of the same destination buffer, so that the event of the last use is still in the ring
+#define GGML_SCHED_COPY_SPLIT_EVENTS 256
+// fork: a ring of events for the uploads. every host weight copy gets its own event, so that the
+// event of an upload is never overwritten before the compute of the split has waited for it
+#define GGML_SCHED_UPLOAD_EVENTS 8
+
 struct ggml_backend_sched_split {
     int backend_id;
     int i_start;
@@ -969,6 +980,46 @@ struct ggml_backend_sched {
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
+    // fork: streaming of the host weights on a second stream (FSDP/ZeRO-3 style)
+    // the host weights of a split are uploaded on `copy_upload_backend` while the compute of the
+    // previous split is still running on the compute backend
+    ggml_backend_t       copy_upload_backend;
+    ggml_backend_event_t copy_upload_event;              // recorded on the upload stream after an upload
+    ggml_backend_event_t copy_upload_events[GGML_SCHED_UPLOAD_EVENTS]; // ring of upload events
+    int                  copy_upload_event_idx;          // next free slot of the ring of upload events
+    ggml_backend_event_t copy_done_events[GGML_SCHED_COPY_DONE_EVENTS]; // recorded on the compute stream after a split
+    int                  copy_split_id;                   // index of the split that is currently being copied
+    ggml_backend_event_t copy_graph_done_event;           // recorded on the compute stream after every split of a graph
+    bool                 copy_graph_pending;              // true until the first host weight copy of the current graph
+    // fork: the destination buffers of the host weight copies are reused by the splits that follow, and
+    // the address of a buffer is only known once it has been allocated. the upload of a split must wait
+    // for the compute of the split that used the same buffer last, so the last use of every address is
+    // tracked here together with the event of the split that used it.
+    // the map is only updated when a split is finished: a buffer that is used twice in the same split
+    // must still see the event of the split before, otherwise the upload would not be ordered at all.
+    std::unordered_map<void *, int64_t> copy_dst_last_use;
+    std::vector<void *> copy_split_dst;                  // destinations that were copied in the current split
+    ggml_backend_event_t copy_split_events[GGML_SCHED_COPY_SPLIT_EVENTS]; // one event per split, in a ring
+    int64_t             copy_split_seq;                   // monotonically increasing counter of the computed splits
+    // fork: dedicated staging buffer for the destinations of the host weight copies.
+    // the destinations must not share memory with the temporaries of the compute: the allocator carves the
+    // temporaries out of the blocks that it frees, so a block that held a host weight copy can be given to
+    // a temporary of a later split. the upload of that split then writes into the address that the compute
+    // of the split before is still reading, which corrupts the weights.
+    // the staging buffer is a dedicated device buffer with a ring of slots: the copies of split i use the
+    // slot i % n_slots, so that the upload of a split can be in flight while the compute of the previous
+    // splits is still running (FSDP/ZeRO-3 style double buffering).
+    ggml_backend_buffer_t copy_stage_buf;    // the staging buffer (device memory)
+    size_t                copy_stage_size;   // size of the staging buffer in bytes
+    size_t                copy_stage_slot;   // size of one slot in bytes
+    int                   copy_stage_slots;  // number of slots of the ring
+    // the slot of the staging buffer is the unit of reuse: the copies of the splits i and i+n_slots use
+    // the same slot, so the upload of a split must wait for the compute of the split that used the slot
+    // last. the map holds the sequence number of that split (-1 if the slot was never used).
+    std::vector<int64_t>  copy_slot_last_use;
+    std::unordered_map<void *, void *> copy_stage_last_addr;
+    bool                  copy_stage_slot_used; // the current split uses the slot of the staging buffer
+
     char * context_buffer;
     size_t context_buffer_size;
 
@@ -987,6 +1038,55 @@ struct ggml_backend_sched {
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
 #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
 #define tensor_copy(tensor, backend_id, copy_id) tensor_id_copy(hash_id(tensor), backend_id, copy_id)
+
+static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t);
+static void ggml_backend_sched_stage_host_weights(ggml_backend_sched_t sched);
+
+// fork: number of previous splits whose host weight copies are kept alive by the allocator. this is the
+// reuse distance of the destination buffers of the host weight copies: the upload of a split must not
+// write into a buffer that the compute of a previous split is still reading. with a distance of 2 the
+// upload of a split never touches a buffer of the split before, so the upload and the compute can run
+// at the same time (double buffering, FSDP/ZeRO-3 style).
+static int ggml_backend_sched_copy_keep_splits() {
+    static const int n = getenv("GGML_SCHED_KEEP_SPLITS") ? atoi(getenv("GGML_SCHED_KEEP_SPLITS")) : 2;
+    return n < 1 ? 1 : n;
+}
+
+// fork: the host weight copies that must be kept alive while the copies of split i are allocated.
+// the copies of the previous `GGML_SCHED_KEEP_SPLITS` splits (that use the same backend) are kept alive, so
+// that the allocator has to use a different destination buffer for each of them. without this the upload of
+// split i (which runs on a second stream) could overwrite a buffer that the compute of a previous split is
+// still reading.
+// this function is the SINGLE source of truth: it is used to compute the budget of the graph node array
+// (n_stream_dep_nodes) and to emit the dependency nodes. if the two ever disagree, the node array is
+// overrun and the heap is corrupted, so they must not be computed separately.
+static void ggml_backend_sched_copy_keep_list(
+        ggml_backend_sched_t sched,
+        int i,
+        std::vector<struct ggml_tensor *> & keep) {
+    const int n_keep = ggml_backend_sched_copy_keep_splits();
+    for (int p = 1; p <= n_keep && i - p >= 0; p++) {
+        struct ggml_backend_sched_split * prev = &sched->splits[i-p];
+        if (prev->backend_id != sched->splits[i].backend_id) {
+            continue;
+        }
+        for (int j = 0; j < prev->n_inputs; j++) {
+            struct ggml_tensor * input = prev->inputs[j];
+            if (!ggml_backend_sched_is_host_weight(input)) {
+                continue;
+            }
+            const size_t input_id = hash_id(input);
+            // only the copy that is actually used by the graph is a real node, keeping the others alive
+            // would allocate additional (huge) weight buffers in VRAM for nothing
+            struct ggml_tensor * input_cpy = tensor_id_copy(input_id, prev->backend_id, sched->cur_copy);
+            if (input_cpy == NULL) {
+                // no copy was created for this input (it is used directly by the backend)
+                continue;
+            }
+            keep.push_back(input_cpy);
+        }
+    }
+}
 
 static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split * split) {
     int new_cap = GGML_SCHED_MAX_SPLIT_INPUTS;
@@ -1631,7 +1731,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; i++) {
         total_inputs += sched->splits[i].n_inputs;
     }
-    int graph_size = std::max(graph->n_nodes, graph->n_leafs) + total_inputs * 2 * sched->n_copies + n_dep_nodes;
+
+    // fork: dependency nodes that keep the host weight copies of the previous split alive until the copies of
+    // the current split have been allocated. This makes the copies of two consecutive splits use different
+    // buffers, so that the upload of the current split (on a second stream) never overwrites the buffer that
+    // the compute of the previous split is still reading.
+    int n_stream_dep_nodes = 0;
+    if (sched->copy_upload_backend != NULL) {
+        std::vector<struct ggml_tensor *> keep;
+        for (int i = 1; i < sched->n_splits; i++) {
+            keep.clear();
+            ggml_backend_sched_copy_keep_list(sched, i, keep);
+            if (!keep.empty()) {
+                n_stream_dep_nodes += (int) ((keep.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC);
+            }
+        }
+    }
+
+    int graph_size = std::max(graph->n_nodes, graph->n_leafs) + total_inputs * 2 * sched->n_copies + n_dep_nodes + n_stream_dep_nodes;
 
     // remember the actual graph_size for performing reallocation checks later [GGML_SCHED_DEBUG_REALLOC]
     sched->debug_prev_graph_size = sched->debug_graph_size;
@@ -1650,6 +1767,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     struct ggml_cgraph * graph_copy = &sched->graph;
 
     int n_dep_nodes_added = 0;
+    int n_stream_dep_nodes_added = 0;
 
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
@@ -1671,6 +1789,35 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // add a dependency to the input copy so that it is allocated at the start of the split
             sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
             graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
+        }
+
+        // fork: keep the host weight copies of the previous splits alive until the copies of this split
+        // have been allocated (see n_stream_dep_nodes above). the number of splits that are kept alive
+        // is the reuse distance of the destination buffers: the upload of a split writes into a buffer
+        // that the compute of a previous split may still be reading. if the buffers of the split before
+        // are alive, the allocator has to use a different buffer, and the upload of this split does not
+        // have to wait for the compute of the split before at all.
+        if (sched->copy_upload_backend != NULL && i > 0) {
+            std::vector<struct ggml_tensor *> keep;
+            ggml_backend_sched_copy_keep_list(sched, i, keep);
+            if (!keep.empty()) {
+                for (size_t k = 0; k < keep.size(); k += GGML_MAX_SRC) {
+                    struct ggml_tensor * dep = ggml_view_tensor(sched->ctx, keep[k]);
+                    for (size_t s = 0; s < GGML_MAX_SRC && k + s < keep.size(); s++) {
+                        dep->src[s] = keep[k + s];
+                    }
+                    // GGML_ASSERT and not assert: in a release build assert is compiled out and the node
+                    // array would silently be overrun (heap corruption) instead of failing loudly
+                    GGML_ASSERT(graph_copy->size > graph_copy->n_nodes);
+                    sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
+                    graph_copy->nodes[graph_copy->n_nodes++] = dep;
+                    n_stream_dep_nodes_added++;
+                }
+                static const bool dep_log = getenv("GGML_SCHED_LOG_COPIES") != nullptr;
+                if (dep_log) {
+                    fprintf(stderr, "sched-dep: split %d keeps %zu tensors of %d previous splits\n", i, keep.size(), ggml_backend_sched_copy_keep_splits());
+                }
+            }
         }
 
         for (int j = split->i_start; j < split->i_end; j++) {
@@ -1702,6 +1849,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // a mismatch means a backend added a dep with an `until` tensor that is not a node of the optimized graph
     GGML_ASSERT(n_dep_nodes_added == n_dep_nodes);
+    // fork: the same check for the dependency nodes that keep the host weight copies alive. if this ever
+    // fails the node array was overrun and the heap is corrupted
+    GGML_ASSERT(n_stream_dep_nodes_added == n_stream_dep_nodes);
 
     if (sched->n_copies > 1) {
         // add input copies as leafs so that they are allocated first
@@ -1745,6 +1895,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
     }
+
+    // fork: the destinations of the host weight copies go into the dedicated staging buffer, so that the
+    // allocator can not give their memory to a temporary of the compute (which would corrupt the weights
+    // when the upload of a later split writes into the same address)
+    ggml_backend_sched_stage_host_weights(sched);
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
@@ -1788,6 +1943,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         for (int i = 0; i < sched->n_backends; i++) {
             ggml_backend_synchronize(sched->backends[i]);
         }
+        // fork: the upload stream may still be writing into the buffers that are about to be recycled
+        if (sched->copy_upload_backend != NULL) {
+            ggml_backend_synchronize(sched->copy_upload_backend);
+        }
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
@@ -1808,19 +1967,309 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// fork: registry of the live staging buffers. the graph cache creates a scheduler per cached graph, so
+// several schedulers stage their copies at the same time. if two of them get the same address the
+// copies of one overwrite the copies of the other: the weights that are read then are the wrong ones.
+struct ggml_stage_region {
+    void * owner;   // the scheduler that owns the region
+    size_t size;
+};
+static std::map<void *, ggml_stage_region> g_stage_regions;
+
+// fork: put the destinations of the host weight copies into a dedicated staging buffer.
+//
+// The destinations of the host weight copies must not share memory with the temporaries of the compute:
+// the allocator carves the temporaries out of the blocks that it frees, so a block that held a host
+// weight copy can be given to a temporary of a later split. the upload of that split then writes into the
+// address that the compute of the split before is still reading, which corrupts the weights.
+//
+// The staging buffer is a dedicated device buffer with a ring of slots. The copies of split i use the slot
+// i % n_slots, so that the upload of a split can be in flight while the compute of the previous splits is
+// still running (FSDP/ZeRO-3 style double buffering). The upload waits for the compute of the split that
+// used the same slot last: the address of a slot is only ever used by a host weight copy, so the map of the
+// last use (copy_dst_last_use) is exact for these addresses.
+//
+// The tensor is given a data pointer and a buffer of its own, so the allocator does not touch it at all
+// (ggml_gallocr_is_allocated() is true for a tensor with data != NULL): the destination is never given to
+// a temporary of the compute and the compute buffer does not have to hold it.
+static void ggml_backend_sched_stage_host_weights(ggml_backend_sched_t sched) {
+    if (sched->copy_upload_backend == NULL) {
+        // the streaming path is not used: the copies are done synchronously, there is no race
+        return;
+    }
+
+    // fork: GGML_SCHED_STAGE_OFF=1 disables the staging buffer completely, so that the destinations of
+    // the host weight copies are allocated by the graph allocator as they were upstream. it tells
+    // whether the staging is needed at all for correctness.
+    static const bool stage_off = getenv("GGML_SCHED_STAGE_OFF") != nullptr;
+    if (stage_off) {
+        return;
+    }
+
+    static const int n_slots_env = getenv("GGML_SCHED_STAGE_SLOTS") ? atoi(getenv("GGML_SCHED_STAGE_SLOTS")) : 3;
+    const int n_slots = n_slots_env < 1 ? 1 : n_slots_env;
+
+    struct stage_copy {
+        struct ggml_tensor * dst;
+        const char * name;
+        size_t nbytes;
+        size_t alloc_bytes;
+        size_t align;
+    };
+
+    std::vector<struct stage_copy> copies;    // the host weight copies of all splits, in order
+    std::vector<int>              copy_split; // the split of every copy
+    std::vector<size_t>           slot_used;  // the bytes used by the copies of every split
+    size_t slot_size = 0;
+    size_t max_align = 128;
+    int    backend_id = -1;
+    ggml_backend_buffer_type_t buft = NULL;
+
+    slot_used.resize(sched->n_splits, 0);
+
+    for (int i = 0; i < sched->n_splits; i++) {
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+        for (int j = 0; j < split->n_inputs; j++) {
+            struct ggml_tensor * input = split->inputs[j];
+            if (!ggml_backend_sched_is_host_weight(input)) {
+                continue;
+            }
+            struct ggml_tensor * input_cpy = tensor_id_copy(hash_id(input), split->backend_id, sched->cur_copy);
+            if (input_cpy == NULL) {
+                // no copy was created for this input (it is used directly by the backend)
+                continue;
+            }
+            ggml_backend_buffer_type_t copy_buft = ggml_backend_get_default_buffer_type(sched->backends[split->backend_id]);
+            if (ggml_backend_buft_is_host(copy_buft)) {
+                // the copy goes to the host, it is not streamed
+                continue;
+            }
+            if (backend_id == -1) {
+                backend_id = split->backend_id;
+                buft = copy_buft;
+            } else if (split->backend_id != backend_id) {
+                GGML_LOG_ERROR("%s: the host weight copies go to more than one backend, staging is disabled\n", __func__);
+                return;
+            }
+            const size_t align       = std::max<size_t>(128, ggml_backend_buft_get_alignment(copy_buft));
+            const size_t nbytes      = ggml_nbytes(input);
+            const size_t alloc_bytes = std::max(nbytes, ggml_backend_buft_get_alloc_size(copy_buft, input_cpy));
+            max_align = std::max(max_align, align);
+            struct stage_copy c = { input_cpy, input->name, nbytes, alloc_bytes, align };
+            copies.push_back(c);
+            copy_split.push_back(i);
+            slot_used[i] = GGML_PAD(slot_used[i], align) + alloc_bytes;
+        }
+        slot_used[i] = GGML_PAD(slot_used[i], max_align);
+        slot_size = std::max(slot_size, slot_used[i]);
+    }
+
+    if (slot_size == 0) {
+        return;
+    }
+
+    // the layout of the slots must not change between the graphs, otherwise the addresses of the copies
+    // change and the map of the last use becomes useless. the slot size only grows.
+    slot_size = std::max(slot_size, sched->copy_stage_slot);
+
+    // fork: GGML_SCHED_STAGE_FLOOR_MIB forces the size of one slot from the very first allocation. the
+    // staging buffer must reach its final size in a single allocation: freeing a small one and asking
+    // for a big one lets the cuda allocator hand out a virtual address range that the compute buffer of
+    // the scheduler gets as well, and the uploads then overwrite the temporaries of the compute.
+    static const size_t floor_bytes = []() {
+        const char * env = getenv("GGML_SCHED_STAGE_FLOOR_MIB");
+        return env ? (size_t) atoll(env) * 1024 * 1024 : (size_t) 0;
+    }();
+    slot_size = std::max(slot_size, floor_bytes);
+
+    // fork: GGML_SCHED_STAGE_PAD_MIB inflates the staging buffer without changing the slot layout: the
+    // extra bytes are allocated after the last slot and are never used. it tells a defect of the ring
+    // (the addresses, the reuse) apart from a defect of the total footprint of the staging buffer (an
+    // overlap with the kv cache or with the compute buffer of the scheduler).
+    static const size_t pad_bytes = []() {
+        const char * env = getenv("GGML_SCHED_STAGE_PAD_MIB");
+        return env ? (size_t) atoll(env) * 1024 * 1024 : (size_t) 0;
+    }();
+
+    const size_t needed = slot_size * n_slots + pad_bytes;
+    if (sched->copy_stage_buf == NULL || sched->copy_stage_size < needed) {
+        if (sched->copy_stage_buf != NULL) {
+            // fork: the region of the old buffer must be unregistered before the buffer is freed,
+            // otherwise the freed address is still reported as an overlap with the new buffer
+            g_stage_regions.erase(ggml_backend_buffer_get_base(sched->copy_stage_buf));
+            // fork: the addresses of the copies change with the buffer. a CUDA graph that was captured
+            // with the old addresses keeps reading from the old buffer, which is freed here.
+            fprintf(stderr, "stage-buf-realloc: %p -> %p (%.2f MiB)\n",
+                    (void *) ggml_backend_buffer_get_base(sched->copy_stage_buf), NULL,
+                    sched->copy_stage_size/1024.0/1024.0);
+            ggml_backend_buffer_free(sched->copy_stage_buf);
+            sched->copy_stage_buf = NULL;
+            sched->copy_stage_size = 0;
+            // the addresses of the copies change, the map of the last use is stale
+            sched->copy_dst_last_use.clear();
+            sched->copy_stage_last_addr.clear();
+        }
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, needed);
+        if (buf == NULL) {
+            GGML_LOG_ERROR("%s: failed to allocate a staging buffer of %.2f MiB\n", __func__, needed/1024.0/1024.0);
+            sched->copy_stage_buf = NULL;
+            return;
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        sched->copy_stage_buf  = buf;
+        sched->copy_stage_size = needed;
+        sched->copy_slot_last_use.assign(n_slots, -1);
+
+        // fork: register the region and check that it does not overlap another one
+        {
+            void * base_new = ggml_backend_buffer_get_base(buf);
+            for (const auto & kv : g_stage_regions) {
+                const char * other = (const char *) kv.first;
+                const char * mine = (const char *) base_new;
+                if (mine < other + kv.second.size && other < mine + needed) {
+                    GGML_LOG_ERROR("%s: the staging buffer of %p at %p (%.2f MiB) overlaps the one of %p at %p (%.2f MiB)\n",
+                            __func__, (void *) sched, base_new, needed/1024.0/1024.0,
+                            kv.second.owner, kv.first, kv.second.size/1024.0/1024.0);
+                }
+            }
+            g_stage_regions[base_new] = { (void *) sched, needed };
+        }
+        GGML_LOG_INFO("%s: staging buffer of %.2f MiB, %d slots of %.2f MiB (sched %p at %p)\n", __func__,
+                needed/1024.0/1024.0, n_slots, slot_size/1024.0/1024.0, (void *) sched,
+                ggml_backend_buffer_get_base(buf));
+    }
+
+    sched->copy_stage_slot  = slot_size;
+    sched->copy_stage_slots = n_slots;
+
+    // assign the destinations of the copies to the slots of the ring
+    char * const base = (char *) ggml_backend_buffer_get_base(sched->copy_stage_buf);
+    // fork: GGML_SCHED_STAGE_FLAT=1 puts every copy at the start of the staging buffer while keeping the
+    // slot count (and therefore the reuse barrier) unchanged. it tells a defect of the slot addresses
+    // apart from a defect of the reuse barrier.
+    static const bool stage_flat = getenv("GGML_SCHED_STAGE_FLAT") != nullptr;
+    std::vector<size_t> off(sched->n_splits, 0);
+    for (int i = 0; i < sched->n_splits; i++) {
+        off[i] = stage_flat ? 0 : (size_t)(i % n_slots) * slot_size;
+    }
+    for (size_t k = 0; k < copies.size(); k++) {
+        const int i = copy_split[k];
+        struct ggml_tensor * dst = copies[k].dst;
+        dst->buffer = sched->copy_stage_buf;
+        dst->data   = base + off[i];
+        off[i] = GGML_PAD(off[i], copies[k].align) + GGML_PAD(copies[k].alloc_bytes, copies[k].align);
+    }
+
+    // fork: the address of a staged copy must not change from one compute to the next: a CUDA graph
+    // that was captured with an older address keeps reading from the old one. the check is always on
+    // (one map lookup per copy), it is the only way to see this class of defect.
+    {
+        auto & last_addr = sched->copy_stage_last_addr;
+        int64_t n_changed = 0;
+        for (size_t k = 0; k < copies.size(); k++) {
+            void * p = (void *) copies[k].dst;
+            void * a = copies[k].dst->data;
+            auto it = last_addr.find(p);
+            if (it != last_addr.end() && it->second != a) {
+                n_changed++;
+                if (n_changed <= 20) {
+                    fprintf(stderr, "stage-addr-changed: %-40s %p -> %p (base %p)\n",
+                            copies[k].name, it->second, a, (void *) base);
+                }
+            }
+            last_addr[p] = a;
+        }
+        if (n_changed > 0) {
+            fprintf(stderr, "stage-addr-changed: %lld copies changed their address (base %p)\n",
+                    (long long) n_changed, (void *) base);
+        }
+    }
+
+    // fork: report the copies whose destination address changed since the last graph
+    {
+        static std::map<void *, void *> prev_addr;
+        static int addr_log_left = getenv("GGML_SCHED_LOG_ADDR") ? atoi(getenv("GGML_SCHED_LOG_ADDR")) : 0;
+        for (size_t k = 0; k < copies.size(); k++) {
+            void * p = (void *) copies[k].dst;
+            void * a = copies[k].dst->data;
+            auto it = prev_addr.find(p);
+            if (it != prev_addr.end() && it->second != a) {
+                if (addr_log_left > 0) {
+                    addr_log_left--;
+                    fprintf(stderr, "sched-addr: %-40s %p -> %p\n", copies[k].name, it->second, a);
+                }
+            }
+            prev_addr[p] = a;
+        }
+    }
+
+    static const bool stage_log = getenv("GGML_SCHED_LOG_STAGE") != nullptr;
+    {
+        static int64_t stage_graph = 0;
+        stage_graph++;
+        static int64_t stage_cb_count = 0;
+        int64_t cb_now = stage_cb_count;
+        GGML_LOG_INFO("%s: staging graph %lld: %d splits, %zu host weight copies, %lld callbacks so far, slot %.2f MiB x %d (sched %p)\n",
+                __func__, (long long) stage_graph, sched->n_splits, copies.size(), (long long) cb_now,
+                slot_size/1024.0/1024.0, n_slots, (void *) sched);
+    }
+    static int stage_cb_total = 0;
+    stage_cb_total++;
+    if (sched->copy_split_id == 0) {
+        GGML_LOG_INFO("%s: callback count total %d (split %d of graph)\n", __func__, stage_cb_total, sched->copy_split_id);
+    }
+    if (stage_log) {
+        // fork: report which splits read a staged destination. a destination that is read by a split
+        // other than the one that owns it is not protected by the slot reuse: the slot may be
+        // overwritten while that split is still computing.
+        for (int i = 0; i < sched->n_splits; i++) {
+            struct ggml_backend_sched_split * split = &sched->splits[i];
+            for (int k = 0; k < split->graph.n_nodes; k++) {
+                struct ggml_tensor * node = split->graph.nodes[k];
+                for (int s = 0; s < GGML_MAX_SRC; s++) {
+                    if (node->src[s] == NULL) {
+                        continue;
+                    }
+                    for (size_t c = 0; c < copies.size(); c++) {
+                        if (copies[c].dst == node->src[s]) {
+                            fprintf(stderr, "sched-use: split %d node %-30s reads %-40s owner split %d slot %d addr %p\n",
+                                    i, node->name, copies[c].name, copy_split[c],
+                                    copy_split[c] % n_slots, (void *) copies[c].dst->data);
+                        }
+                    }
+                }
+            }
+        }
+        size_t total = 0;
+        for (size_t k = 0; k < copies.size(); k++) {
+            total += copies[k].nbytes;
+            fprintf(stderr, "sched-stage: split %d slot %d %-48s %.2f MiB -> %p\n", copy_split[k],
+                    copy_split[k] % n_slots, copies[k].name, copies[k].nbytes/1024.0/1024.0,
+                    (void *) copies[k].dst->data);
+        }
+        fprintf(stderr, "sched-stage: %zu copies, %.2f MiB, slot %.2f MiB, buffer %.2f MiB\n",
+                copies.size(), total/1024.0/1024.0, slot_size/1024.0/1024.0, sched->copy_stage_size/1024.0/1024.0);
+    }
+}
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+    // fork: fine grained profiling of the host weight copy path
+    static bool hw_prof = getenv("GGML_SCHED_HW_PROF") != nullptr;
+    static double hw_evt = 0, hw_cb = 0, hw_rest = 0;
+    static int64_t hw_n = 0;
+    const int64_t hw_t0 = hw_prof ? ggml_time_us() : 0;
     {
         // fork: GGML_SCHED_LOG_COPIES=N logs the first N input copies of the splits (name, size, kind)
         static int log_left = getenv("GGML_SCHED_LOG_COPIES") ? atoi(getenv("GGML_SCHED_LOG_COPIES")) : 0;
         if (log_left > 0) {
             log_left--;
-            fprintf(stderr, "sched-copy: %s %s %zu B flags %d from %s (host %d) to %s, op %s\n", input->name, ggml_type_name(input->type), ggml_nbytes(input),
+            fprintf(stderr, "sched-copy: [%d] %s %s %zu B flags %d from %s (host %d) to %s, op %s dst %p\n", sched->copy_split_id, input->name, ggml_type_name(input->type), ggml_nbytes(input),
                     input->flags, input_backend ? ggml_backend_name(input_backend) : "-", input->buffer ? (int) ggml_backend_buffer_is_host(input->buffer) : -1,
-                    ggml_backend_name(split_backend), ggml_op_name(input->op));
+                    ggml_backend_name(split_backend), ggml_op_name(input->op), (void *) input_cpy->data);
         }
     }
 
@@ -1849,15 +2298,147 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     // wait for the split backend to finish using the input before overwriting it
+    const int64_t hw_t1 = hw_prof ? ggml_time_us() : 0;
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
     } else {
         ggml_backend_synchronize(split_backend);
     }
+    const int64_t hw_t2 = hw_prof ? ggml_time_us() : 0;
 
-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
-        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input)) {
+        // fork: the callback may stage the copy of the host weight on a second stream, so that the upload
+        // overlaps with the compute of the previous split
+        ggml_backend_sched_copy_ctx ctx;
+        ctx.upload_backend = sched->copy_upload_backend;
+        // fork: GGML_SCHED_UPLOAD_INLINE=1 issues the upload of the host weights on the compute stream
+        // instead of the upload stream. the ordering of the copies is then guaranteed by the stream
+        // itself, which is a diagnostic: it tells a missing event apart from a wrong destination.
+        static const bool upload_inline = getenv("GGML_SCHED_UPLOAD_INLINE") != nullptr;
+        if (upload_inline) {
+            ctx.upload_backend = NULL;
+        }
+        ctx.reuse_event    = NULL;
+        ctx.upload_event   = NULL;
+        ctx.staged_event   = NULL;
+        ctx.copy_split_id  = sched->copy_split_id;
+        // fork: GGML_SCHED_COPY_REUSE_OFFSET=N: how many splits ago the destination buffer of a copy may
+        // have been used. the upload must not overwrite a buffer that the compute of that split is still
+        // reading. the default (-1) uses the event of the split that used the same destination address
+        // last, which is the exact protection that is needed.
+        static const int reuse_offset = getenv("GGML_SCHED_COPY_REUSE_OFFSET") ? atoi(getenv("GGML_SCHED_COPY_REUSE_OFFSET")) : -1;
+        if (sched->copy_upload_backend != NULL) {
+            // every host weight copy gets its own event: the event of an upload must not be overwritten
+            // before the compute of the split has waited for it
+            ctx.upload_event = sched->copy_upload_events[sched->copy_upload_event_idx % GGML_SCHED_UPLOAD_EVENTS];
+            sched->copy_upload_event_idx++;
+            if (reuse_offset >= 0) {
+                if (sched->copy_split_id >= reuse_offset) {
+                    ctx.reuse_event = sched->copy_done_events[(sched->copy_split_id - reuse_offset) % GGML_SCHED_COPY_DONE_EVENTS];
+                }
+            } else if (input_cpy->buffer == sched->copy_stage_buf && sched->copy_stage_slots > 0) {
+                // fork: the destination is a slot of the staging buffer. the slot is used by the splits
+                // that have the same index modulo the number of slots, so the upload must wait for the
+                // compute of the split that used the slot last. the slot is the unit of reuse (the
+                // offsets of the copies inside the slot are not the same in every split), so the wait
+                // must not be based on the address of the destination.
+                const int slot = sched->copy_split_id % sched->copy_stage_slots;
+                const int64_t last = sched->copy_slot_last_use[slot];
+                if (last >= 0) {
+                    if (last >= sched->copy_split_seq - GGML_SCHED_COPY_SPLIT_EVENTS) {
+                        ctx.reuse_event = sched->copy_split_events[last % GGML_SCHED_COPY_SPLIT_EVENTS];
+                    } else {
+                        // the event of the last use is not in the ring anymore, fall back to the event
+                        // of the most recent split, which is always a safe barrier
+                        ctx.reuse_event = sched->copy_graph_done_event;
+                    }
+                }
+                static const bool stage_wait_log = getenv("GGML_SCHED_LOG_STAGE") != nullptr;
+                if (stage_wait_log) {
+                    fprintf(stderr, "stage-wait: split %d slot %d last-seq %lld seq %lld event %p\n",
+                            sched->copy_split_id, slot, (long long) last, (long long) sched->copy_split_seq,
+                            (void *) ctx.reuse_event);
+                }
+                // the slot is used by this split
+                sched->copy_stage_slot_used = true;
+            } else {
+                // the destination buffers of the copies are reused by the splits that follow, and the
+                // address of a buffer is only known once it has been allocated. the upload must wait for
+                // the compute of the split that used this address last.
+                // the map holds the sequence number of the split that used the address last. the map is
+                // only updated when a split is finished, so that a buffer that is used twice in the same
+                // split still sees the event of the split before.
+                if (ggml_backend_get_device(split_backend) == ggml_backend_get_device(sched->copy_upload_backend)) {
+                    const auto it = sched->copy_dst_last_use.find((void *) input_cpy->data);
+                    if (it != sched->copy_dst_last_use.end()) {
+                        const int64_t seq = it->second;
+                        if (seq >= sched->copy_split_seq - GGML_SCHED_COPY_SPLIT_EVENTS) {
+                            ctx.reuse_event = sched->copy_split_events[seq % GGML_SCHED_COPY_SPLIT_EVENTS];
+                        } else {
+                            // the event of the last use is not in the ring anymore, fall back to the event
+                            // of the most recent split, which is always a safe barrier
+                            ctx.reuse_event = sched->copy_graph_done_event;
+                        }
+                    }
+                    sched->copy_split_dst.push_back((void *) input_cpy->data);
+                }
+            }
+            static int hw_log_left = getenv("GGML_SCHED_LOG_HW") ? atoi(getenv("GGML_SCHED_LOG_HW")) : 0;
+            if (hw_log_left > 0) {
+                hw_log_left--;
+                fprintf(stderr, "sched-hw: split %d waits for split %d, dst %p, %s\n", sched->copy_split_id, sched->copy_split_id - reuse_offset,
+                        (void *) input_cpy->data, input->name);
+            }
+        }
+        if (sched->copy_upload_backend != NULL && sched->copy_graph_pending) {
+            // the first host weight copy of this graph must wait for the compute of the previous graph to
+            // finish: the destination buffers of the copies are the same in every graph, and the compute of
+            // the previous graph may still be reading them. note that this can not be done at split 0, the
+            // first splits of a graph usually have no host weights at all.
+            sched->copy_graph_pending = false;
+            if (sched->copy_graph_done_event != NULL) {
+                ggml_backend_event_wait(sched->copy_upload_backend, sched->copy_graph_done_event);
+            }
+        }
+        // fork: the upload is issued on the upload stream, so the wait of the split backend above (which
+        // protects the destination buffer against the compute of the previous split) does not order the
+        // upload. the upload stream must observe the event of the split that used the same destination
+        // buffer last (ctx.reuse_event), otherwise it would overwrite a buffer that the compute of that
+        // split is still reading. the wait of the previous split (sched->events[...]) is NOT used here:
+        // it would serialize the upload completely with the compute.
+        // fork: GGML_SCHED_LOG_REUSE=1 logs the destination buffer of every host weight copy together with
+        // the split that used it the last time, to check the reuse distance
+        static int reuse_log_left = getenv("GGML_SCHED_LOG_REUSE") ? atoi(getenv("GGML_SCHED_LOG_REUSE")) : 0;
+        if (reuse_log_left > 0) {
+            reuse_log_left--;
+            int64_t last = -1;
+            const auto lit = sched->copy_dst_last_use.find((void *) input_cpy->data);
+            if (lit != sched->copy_dst_last_use.end()) {
+                last = lit->second;
+            }
+            fprintf(stderr, "sched-reuse: split %d seq %lld dst %p last-seq %lld distance %lld %s\n", sched->copy_split_id,
+                    (long long) sched->copy_split_seq, (void *) input_cpy->data, (long long) last,
+                    (long long) (last >= 0 ? sched->copy_split_seq - last : -1), input->name);
+        }
+        if (sched->callback_copy(split_backend, input, input_cpy, &split->graph, &ctx, sched->callback_copy_user_data)) {
+            if (ctx.staged_event != NULL) {
+                // the compute of this split must wait for the staged upload
+                ggml_backend_event_wait(split_backend, ctx.staged_event);
+            }
+            if (hw_prof) {
+                const int64_t hw_t3 = ggml_time_us();
+                hw_evt  += (hw_t2 - hw_t1)/1000.0;
+                hw_cb   += (hw_t3 - hw_t2)/1000.0;
+                hw_rest += (hw_t1 - hw_t0)/1000.0;
+                hw_n    += 1;
+                if (hw_n % 144 == 0) {
+                    fprintf(stderr, "sched-hw: n=%lld  pre=%.1f ms  event-wait=%.1f ms  callback=%.1f ms\n",
+                            (long long) hw_n, hw_rest, hw_evt, hw_cb);
+                    hw_evt = 0; hw_cb = 0; hw_rest = 0;
+                }
+        }
         return;
+    }
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
@@ -1886,6 +2467,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     const int64_t prof_t_start = prof ? ggml_time_us() : 0;
     int64_t prof_ta = 0;
 
+    // fork: the first host weight copy of this graph waits for the compute of the previous graph
+    sched->copy_graph_pending = true;
+
+    // fork: the destinations of the host weight copies have to be assigned for the graph that is
+    // computed now. the copy tensors are shared between the graphs (the graph of the prompt processing
+    // and the graph of the token generation), so the staging that was done when the graphs were built
+    // belongs to the graph that was built last. staging the graph again fixes the destinations.
+    ggml_backend_sched_stage_host_weights(sched);
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
@@ -1903,6 +2493,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (prof) { const int64_t t = ggml_time_us(); prof_t[3][split_backend_id] += (t - prof_ta)/1000.0; prof_ta = t; }
+        // fork: the copy callback needs to know which split is being copied
+        sched->copy_split_id = split_id;
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -1917,6 +2509,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
         if (prof) { const int64_t t = ggml_time_us(); prof_t[1][split_backend_id] += (t - prof_ta)/1000.0; prof_ta = t; }
+
+        // fork: report the address of the host weight that the split reads at compute time
+        {
+            static int addr_log_left = getenv("GGML_SCHED_LOG_ADDR") ? atoi(getenv("GGML_SCHED_LOG_ADDR")) : 0;
+            if (addr_log_left > 0 && split->graph.n_nodes > 0) {
+                const struct ggml_tensor * n0 = split->graph.nodes[0];
+                if (n0->src[0] && n0->op == GGML_OP_MUL_MAT_ID) {
+                    addr_log_left--;
+                    fprintf(stderr, "sched-compute: split %d/%d node %s src0 %s data %p buffer %p\n", split_id, sched->n_splits,
+                            n0->name, n0->src[0]->name, (void *) n0->src[0]->data, (void *) n0->src[0]->buffer);
+                }
+            }
+        }
 
         if (!sched->callback_eval) {
             // GGML_SCHED_TIME=1: host time of every non-Metal split (profiling)
@@ -1967,6 +2572,88 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // fork: GGML_SCHED_PROBE_COMPUTE=1 reads the destination of the host weight copies back after the
+        // compute of the split has finished and compares it with the source. this tells whether the data
+        // that the compute read was the data that was uploaded to it.
+        {
+            static int probe_left = getenv("GGML_SCHED_PROBE_COMPUTE") ? atoi(getenv("GGML_SCHED_PROBE_COMPUTE")) : 0;
+            if (probe_left > 0) {
+                bool any_hw = false;
+                for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                    if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+                        any_hw = true;
+                        break;
+                    }
+                }
+                if (any_hw) {
+                    ggml_backend_synchronize(split_backend);
+                    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                        const struct ggml_tensor * src = split->inputs[input_id];
+                        if (!ggml_backend_sched_is_host_weight(src)) {
+                            continue;
+                        }
+                        struct ggml_tensor * dst = tensor_id_copy(hash_id((struct ggml_tensor *) src), split->backend_id, sched->cur_copy);
+                        if (dst == NULL || dst->data == NULL) {
+                            continue;
+                        }
+                        const size_t nbytes = ggml_nbytes(src);
+                        // fork: check windows spread over the whole tensor and not only its beginning:
+                        // a wrong layer or a partially overwritten destination shows up in the middle
+                        const size_t win = 64*1024;
+                        const int   nwin = 6;
+                        size_t bad = 0;
+                        size_t first_bad = 0;
+                        size_t checked = 0;
+                        size_t wbad[6] = {0,0,0,0,0,0};
+                        std::vector<uint8_t> buf(win);
+                        for (int w = 0; w < nwin; w++) {
+                            const size_t off = (nbytes > win) ? (size_t) w * (nbytes - win) / (nwin - 1) : 0;
+                            const size_t n   = std::min(win, nbytes - off);
+                            ggml_backend_tensor_get(dst, buf.data(), off, n);
+                            for (size_t i = 0; i < n; i++) {
+                                if (buf[i] != ((const uint8_t *) src->data)[off + i]) {
+                                    if (!bad) {
+                                        first_bad = off + i;
+                                    }
+                                    bad++;
+                                    wbad[w]++;
+                                }
+                            }
+                            checked += n;
+                        }
+                        fprintf(stderr, "probe-compute: split %d/%d src %s dst %p %s bad=%zu/%zu first_bad=%zu win=%zu,%zu,%zu,%zu,%zu,%zu\n",
+                                split_id, sched->n_splits, src->name, (void *) dst->data,
+                                bad ? "BAD" : "ok", bad, checked, first_bad,
+                                wbad[0], wbad[1], wbad[2], wbad[3], wbad[4], wbad[5]);
+                    }
+                    // fork: checksum of the ids of the mul_mat_id node of the split, to compare the
+                    // experts that the compute selects between two runs
+                    if (split->graph.n_nodes > 0) {
+                        const struct ggml_tensor * n0 = split->graph.nodes[0];
+                        if (n0->op == GGML_OP_MUL_MAT_ID && n0->src[2] != NULL && n0->src[2]->ne[1] > 0) {
+                            const struct ggml_tensor * idt = n0->src[2];
+                            const size_t nel = ggml_nelements(idt);
+                            const size_t lim = std::min(nel, (size_t) (4*1024*1024));
+                            std::vector<int32_t> ids(lim);
+                            ggml_backend_tensor_get(idt, ids.data(), 0, lim*sizeof(int32_t));
+                            uint64_t sum = 0;
+                            int64_t mn = INT64_MAX, mx = INT64_MIN;
+                            for (size_t i = 0; i < lim; i++) {
+                                sum += (uint64_t) (uint32_t) ids[i];
+                                mn = std::min(mn, (int64_t) ids[i]);
+                                mx = std::max(mx, (int64_t) ids[i]);
+                            }
+                            fprintf(stderr, "probe-ids: split %d/%d node %s n_ids=%zu sum=%llu min=%lld max=%lld data=%p wdata=%p first=%d,%d,%d,%d,%d,%d,%d,%d\n",
+                                    split_id, sched->n_splits, idt->name, lim, (unsigned long long) sum,
+                                    (long long) mn, (long long) mx, (void *) idt->data, (void *) n0->src[0]->data,
+                                    lim > 0 ? ids[0] : -1, lim > 1 ? ids[1] : -1, lim > 2 ? ids[2] : -1, lim > 3 ? ids[3] : -1,
+                                    lim > 4 ? ids[4] : -1, lim > 5 ? ids[5] : -1, lim > 6 ? ids[6] : -1, lim > 7 ? ids[7] : -1);
+                        }
+                    }
+                }
+            }
+        }
+
         if (prof) {
             static const bool prof_sync = getenv("GGML_SCHED_PROF_SYNC") != nullptr;
             if (prof_sync) {
@@ -1984,6 +2671,36 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+        }
+
+        // fork: record the completion of this split, the upload stream waits for it before it reuses
+        // the buffer that was used by this split
+        if (sched->copy_upload_backend != NULL &&
+            ggml_backend_get_device(split_backend) == ggml_backend_get_device(sched->copy_upload_backend)) {
+            ggml_backend_event_record(sched->copy_done_events[split_id % GGML_SCHED_COPY_DONE_EVENTS], split_backend);
+            // fork: the event of this split, the upload of a later split that reuses the same destination
+            // buffer waits for it
+            ggml_backend_event_record(sched->copy_split_events[sched->copy_split_seq % GGML_SCHED_COPY_SPLIT_EVENTS], split_backend);
+            // fork: the event of the whole graph, it is re-recorded after every split, so that at the end
+            // of the graph it refers to the compute of the last split
+            ggml_backend_event_record(sched->copy_graph_done_event, split_backend);
+            // fork: the destinations that were used by this split are free again: the upload of a later
+            // split that reuses one of them must wait for the event of this split. the map is only
+            // updated here, so that a destination that is used twice in the same split still sees the
+            // event of the split before.
+            for (size_t k = 0; k < sched->copy_split_dst.size(); k++) {
+                sched->copy_dst_last_use[sched->copy_split_dst[k]] = sched->copy_split_seq;
+            }
+            sched->copy_split_dst.clear();
+            // fork: the slot of the staging buffer that this split used is free again: the upload of a
+            // later split that reuses the slot must wait for the event of this split
+            if (sched->copy_stage_slot_used && sched->copy_stage_slots > 0) {
+                sched->copy_slot_last_use[sched->copy_split_id % sched->copy_stage_slots] = sched->copy_split_seq;
+                sched->copy_stage_slot_used = false;
+            }
+            // fork: the sequence only advances for the splits that record an event, so that a slot of
+            // the ring of split events can never hold a stale event of a split that was skipped
+            sched->copy_split_seq++;
         }
 
         prev_backend_id = split_backend_id;
@@ -2019,7 +2736,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(n_backends <= GGML_SCHED_MAX_BACKENDS);
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
-    struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    // fork: the struct contains a std::unordered_map, so it must be constructed. calloc() would leave
+    // the map in a zeroed state: its bucket array pointer would stay NULL and the first lookup would
+    // read from address 0x8. use value-initialization, so that the plain members are zeroed and the
+    // map is constructed.
+    struct ggml_backend_sched * sched = new ggml_backend_sched();
 
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
@@ -2089,6 +2810,24 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
     }
+    // fork: events of the streaming of the host weights
+    ggml_backend_event_free(sched->copy_upload_event);
+    ggml_backend_event_free(sched->copy_graph_done_event);
+    for (int i = 0; i < GGML_SCHED_UPLOAD_EVENTS; i++) {
+        ggml_backend_event_free(sched->copy_upload_events[i]);
+    }
+    for (int i = 0; i < GGML_SCHED_COPY_DONE_EVENTS; i++) {
+        ggml_backend_event_free(sched->copy_done_events[i]);
+    }
+    for (int i = 0; i < GGML_SCHED_COPY_SPLIT_EVENTS; i++) {
+        ggml_backend_event_free(sched->copy_split_events[i]);
+    }
+    // fork: the staging buffer of the host weight copies
+    if (sched->copy_stage_buf != NULL) {
+        g_stage_regions.erase(ggml_backend_buffer_get_base(sched->copy_stage_buf));
+        ggml_backend_buffer_free(sched->copy_stage_buf);
+        sched->copy_stage_buf = NULL;
+    }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
     ggml_hash_set_free(&sched->hash_set);
@@ -2106,7 +2845,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
-    free(sched);
+    // fork: the struct is constructed with new, so it must be destroyed with delete
+    delete sched;
 }
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
@@ -2118,6 +2858,30 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         memset(sched->hv_tensor_copies,       0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
         sched->is_reset = true;
     }
+    sched->is_alloc = false;
+}
+
+// fork: see ggml-backend.h. the staging ring of the host weight copies is sized by the splits of the
+// graph that was reserved last, so it is released together with the compute buffers and reallocated by
+// the next reservation with the slot size that its own graph needs.
+void ggml_backend_sched_release_buffers(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+
+    if (sched->copy_stage_buf != NULL) {
+        g_stage_regions.erase(ggml_backend_buffer_get_base(sched->copy_stage_buf));
+        ggml_backend_buffer_free(sched->copy_stage_buf);
+        sched->copy_stage_buf   = NULL;
+        sched->copy_stage_size  = 0;
+        sched->copy_stage_slot  = 0;
+        sched->copy_stage_slots = 0;
+        sched->copy_dst_last_use.clear();
+        sched->copy_slot_last_use.clear();
+        sched->copy_stage_last_addr.clear();
+    }
+
+    ggml_gallocr_release_buffers(sched->galloc);
+
+    // the tensors of the released buffers are dangling: the next graph must be reserved, not allocated
     sched->is_alloc = false;
 }
 
@@ -2197,6 +2961,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
+    // fork: the upload stream may still have transfers in flight
+    if (sched->copy_upload_backend != NULL) {
+        ggml_backend_synchronize(sched->copy_upload_backend);
+    }
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,
@@ -2215,6 +2983,65 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_copy_upload_backend(ggml_backend_sched_t sched, ggml_backend_t upload_backend) {
+    GGML_ASSERT(sched);
+
+    if (sched->copy_upload_backend == upload_backend) {
+        return;
+    }
+
+    if (sched->copy_upload_backend != NULL) {
+        ggml_backend_event_free(sched->copy_upload_event);
+        sched->copy_upload_event = NULL;
+        for (int i = 0; i < GGML_SCHED_UPLOAD_EVENTS; i++) {
+            ggml_backend_event_free(sched->copy_upload_events[i]);
+            sched->copy_upload_events[i] = NULL;
+        }
+        sched->copy_upload_event_idx = 0;
+        ggml_backend_event_free(sched->copy_graph_done_event);
+        sched->copy_graph_done_event = NULL;
+        for (int i = 0; i < GGML_SCHED_COPY_DONE_EVENTS; i++) {
+            ggml_backend_event_free(sched->copy_done_events[i]);
+            sched->copy_done_events[i] = NULL;
+        }
+        for (int i = 0; i < GGML_SCHED_COPY_SPLIT_EVENTS; i++) {
+            ggml_backend_event_free(sched->copy_split_events[i]);
+            sched->copy_split_events[i] = NULL;
+        }
+        sched->copy_dst_last_use.clear();
+        sched->copy_split_dst.clear();
+    }
+
+    sched->copy_upload_backend = upload_backend;
+
+    if (upload_backend == NULL) {
+        return;
+    }
+
+    // the events of the compute backends are needed to avoid a host side synchronization before every copy:
+    // the copy is then ordered after the compute of the previous split on the compute stream
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->events[b][0] == NULL) {
+            sched->events[b][0] = ggml_backend_event_new(sched->backends[b]->device);
+        }
+    }
+
+    const ggml_backend_dev_t dev = ggml_backend_get_device(upload_backend);
+
+    sched->copy_upload_event = ggml_backend_event_new(dev);
+    for (int i = 0; i < GGML_SCHED_UPLOAD_EVENTS; i++) {
+        sched->copy_upload_events[i] = ggml_backend_event_new(dev);
+    }
+    sched->copy_upload_event_idx = 0;
+    sched->copy_graph_done_event = ggml_backend_event_new(dev);
+    for (int i = 0; i < GGML_SCHED_COPY_DONE_EVENTS; i++) {
+        sched->copy_done_events[i] = ggml_backend_event_new(dev);
+    }
+    for (int i = 0; i < GGML_SCHED_COPY_SPLIT_EVENTS; i++) {
+        sched->copy_split_events[i] = ggml_backend_event_new(dev);
+    }
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
@@ -2661,10 +3488,40 @@ static const char * ggml_backend_cpu_buffer_from_ptr_type_get_name(ggml_backend_
     GGML_UNUSED(buft);
 }
 
-static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
+ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
     static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type = {
         /* .iface   = */ {
             /* .get_name            = */ ggml_backend_cpu_buffer_from_ptr_type_get_name,
+            /* .alloc_buffer        = */ ggml_backend_cpu_buffer_type_alloc_buffer,
+            /* .alloc_buffer_n      = */ NULL,
+            /* .get_alignment       = */ ggml_backend_cpu_buffer_type_get_alignment,
+            /* .get_max_size        = */ NULL, // defaults to SIZE_MAX
+            /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
+            /* .get_alloc_size_n    = */ NULL,
+            /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
+        },
+        /* .device  = */ NULL, // FIXME ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
+        /* .context = */ NULL,
+    };
+
+    return &ggml_backend_cpu_buffer_type;
+}
+
+// A host buffer type that is never used to wrap an existing mapping: every buffer of this type
+// is privately allocated (malloc) and can therefore be page-locked in place.
+// cudaHostRegister() on file backed memory creates a private shadow copy in the driver:
+// the copy is charged to the system commit and is not released when the process dies,
+// so page-locking is restricted to buffers of this type.
+static const char * ggml_backend_cpu_buffer_private_type_get_name(ggml_backend_buffer_type_t buft) {
+    return "CPU_Private";
+
+    GGML_UNUSED(buft);
+}
+
+ggml_backend_buffer_type_t ggml_backend_cpu_buffer_private_type(void) {
+    static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type = {
+        /* .iface   = */ {
+            /* .get_name            = */ ggml_backend_cpu_buffer_private_type_get_name,
             /* .alloc_buffer        = */ ggml_backend_cpu_buffer_type_alloc_buffer,
             /* .alloc_buffer_n      = */ NULL,
             /* .get_alignment       = */ ggml_backend_cpu_buffer_type_get_alignment,

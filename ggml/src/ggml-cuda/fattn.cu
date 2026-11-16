@@ -101,6 +101,171 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     // the dependent grid reads indices, signal once the row is complete
     ggml_cuda_pdl_lc();
 }
+
+template <int ncols1>
+__launch_bounds__(256, 1)
+static __global__ void flash_attn_indices_to_sparse_indices(
+        const int32_t * sel_ptr, int32_t * indices_ptr, int32_t * counts_ptr, uint8_t * qmask_ptr,
+        const int n_sel, const int n_queries, const int n_kv_max, const int n_kv_len,
+        const int64_t s31, const int64_t s33) {
+    ggml_cuda_pdl_sync();
+
+    constexpr int CHUNK = 32768;
+    const int tid      = threadIdx.x;
+    const int warp     = tid / WARP_SIZE;
+    const int lane     = tid % WARP_SIZE;
+    const int sequence = blockIdx.y;
+    const int group    = blockIdx.x;
+
+    const int q0 = group*ncols1;
+    const int nq = min(ncols1, n_queries - q0);
+
+    const int32_t * sel_base = sel_ptr + int64_t(sequence)*s33 + int64_t(q0)*s31;
+    const int64_t list_off   = (int64_t(sequence)*gridDim.x + group)*n_kv_max;
+    int32_t * indices        = indices_ptr + list_off;
+    uint8_t * qmask          = qmask_ptr != nullptr ? qmask_ptr + list_off : nullptr;
+
+    __shared__ uint32_t s_mask[CHUNK / 4];
+    __shared__ int warp_offsets[256 / WARP_SIZE];
+    __shared__ int warp_min[256 / WARP_SIZE];
+    __shared__ int warp_max[256 / WARP_SIZE];
+    __shared__ int s_min_idx;
+    __shared__ int s_max_idx;
+    __shared__ int row_count;
+    __shared__ int chunk_count;
+
+    int lmin = n_kv_len;
+    int lmax = -1;
+    for (int q = 0; q < nq; ++q) {
+        const int32_t * row_q = sel_base + int64_t(q)*s31;
+        for (int i = tid; i < n_sel; i += blockDim.x) {
+            const int32_t idx = row_q[i];
+            if (idx >= 0 && idx < n_kv_len) {
+                lmin = min(lmin, idx);
+                lmax = max(lmax, idx);
+            }
+        }
+    }
+#pragma unroll
+    for (int d = WARP_SIZE / 2; d >= 1; d >>= 1) {
+        lmin = min(lmin, __shfl_xor_sync(0xFFFFFFFF, lmin, d));
+        lmax = max(lmax, __shfl_xor_sync(0xFFFFFFFF, lmax, d));
+    }
+    if (lane == 0) {
+        warp_min[warp] = lmin;
+        warp_max[warp] = lmax;
+    }
+    if (tid == 0) {
+        row_count = 0;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int bmin = n_kv_len;
+        int bmax = -1;
+#pragma unroll
+        for (int iw = 0; iw < 256 / WARP_SIZE; ++iw) {
+            bmin = min(bmin, warp_min[iw]);
+            bmax = max(bmax, warp_max[iw]);
+        }
+        s_min_idx = bmin;
+        s_max_idx = bmax;
+    }
+    __syncthreads();
+
+    if (s_max_idx >= s_min_idx) {
+        const int chunk_start = (s_min_idx / CHUNK) * CHUNK;
+        for (int base = chunk_start; base <= s_max_idx; base += CHUNK) {
+            for (int i = tid; i < CHUNK / 4; i += blockDim.x) {
+                s_mask[i] = 0;
+            }
+            __syncthreads();
+
+            for (int q = 0; q < nq; ++q) {
+                const int32_t * row_q = sel_base + int64_t(q)*s31;
+                for (int i = tid; i < n_sel; i += blockDim.x) {
+                    const int32_t idx = row_q[i];
+                    if (idx >= base && idx < base + CHUNK && idx < n_kv_len) {
+                        const int loc = idx - base;
+                        atomicOr(&s_mask[loc >> 2], 1u << (((loc & 3) << 3) + q));
+                    }
+                }
+            }
+            __syncthreads();
+
+            for (int w0 = 0; w0 < CHUNK / 4; w0 += blockDim.x) {
+                const int wi = w0 + tid;
+                const uint32_t word = s_mask[wi];
+                const uint8_t b0 = (uint8_t) ( word        & 0xFFu);
+                const uint8_t b1 = (uint8_t) ((word >>  8) & 0xFFu);
+                const uint8_t b2 = (uint8_t) ((word >> 16) & 0xFFu);
+                const uint8_t b3 = (uint8_t) ((word >> 24) & 0xFFu);
+                const int cnt = (b0 != 0) + (b1 != 0) + (b2 != 0) + (b3 != 0);
+
+                int scan = cnt;
+#pragma unroll
+                for (int d = 1; d < WARP_SIZE; d <<= 1) {
+                    const int n = __shfl_up_sync(0xFFFFFFFF, scan, d);
+                    if (lane >= d) {
+                        scan += n;
+                    }
+                }
+                const int lane_off = scan - cnt;
+                if (lane == WARP_SIZE - 1) {
+                    warp_offsets[warp] = scan;
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    int offset = 0;
+#pragma unroll
+                    for (int iw = 0; iw < 256 / WARP_SIZE; ++iw) {
+                        const int c = warp_offsets[iw];
+                        warp_offsets[iw] = offset;
+                        offset += c;
+                    }
+                    chunk_count = offset;
+                }
+                __syncthreads();
+
+                if (cnt > 0) {
+                    int dst = row_count + warp_offsets[warp] + lane_off;
+                    const int kv_base = base + (wi << 2);
+                    const uint8_t bs[4] = { b0, b1, b2, b3 };
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        if (bs[b] != 0) {
+                            if (dst < n_kv_max) {
+                                indices[dst] = kv_base + b;
+                                if (qmask != nullptr) {
+                                    qmask[dst] = bs[b];
+                                }
+                            }
+                            dst++;
+                        }
+                    }
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    row_count += chunk_count;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    const int count = min(row_count, n_kv_max);
+    for (int i = count + tid; i < n_kv_max; i += blockDim.x) {
+        indices[i] = -1;
+    }
+    if (tid == 0) {
+        counts_ptr[int64_t(sequence)*gridDim.x + group] = count;
+    }
+    __syncthreads();
+
+    ggml_cuda_pdl_lc();
+}
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 void ggml_cuda_flash_attn_ext_compact_mask(
@@ -125,6 +290,27 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
+void ggml_cuda_flash_attn_ext_compact_indices(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, uint8_t * qmask,
+        int32_t n_queries, int32_t ncols1, int32_t n_kv_max, int32_t n_kv_len, cudaStream_t stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(mask, indices, counts, qmask, n_queries, ncols1, n_kv_max, n_kv_len, stream);
+    GGML_ABORT("sparse flash attention is only supported on NVIDIA CUDA");
+#else
+    const int64_t s31 = mask->nb[1] / sizeof(int32_t);
+    const int64_t s33 = mask->nb[3] / sizeof(int32_t);
+    const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
+    const dim3 block_dim(256, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    const auto kernel = ncols1 == 1 ? flash_attn_indices_to_sparse_indices<1> :
+                                      flash_attn_indices_to_sparse_indices<8>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
+        (const int32_t *) mask->data, indices, counts, qmask, int(mask->ne[0]), n_queries, n_kv_max, n_kv_len, s31, s33);
+    CUDA_CHECK(cudaGetLastError());
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -140,6 +326,12 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+    if (mask != nullptr && mask->type == GGML_TYPE_I32) {
+        return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
+            n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+            mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1;
+    }
 
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
@@ -206,7 +398,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     //     are put into the template specialization without GQA optimizations.
     bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (t == mask && t->type == GGML_TYPE_I32)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -560,7 +752,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (t == mask && t->type == GGML_TYPE_I32)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -628,6 +820,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     if (mask && mask->ne[2] != 1) {
         return BEST_FATTN_KERNEL_NONE;
+    }
+
+    if (mask && mask->type == GGML_TYPE_I32) {
+        const bool sparse_mma_ok = turing_mma_available(cc) && gqa_opt_applies && gqa_ratio > 4 &&
+            !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type) &&
+            ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], Q->ne[1] <= 4 ? 1 : 8, 8) &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, Q->ne[1] <= 4 ? 1 : 8, 8);
+        return sparse_mma_ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:

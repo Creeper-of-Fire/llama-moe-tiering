@@ -126,54 +126,56 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
         __syncthreads();
     }
 
-    for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-        const int e = fixed ? i % 10 : ids[i];
-        if (owner[e] != i) {
-            continue;
-        }
-        int s    = map[e];
-        int flag = 0;
-        if (s < 0) {
-            bool to_cpu = false;
-            if (cpu.on) {
-                const int nmo = min(s_nmo, GGML_MOE_CPU_MAX_JOBS);
-                for (int m = 0; m < nmo; ++m) {
-                    if (s_mo[m] == e) {
-                        to_cpu = s_cpu[m];
-                        break;
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < n_ids; ++i) {
+            const int e = fixed ? i % 10 : ids[i];
+            if (owner[e] != i) {
+                continue;
+            }
+            int s    = map[e];
+            int flag = 0;
+            if (s < 0) {
+                bool to_cpu = false;
+                if (cpu.on) {
+                    const int nmo = min(s_nmo, GGML_MOE_CPU_MAX_JOBS);
+                    for (int m = 0; m < nmo; ++m) {
+                        if (s_mo[m] == e) {
+                            to_cpu = s_cpu[m];
+                            break;
+                        }
                     }
                 }
-            }
-            if (to_cpu && !(cpu.flags & GGML_MOE_CPU_VERIFY)) {
-                s    = cpu.zero_slot;
-                flag = MOE_FETCH_CPU;
-            } else {
-                const int f = atomicSub(&pool[0], 1) - 1;
-                if (f >= 0) {
-                    s      = pool[1 + f];
-                    map[e] = s;
-                    flag   = MOE_FETCH_NEW;
+                if (to_cpu && !(cpu.flags & GGML_MOE_CPU_VERIFY)) {
+                    s    = cpu.zero_slot;
+                    flag = MOE_FETCH_CPU;
                 } else {
-                    const int t = atomicAdd(&s_tr, 1);
-                    s    = tbase + min(t, n_trans - 1);
-                    flag = MOE_FETCH_TRANS;
+                    if (pool[0] > 0) {
+                        const int f = --pool[0];
+                        s      = pool[1 + f];
+                        map[e] = s;
+                        flag   = MOE_FETCH_NEW;
+                    } else {
+                        const int t = s_tr++;
+                        s    = tbase + min(t, n_trans - 1);
+                        flag = MOE_FETCH_TRANS;
+                    }
+                    const int m = s_nm++;
+                    if (m < n_trace) {
+                        miss[2*m + 0] = e;
+                        miss[2*m + 1] = s;
+                    }
                 }
-                const int m = atomicAdd(&s_nm, 1);
-                if (m < n_trace) {
-                    miss[2*m + 0] = e;
-                    miss[2*m + 1] = s;
+                if (to_cpu) {
+                    cnt[e] = -1; // marks a CPU expert for the jobs below
                 }
             }
-            if (to_cpu) {
-                cnt[e] = -1; // marks a CPU expert for the jobs below
+            const int t = s_nt++;
+            if (t < n_trace) {
+                trace[2*t + 0] = e;
+                trace[2*t + 1] = s | flag;
             }
+            owner[e] = -2 - s;
         }
-        const int t = atomicAdd(&s_nt, 1);
-        if (t < n_trace) {
-            trace[2*t + 0] = e;
-            trace[2*t + 1] = s | flag;
-        }
-        owner[e] = -2 - s;
     }
     __syncthreads();
 
