@@ -823,8 +823,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (mask && mask->type == GGML_TYPE_I32) {
+        // a quantized K/V is converted to F16 before the kernel launch, so the sparse gather reads F16 rows
         const bool sparse_mma_ok = turing_mma_available(cc) && gqa_opt_applies && gqa_ratio > 4 &&
-            !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type) &&
             ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], Q->ne[1] <= 4 ? 1 : 8, 8) &&
             ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, Q->ne[1] <= 4 ? 1 : 8, 8);
         return sparse_mma_ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
