@@ -279,6 +279,10 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
     }
     const int32_t * miss = p_nm + 1;
     const int n_w = (int) desc[0];
+    // fork: the slots of a layer are the slots of its type partition (the bank the host side points desc[3 + 3*w]
+    // at holds the experts of the type layout of this layer, the type of each expert tensor is in desc[10..12]).
+    // the indices of the slot map, of the free pool, of the trace and of the misses are all the indices of
+    // that bank, so nothing changes here: the partition only exists on the host side (its LRU and its pool row).
     // the 16-byte units of one expert over all its tensors
     int64_t per = 0;
     for (int w = 0; w < n_w; ++w) {
