@@ -1,0 +1,129 @@
+#pragma once
+
+#include "ggml-backend.h"
+
+#include <map>
+#include <memory>
+#include <vector>
+
+struct llama_model;
+
+// fork: the host memory of the experts must be page-locked for the dma uploads of the prefill.
+// the reliable way to get page-locked memory is to allocate it with cudaMallocHost (the buffer type
+// of the cuda backend for host memory): cudaHostRegister on an existing range does not really lock
+// it (39.97 GiB were "registered" in 0.6 ms) and the uploads then run at 5..16 GB/s instead of the
+// 28 GB/s of a real page-locked buffer. nullptr if the backend does not provide such a buffer type.
+ggml_backend_buffer_type_t llama_moe_pinned_host_buffer_type();
+
+// keeps the most recently used experts of host-resident MoE layers in a device buffer
+// each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+class llama_moe_cache {
+public:
+    // a range of host memory that is page-locked for the dma of the experts
+    struct pinned_range {
+        void * addr;
+        size_t size;
+        void (*unregister_fn)(void *);
+    };
+
+    // fork: page-locking the host experts does not belong to the cache. the prefill streams the
+    // experts through the staging ring (FSDP/ZeRO-3 style) and never reads the cache banks, so the
+    // experts must be page-locked even when there is no cache at all (--moe-cache-mib 0). the pin used
+    // to be a side effect of the constructor of the cache, so a run without a cache uploaded the
+    // experts from unpinned memory: 3.7 GB/s instead of 28 GB/s, and the prefill was 3x slower.
+    // the ranges must be unregistered when the memory is released.
+    static void pin_host_experts(const llama_model & model, const std::vector<ggml_backend_t> & backends, std::vector<pinned_range> & pinned);
+    static void unpin_host_experts(std::vector<pinned_range> & pinned);
+
+    // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+    // pinned_in: the ranges that are already page-locked (the context pins them), nullptr to pin them here
+    llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<pinned_range> * pinned_in = nullptr, bool resident = true);
+    ~llama_moe_cache();
+
+    // rebuilds the device banks with a new dynamic budget (size is in bytes, like the ctor). the cached experts are
+    // lost, so the caller invalidates the graphs that hold the old views (get_experts) and synchronizes first.
+    // the old banks are freed before the new ones are created: if the new budget does not fit, the old one is
+    // restored. returns false if even that fails, in which case the cache is disabled until the next call
+    bool resize(size_t size, bool resident = true);
+    void release_banks();
+    size_t size() const;
+
+    // the device that caches layer il
+    ggml_backend_t backend(int32_t il) const;
+
+    // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
+    ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
+
+    // the experts of layer il stay in VRAM: they are read from the cache without any PCIe traffic,
+    // the slot of an expert is the expert itself
+    bool is_resident(int32_t il) const;
+    bool has_resident() const;
+    bool resident_configured() const;
+    bool resident_released() const;
+
+    // GPU-side lookup (LLAMA_MOE_CACHE_FETCH=1): whether layer il looks up its experts on the GPU for n_tokens tokens, the slots
+    // of ids (I32, contiguous) computed by GGML_OP_MOE_FETCH, and the host work between forwards (trace, LRU, free slots)
+    bool fetch_enabled(int32_t il, int64_t n_tokens) const;
+    // x (f32 [n_embd, n_tokens], contiguous, or nullptr): the MoE input, for the CPU help (LLAMA_MOE_CPU=1, see ggml_moe_fetch_set_cpu)
+    ggml_tensor * fetch_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids, ggml_tensor * x = nullptr) const;
+    bool cpu_enabled(int32_t il) const;
+    // in place on the expert outputs (before the router weights): adds the experts the CPU computed
+    ggml_tensor * cpu_recv(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * slots) const;
+    void begin_forward();
+
+    // fork: the share of the distinct experts of the last forward that the GPU side lookup did not find
+    // in the cache, and whether that number is known at all. it is the predictor of the misses of the next
+    // forward: a batch whose new tokens miss a lot is served by the bulk upload of the prefill path, a batch
+    // that mostly hits is served by the cache. only the forwards that used the GPU side lookup (the decode
+    // path, n_tokens <= 8) produce a trace, so the value is only known after such a forward.
+    double miss_rate() const;
+    bool   miss_rate_valid() const;
+
+    // prefetch (LLAMA_MOE_CACHE_PREFETCH=K): whether layer il should compute the predicted experts of layer il+1, K, and the
+    // tensor (I32 [K, n_tokens]) of the graph being built that holds them
+    bool want_pred(int32_t il) const;
+    int32_t pred_k() const;
+    void set_pred(int32_t il, ggml_tensor * t) const;
+
+    // the experts of w in the cache, nullptr if w is not cached
+    ggml_tensor * get_experts(const ggml_tensor * w) const;
+
+    // ggml_backend_sched copy callback, returns false if src is not a slot map
+    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
+
+    // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
+    // returns the number of experts copied, 0 if expert e is not in the cache
+    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+private:
+    struct impl;
+    struct pinned_store {
+        std::vector<pinned_range> ranges;
+        ~pinned_store() {
+            for (const auto & p : ranges) {
+                if (p.unregister_fn && p.addr) {
+                    p.unregister_fn(p.addr);
+                }
+            }
+        }
+    };
+    pinned_store pinned;
+    std::vector<pinned_range> * pinned_ref = nullptr;
+    std::unique_ptr<impl> pimpl;
+
+    static void pin_host_experts_for_model(
+            const llama_model & model,
+            const std::vector<ggml_backend_t> & backends,
+            std::vector<pinned_range> & pinned);
+
+    // kept for resize: the banks are rebuilt from the same inputs
+    const llama_model * model;
+    std::vector<ggml_backend_t> backends;
+    std::vector<ggml_backend_buffer_type_t> bufts;
+    size_t size_bytes = 0;
+    bool   resident_active = false;
+};
+
+using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
