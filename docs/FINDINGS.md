@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next 原生 Windows prefill 加速 — 结论与设计
 
-状态: 2025-xx, fork `C:\src\llama.cpp` (base c7dfe08 + 65 patches)
+状态: 2025-xx, fork `%SRC_ROOT%\llama.cpp` (base c7dfe08 + 65 patches)
 
 ---
 
@@ -332,7 +332,7 @@ MTP 下的显存隔离与 commit 安全；④ 每次实验后 commit 零残留�
 
 ### G. 本轮新增的实验脚本
 
-* `C:\src\qwen38\run-consist.ps1`：一致性探针 —— N 次相同请求 + 逐 token 原始 logprob，
+* `%SRC_ROOT%\qwen38\run-consist.ps1`：一致性探针 —— N 次相同请求 + 逐 token 原始 logprob，
   打印两两 `max|Δlogprob|`；同时监控 commit / VRAM / 最低空闲物理内存，
   `-MaxCommitGB` 超阈值立即中止（保护本机不被拖死），退出后 ≥5 s 复核 commit 基线。
 
@@ -359,7 +359,7 @@ MTP 下的显存隔离与 commit 安全；④ 每次实验后 commit 零残留�
 
 修正手段（都已落盘）：
 
-* 新增 `C:\src\qwen38\CommitWatch.cs`：纯 .NET 类，150 ms 采样一次 `GetPerformanceInfo`
+* 新增 `%SRC_ROOT%\qwen38\CommitWatch.cs`：纯 .NET 类，150 ms 采样一次 `GetPerformanceInfo`
   （commit = CommitTotal×PageSize、上限 = CommitLimit×PageSize、物理可用 = PhysicalAvailable×PageSize），
   超过 `-MaxCommitGB` **立刻 Kill 掉 server**（不等请求返回），并采样 llama-server 进程的
   `PrivateMemorySize64` 做归因；采样曲线写 `logs\COMMIT<port>.csv`。
@@ -545,16 +545,16 @@ MoE cache 设备槽位 ~14 GiB ≈ 40 GiB > 32.6 GiB 的卡 → server 崩。
 
 ### P. 本轮新增/修改的脚本
 
-* `C:\src\qwen38\CommitWatch.cs`（新）：纯 .NET commit/VRAM/进程私有内存看门狗。
-* `C:\src\qwen38\MemScan.cs` + `scan-mem.ps1`（新）：用 `VirtualQueryEx` 列出进程最大的
+* `%SRC_ROOT%\qwen38\CommitWatch.cs`（新）：纯 .NET commit/VRAM/进程私有内存看门狗。
+* `%SRC_ROOT%\qwen38\MemScan.cs` + `scan-mem.ps1`（新）：用 `VirtualQueryEx` 列出进程最大的
   已提交私有区域，用来给 commit 尖峰做归因（本轮推翻"PLE 张量物化"假设的关键工具）。
-* `C:\src\qwen38\run-consist.ps1`（改）：请求期间持续看门狗；超限即杀；
+* `%SRC_ROOT%\qwen38\run-consist.ps1`（改）：请求期间持续看门狗；超限即杀；
   打印 decode ms/token；采样曲线落盘 `logs\COMMIT<port>.csv`。
-* `C:\src\qwen38\run-ab-final.ps1`（新）：256k/16k × MTP 开关 A/B 矩阵。
-* `C:\src\qwen38\run-ab-margin.ps1` / `run-ab-margin2.ps1`（新）：margin 档位扫描。
-* `C:\src\qwen38\run-memscan.ps1` / `run-memscan16.ps1`（新）：起服务 + 并发扫内存区域。
-* `C:\src\qwen38\run-perf-matrix.ps1`（新）：16k/64k/256k × 专家位置的冷/热 prefill + decode 矩阵。
-* `C:\src\qwen38\start-256k.ps1`（新）：按推荐配置直接起 256k fp16 KV 服务。
+* `%SRC_ROOT%\qwen38\run-ab-final.ps1`（新）：256k/16k × MTP 开关 A/B 矩阵。
+* `%SRC_ROOT%\qwen38\run-ab-margin.ps1` / `run-ab-margin2.ps1`（新）：margin 档位扫描。
+* `%SRC_ROOT%\qwen38\run-memscan.ps1` / `run-memscan16.ps1`（新）：起服务 + 并发扫内存区域。
+* `%SRC_ROOT%\qwen38\run-perf-matrix.ps1`（新）：16k/64k/256k × 专家位置的冷/热 prefill + decode 矩阵。
+* `%SRC_ROOT%\qwen38\start-256k.ps1`（新）：按推荐配置直接起 256k fp16 KV 服务。
 
 ### Q. 性能退化不是"关掉了全量 pin"，是 commit 守门狗设错了（2026-11-14 晚，最重要更正）
 
@@ -1364,12 +1364,12 @@ refused                      : 0
 
 ```powershell
 # 1) 独立 venv：全局 transformers 5.14.1 要求 huggingface-hub<2.0，而全局装的是 2.4.0
-python -m venv --system-site-packages C:\src\qwen38\venv
-C:\src\qwen38\venv\Scripts\python.exe -m pip install "huggingface-hub<2.0"
+python -m venv --system-site-packages %SRC_ROOT%\qwen38\venv
+%SRC_ROOT%\qwen38\venv\Scripts\python.exe -m pip install "huggingface-hub<2.0"
 
 # 2) 转换（约 40 min，峰值内存仅 2.6 GB，临时文件落 F:）
 $env:TEMP='F:\tmp'; $env:TMP='F:\tmp'
-C:\src\qwen38\venv\Scripts\python.exe C:\src\llama.cpp\convert_hf_to_gguf.py `
+%SRC_ROOT%\qwen38\venv\Scripts\python.exe %SRC_ROOT%\llama.cpp\convert_hf_to_gguf.py `
   F:\models\qwen38-fn-uncensored-nvfp4\hf `
   --outfile F:\models\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf `
   --outtype bf16 --no-mtp --use-temp-file
@@ -1721,7 +1721,7 @@ PLE 是 MTP 的 n-gram 表，本项目**不开 MTP**。若能把它从常驻里�
 - **不用 MTP 变体**（每档另有 3 个 `*-MTP-*` 分片，各再 ~45 GB）—— 我们不开 MTP，PLE 表够用。
 - **token**：`orcarouter` 是 gated(auto)，需要 read token（fine-grained，`repo.content.read` + `canReadGatedRepos`）。
   镜像 308 跳转到 huggingface.co，**curl 必须加 `--location-trusted`** 否则 Authorization 头会被丢掉（表现为 401）。
-  token 存在 `C:\src\qwen38\logs\hf-token.txt`（注意：它已出现在聊天记录里，用完可去 HF 轮换）。
+  token 存在 `%SRC_ROOT%\qwen38\logs\hf-token.txt`（注意：它已出现在聊天记录里，用完可去 HF 轮换）。
 - 本机 `huggingface.co` 的 DNS 被污染到 104.244.46.208，但所有流量走 `HTTP_PROXY=127.0.0.1:17890`，
   由代理做域名解析，所以真实访问没问题。
 

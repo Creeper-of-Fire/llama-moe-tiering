@@ -51,7 +51,7 @@ MIT 许可全文见 `llama.cpp/LICENSE`。本包对上游代码的所有改动�
 
 - 本包**不含**任何 HuggingFace token、API key、Cookie 或密码。
 - 下载脚本 `qwen38/scripts/_dl_orca.py` 从**包外**的
-  `C:\src\qwen38\logs\hf-token.txt` 读取 token（纯文本，无 BOM），
+  `%SRC_ROOT%\qwen38\logs\hf-token.txt` 读取 token（纯文本，无 BOM），
   运行服务的 api key 由 `start-local.ps1` 写在运行目录的
   `logs/api-key.txt`。这两个文件都**不在**本包内。
 - 如果你看到本包里有任何看起来像密钥的内容，那一定是误放，请立刻报告并删除。

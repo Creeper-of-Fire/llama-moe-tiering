@@ -44,7 +44,7 @@
   用 `Start-Process` 拉起来并重定向日志。
 
 ```powershell
-python qwen38/scripts/_dl_orca.py      # 需要 C:\src\qwen38\logs\hf-token.txt
+python qwen38/scripts/_dl_orca.py      # 需要 %SRC_ROOT%\qwen38\logs\hf-token.txt
 python qwen38/scripts/verify_orca.py   # sha256 校验
 ```
 

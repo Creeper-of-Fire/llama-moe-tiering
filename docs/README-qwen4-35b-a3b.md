@@ -1,0 +1,193 @@
+# Qwen4-35B-A3B 上的验证记录
+
+> 本文件是**模型专属**内容，记录这套运行时在 Qwen4-35B-A3B（激活 3B 的稀疏 MoE）上的
+> 验证环境、启动参数、实测数据与踩过的坑。运行时本身与具体模型无关，
+> 机制说明见根目录 `README.md`，设计推导见 `docs/DESIGN.md`。
+
+## 验证环境
+
+| 项 | 配置 |
+|---|---|
+| 模型 | Qwen4-35B-A3B，UD-IQ4_XS 档（29.84 GiB） |
+| GPU | RTX 4080 SUPER（16 GB，sm_89 / Ada） |
+| 主机内存 | 31 GB（2×16 GB DDR5 5200） |
+| 系统 | Windows 11 原生（10.0.22631） |
+| 工具链 | CUDA 13.5.79（nvcc）+ MSVC 19.44.35215 + CMake 4.4 + Ninja |
+| 驱动 | NVIDIA 616.56 |
+| PCIe | Gen 4 **x16**（见下方「PCIe 链路宽度」） |
+
+## 硬件要求
+
+| 项 | 要求 | 说明 |
+|---|---|---|
+| GPU | 单张 16 GB 显存的 NVIDIA 卡 | 实测 RTX 4080 SUPER（sm_89）；编译时 `CMAKE_CUDA_ARCHITECTURES=89` |
+| **主机内存** | **≥ 31 GB** | 锁页专家副本要常驻物理内存，不可换页。**16 GB 卡上能锁多少由内存决定，不由显存决定** |
+| 磁盘 | 模型 29.84 GiB | 放在 NVMe 上 |
+| 工具链 | 同根目录 README | |
+
+**这个模型上的容量算式**（与 Qwen3.8-Flash-Next 的 68% 专家占比不同）：
+
+| 组成 | 大小 | 去向 |
+|---|---|---|
+| 专家张量（41 层，418.73 MiB/层） | 16.766 GiB | 36 层锁页在主机（14.62 GiB）+ 5 层在显存 |
+| `per_layer_token_embd.weight`（PLE，IQ4_NL） | 10.73 GiB | 查表访问，不每 token 全读 |
+| 其余非专家权重（attention / output / token_embd） | 2.33 GiB | 显存 |
+
+PLE 占非专家权重的 82%，但它是**按 token 查表**的（实测工作集 1.15 KB/token），
+所以 decode 的每 token 读取量远小于「非专家权重全读」的直觉估算。
+
+## 模型来源（不在包内）
+
+| 文件 | 大小 | 说明 |
+|---|---|---|
+| `Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf` | 19.11 GiB | 主模型 |
+| `Qwen4-35B-A3B-PLE-IQ4_NL.gguf` | 10.73 GiB | PLE 分片，用 `--ple` 挂载 |
+
+**两种打包方式都实测过**（底层同一份权重）：
+
+| 方式 | 用法 | 适用 |
+|---|---|---|
+| 分片 + `--ple` | `-m <主模型> --ple <PLE> -ot per_layer_token_embd=CPU` | 上游 llama.cpp |
+| 合并单文件 | `-m <fork-native.gguf>`（19.11 + 10.73 = 29.84 GiB） | 本运行时 |
+
+## 启动
+
+完整启动器见 qwen4-35b-a3b/runtime/start-fork.bat：路径已参数化
+（QWEN4_CUDA_DIR 默认取 %CUDA_PATH%，QWEN4_BIN 默认取本仓库的构建产物），
+各开关的注释与实测依据都在脚本里。
+
+```bat
+REM 模型不在包内，必须显式指定；其余路径与开关见脚本注释
+set "QWEN4_MODEL=X:\path\to\Qwen4-35B-A3B-UD-IQ4_XS-fork-native.gguf"
+qwen4-35b-a3b\runtime\start-fork.bat
+```
+
+### 每个参数为什么是这个值
+
+| 参数 | 值 | 理由（实测） |
+|---|---|---|
+| `LLAMA_MOE_PRIVATE_EXPERTS` | **36** | 锁页 36 层专家 = 14.62 GiB。**N=37 需要 15.03 GiB 必然失败**（撞 14.60 GiB 上限）。不设这个变量则专家不锁页，prefill 掉到 5–16 GB/s 传输 |
+| `-ncmoe` | 36 | 与上面配套：36 层专家在主机，4 层在显存免 PCIe。`-ncmoe 0`（全放显存）会让 MoE cache banks 永远为 0，大 ubatch 直接崩 |
+| `-ub` / `-b` | 16384 | 16384 是天花板：`mmid.cu:145` 在 ubatch ≥32768 时触发共享内存断言。512→16384 扫描实测 prefill 1447.9 → 2926.6 t/s |
+| `--moe-cache-mib` | 8192 | banks 预算。实测 3.5 → 4.1 GiB 对 decode 提速为 **0**，说明当前命中率下已饱和 |
+| `--ctx-checkpoints` | 0 | 不加会为每个 prompt 建 32×63 MiB 的 KV 拷贝（约 2 GB）。16k prompt 实测 2733.1 → 3188.4 t/s（**+16.7%**） |
+| `-ctk/-ctv` | q8_0 | 量化 KV，−1.3% 速度换 −42% 上下文占用 |
+| `--spec-type` | none | ngram ×5 与 draft-mtp 全部实测净负收益 |
+| `--parallel` | 1 | 单 slot。多 slot 会把 KV cache 切成多份，挤掉专家 |
+
+### 不要用的配置
+
+| 配置 | 后果 |
+|---|---|
+| `--no-kv-offload` / `-nkvo 1` | 触发 `llama-moe-cache.cpp:2229` 断言 |
+| `-b 1` | `get_sub_batch: failed to add token 0 at index 1` |
+| ubatch ≥ 32768 | `mmid.cu:145` 共享内存断言 |
+| `--load-mode dio` | 实测 PLE 工作集仅 1.15 KB/token，direct I/O 无收益 |
+
+## 实测 bench
+
+**方法**：四档上下文（4096 / 16384 / 65535 / 129407 token），每档 `n_predict=512`，
+`temperature=0`，`cache_prompt=false`，含一次 4k warmup。语料为同一份长文本按 token 数切分。
+
+### 本运行时（热态，第二遍）
+
+| 档 | n | prefill ms | **prefill t/s** | gen n | **gen t/s** |
+|---|---|---|---|---|---|
+| 4k | 4096 | 1085 | **3775.1** | 512 | **91.0** |
+| 16k | 16384 | 3936 | **4163.1** | 512 | **88.5** |
+| 64k | 65535 | 16445 | **3985.1** | 512 | **85.9** |
+| 128k | 129407 | 34304 | **3772.3** | 512 | **80.9** |
+
+**冷启动第一遍会低 12–26%**（4k 3719 / 16k 3313 / 64k 3398 / 128k 3535），
+因为 MoE cache banks 还没建立，prefill 走 fast-upload 整层上传路径。
+**不要用第一遍的数字当基线。**
+
+### 与上游 llama.cpp b13151 对比
+
+上游跑同一模型、同一组参数（仅去掉 `LLAMA_MOE_PRIVATE_EXPERTS`，因为上游没有这个开关）。
+上游必须降到 `-ub 4096`，原因见下方「compute buffer」一节。
+
+| 档 | 上游 prefill | 本运行时 | 倍数 | 上游 gen | 本运行时 | 倍数 |
+|---|---|---|---|---|---|---|
+| 4k | 478.8 | **3775.1** | **7.9×** | **97.1** | 91.0 | 0.94× |
+| 16k | 243.1 | **4163.1** | **17.1×** | 34.5 | **88.5** | **2.57×** |
+| 64k | 150.0 | **3985.1** | **26.6×** | 37.9 | **85.9** | **2.27×** |
+| 128k | 179.2 | **3772.3** | **21.1×** | 73.2 | **80.9** | **1.11×** |
+
+prefill 绝对耗时：4k 8.6 s vs 1.1 s，16k 67 s vs 3.9 s，64k 437 s vs 16 s，128k 722 s vs 34 s。
+
+**赢在三处**：(1) `cudaMallocHost` 锁页专家，实测 26.71 GB/s vs mmap 的 5–16 GB/s；
+(2) prefill 前卸空 banks，让 `-ub 16384` 装得下；(3) decode 随 ctx 平滑递减，上游剧烈波动
+（97.1 → 34.5 → 37.9 → 73.2）。
+
+**输在一处**：4k decode 97.1 vs 91.0（快 6.7%）。上游 PR #33963 把 lookup 和 fill 搬到
+device 侧、消除每层 split 和主机往返，在 KV cache 小的时候有收益。
+
+## 踩过的坑
+
+### 1. 锁页上限 = 物理内存的 47%
+
+31 GB 内存最多锁 **14.60 GiB**。三条独立 CUDA 路径撞同一面墙：
+`cudaMallocHost` 单次分配（14.70 GiB FAIL）、256 MiB 分块累加 58 次（停在 14.50 GiB）、
+`cuMemCreate` VMM（15.00 GiB FAIL）。`cudaHostRegister` 也一样（14 GiB OK / 16 GiB FAIL）。
+
+已排除 8 项：单次分配上限、显存挤占、可用物理内存、工作集配额（`SetProcessWorkingSetSizeEx`
+提到 29.41 GiB）、commit limit、API 路径、多适配器分摊（禁用两个虚拟显示器后纹丝不动）、
+`cudaHostRegister`。根因在 WDDM↔CUDA interop（NVIDIA 论坛确认 50% 规则）。
+
+第三方数据点一致：stratat PR #6096（32 GB → ~15 GB）、project-maya issue #147（192 GB → 84–91 GB）。
+
+> **未解**：DESIGN/FINDINGS 记录的是在 96 GB 机器上锁过 60.94 GiB（63.5%），
+> 我们不知道为什么，也许是它没有锁页（`cudaMallocHost`那里也有一个巨坑的fallback），而我们的收益说不定主要来自于prefill加速。
+
+### 2. `-ub 16384` 要 9.3–9.8 GiB compute buffer，且与模型档位无关
+
+上游在这个模型上 `-ub 16384` 直接 `cudaMalloc failed: out of memory`。
+换更小的 IQ3_XXS 档也一样：
+
+| 模型 | 主模型权重 | `-ub 16384` 的 compute buffer | 结果 |
+|---|---|---|---|
+| UD-IQ4_XS | 19.11 GiB | 9819.13 MiB | OOM |
+| GSQ-RCO-IQ3_XXS | 14.47 GiB | 9307.13 MiB | OOM |
+
+权重少 4.64 GiB，compute buffer 只少 512 MiB（5.2%）——它由 `ubatch × hidden size` 决定，
+跟量化档位几乎无关。本运行时能开 16384 是因为 prefill 前会 `moe_cache_resize(0, want_res)`
+把 banks 卸空让路。
+
+### 3. PCIe 链路曾经跑在 x8
+
+某段时间 `nvidia-smi` 报 Gen 4 **x8**，持续 DMA 只有 13.25 GB/s。恢复 x16 后 26.71 GB/s
+（翻倍），Replay 计数 0。带宽曲线从 4 MiB 到 2 GiB 全钉在同一数值，与传输大小无关；
+D2D 290.55 GB/s 正常，说明瓶颈 100% 在 PCIe。
+
+成因未定：BIOS `PCIEX16 Bifurcation = Auto`、CPU 24 条通道（x16+x4+x4）够用、
+无 USB4/扩展卡抢通道、显卡支持 x16、Replay 0。可能是物理层信号完整性，
+或一次性的降级状态被重训练纠正。
+
+### 4. fast-upload 日志有 300 条上限，会误导人
+
+`src/llama-context.cpp:3171` 的 `if (upload_dbg || fast_calls <= 300)` 只打印前 300 次。
+天哪，怎么会有这么坑的代码？改天改吧。
+
+### 5. PLE 是查表，不是每 token 全读
+
+我曾把 13.06 GiB 非专家权重全算作每 token 必读，得出「decode 瓶颈是显存带宽」的结论。
+实际 `per_layer_token_embd.weight`（10.73 GiB）按 token 查表，真实每 token 读取量：
+
+| 成分 | 16k ctx | 128k ctx |
+|---|---|---|
+| attention + output 权重 | ~2.0 GiB | ~2.0 GiB |
+| MoE 激活专家（288 × 1.625 MiB） | 0.47 GiB | 0.47 GiB |
+| PLE 查表 | ~47 KB | ~47 KB |
+| KV cache | ~0.38 GiB | ~3.02 GiB |
+| **合计** | **~2.85 GiB** | **~5.49 GiB** |
+
+对应显存带宽利用率仅 **24%–46%**，PCIe 约 38%，**两者都不是瓶颈，瓶颈在计算本身**。
+MoE 激活专家占每 token 读取量的 16%，所以 MoE cache 的理论收益上限是 16%，
+且实测 banks 3.5→4.1 GiB 提速为 0，说明在当前命中率下已经饱和。
+
+### 6. 编译必须加 `-DLLAMA_USE_PREBUILT_UI=OFF`
+
+不加会从 HF 拉 b71 版 UI 资源（`_app/immutable/` 新结构），与本仓库 `scripts/ui-assets.cmake`
+校验脚本要的 `bundle[hash].js` / `workbox[hash].js` 对不上，报 `UI: missing required asset(s)`。
+只用 HTTP API 不需要 Web UI。

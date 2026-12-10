@@ -118,7 +118,7 @@ cd llama.cpp && git log --oneline | head -70
 
 ```
 # 1) 放 token
-#    C:\src\qwen38\logs\hf-token.txt，内容是 hf_xxx（纯文本，无 BOM）
+#    %SRC_ROOT%\qwen38\logs\hf-token.txt，内容是 hf_xxx（纯文本，无 BOM）
 # 2) 下载（脚本会自动带 Authorization 头）
 python src/qwen38/scripts/_dl_orca.py
 # 3) 校验 sha256
@@ -140,8 +140,8 @@ python src/qwen38/scripts/verify_orca.py
 
 ```
 # 目录约定（默认值是开发机上的路径，按需改）
-set QWEN38_BIN=C:\src\llama.cpp\build\bin\llama-server.exe
-set QWEN38_WORKDIR=C:\src\qwen38
+set QWEN38_BIN=%SRC_ROOT%\llama.cpp\build\bin\llama-server.exe
+set QWEN38_WORKDIR=%SRC_ROOT%\qwen38
 set QWEN38_MODEL_ROOT=F:\models
 ```
 
