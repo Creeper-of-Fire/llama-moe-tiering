@@ -43,6 +43,24 @@ REM GPU-side MoE cache lookup (init_fetch) and with it the "mismatched hits" det
 REM Measured at 16k, warm: prefill 2912.6 -> 3128-3353 t/s, decode 55.5 -> 71.3-72.2 t/s.
 set LLAMA_MOE_PRIVATE_EXPERTS=36
 
+REM ---- optional vision ----
+REM QWEN4_MMPROJ : absolute path to the mmproj projector. NOT in the repo.
+REM                 Vision input is enabled only when it is set and the file exists.
+REM QWEN4_MMPROJ_GPU : set to 1 to offload the projector to the GPU. By default it stays in
+REM                 host memory (--no-mmproj-offload). Measured on a 4k prompt + one image:
+REM                 prefill 1406.6 -> 690.5 t/s, decode 74.0 -> 73.3 t/s (unchanged),
+REM                 VRAM 15737 -> 15337 MiB, and the decoded image is identical.
+
+set "QWEN4_VISION_ARGS="
+if not defined QWEN4_MMPROJ goto :no_vision
+if not exist "%QWEN4_MMPROJ%" (
+    echo [WARN] QWEN4_MMPROJ not found: "%QWEN4_MMPROJ%" -- starting without vision
+    goto :no_vision
+)
+set "QWEN4_VISION_ARGS=--mmproj "%QWEN4_MMPROJ%""
+if not defined QWEN4_MMPROJ_GPU set "QWEN4_VISION_ARGS=%QWEN4_VISION_ARGS% --no-mmproj-offload"
+:no_vision
+
 REM -cmoe : all MoE experts stay page-locked in host memory (11.28 GiB).
 REM         This is the fork design: GPU holds non-expert weights + MoE cache of hot experts.
 REM         With -ncmoe 0 the 13.4 GB of experts on the GPU left no room for the cache
@@ -67,6 +85,7 @@ REM --spec-type none : ngram x5 and draft-mtp all measured net negative.
   --ctx-checkpoints 0 ^
   --parallel 1 ^
   --jinja ^
-  --host 127.0.0.1 --port 8081
+  --host 127.0.0.1 --port 8081 ^
+  %QWEN4_VISION_ARGS%
 
 if errorlevel 1 pause

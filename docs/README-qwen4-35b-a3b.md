@@ -42,6 +42,7 @@ PLE 占非专家权重的 82%，但它是**按 token 查表**的（实测工作�
 |---|---|---|
 | `Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf` | 19.11 GiB | 主模型 |
 | `Qwen4-35B-A3B-PLE-IQ4_NL.gguf` | 10.73 GiB | PLE 分片，用 `--ple` 挂载 |
+| `mmproj-Qwen4-35B-A3B-Q8_0.gguf` | 585.7 MiB | 视觉 projector，用 `--mmproj` 挂载（可选） |
 
 **两种打包方式都实测过**（底层同一份权重）：
 
@@ -74,6 +75,54 @@ qwen4-35b-a3b\runtime\start-fork.bat
 | `-ctk/-ctv` | q8_0 | 量化 KV，−1.3% 速度换 −42% 上下文占用 |
 | `--spec-type` | none | ngram ×5 与 draft-mtp 全部实测净负收益 |
 | `--parallel` | 1 | 单 slot。多 slot 会把 KV cache 切成多份，挤掉专家 |
+
+### 多模态（图片 / 视频，可选）
+
+`start-fork.bat` 支持读图，用环境变量开启（projector 不在包内）：
+
+```bat
+set "QWEN4_MMPROJ=X:\path\to\mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+qwen4-35b-a3b\runtime\start-fork.bat
+```
+
+设了 `QWEN4_MMPROJ` 且文件存在才挂 `--mmproj`，否则打 WARN 照常启动纯文本（行为与未改之前一致）。
+默认把 projector 留在主机内存（`--no-mmproj-offload`）；设 `QWEN4_MMPROJ_GPU=1` 才 offload 到 GPU。
+
+projector 取自 `ggml-org/Qwen4-35B-A3B-GGUF` 的 `mmproj-Qwen4-35B-A3B-Q8_0.gguf`。
+它的视觉塔是未修改的 Qwen3-VL ViT（`clip.projector_type = qwen3vl_merger`，
+27 层 / 1152 维 / 768 px / 334 张量），本仓库的 clip 已支持该类型，无需改动。
+
+| 参数 | 作用 |
+|---|---|
+| `--mmproj <file>` | 挂载 projector |
+| `--no-mmproj-offload` | mmproj 留在 CPU，省约 0.9 GB 显存 |
+| `--image-min-tokens` / `--image-max-tokens` | 每张图的 token 数上下限 |
+| `--video-fps` / `--video-ffmpeg-dir` | 视频抽帧率（默认 4.0）与 ffmpeg 位置 |
+
+三次实测（原配置 128k + ub 16384 + cache 8192 直接加 `--mmproj`，单张 121 KB jpeg；第三列额外加 `--no-mmproj-offload`）：
+
+| 项 | 短提问 + 图 | 4k 语料 + 图 | 4k 语料 + 图（mmproj 塞内存） |
+|---|---|---|---|
+| prompt tokens | 330（图像约 300） | 4435（文本约 4096 + 图像约 300） | 4435（同左） |
+| prefill | 1873.17 ms = **176.2 t/s** | 3153.00 ms = **1406.6 t/s** | 6422.51 ms = **690.5 t/s** |
+| decode | 669.81 ms / 48 tok = **70.2 t/s** | 851.03 ms / 64 tok = **74.0 t/s** | 859.80 ms / 64 tok = **73.3 t/s** |
+| 显存 | 15582 / 16376（剩 794 MiB） | 15737 / 16376（剩 639 MiB） | 15337 / 16376（剩 1039 MiB） |
+| 空闲内存 | 0.96 GB | 0.91 GB | 1.06 GB |
+
+三次都准确读出了图片（1969-07-21《纽约时报》登月头版），输出逐字一致。
+
+可能和单shot的体量太低也有关系：token 数从 330 涨到 4435（13 倍），prefill 从 176.2 提到 1406.6 t/s（8 倍），
+decode 基本没变（70.2 → 74.0）。330 个 token 喂不饱 `-ub 16384`，4435 个就接近纯文本 128k 的 3772 t/s，
+剩余差距是 mtmd 图像编码开销。效果不算很好，我们的项目在这方面也没做啥优化。
+
+推荐mmproj 塞内存（`--no-mmproj-offload`）：prefill 1406.6 → 690.5 t/s，差的 3.3 s 全是 clip 在 CPU 上编码图像；
+decode 74.0 → 73.3 t/s 完全不受影响（decode 阶段不碰视觉编码器），显存省 400 MiB、内存多 0.15 GB。
+反正读图是一次性的——图像只在 prefill 编码一次，decode 不再付这个代价，所以 `start-fork.bat` 默认就这么配。
+
+> 可以自己测试一下放在哪里性能最好，如果显存比较多的话，放在显存也无非就是降点缓存率，但我们本身缓存命中率就挺高。
+> 放在内存好像也没啥问题。这是一个很简单的开关，就自己优化吧。
+
+**这里没做太充分的测试**：只跑了三组、单张图、单一量化档，多图 / 视频 / 更长上下文都没验证。
 
 ### 不要用的配置
 
