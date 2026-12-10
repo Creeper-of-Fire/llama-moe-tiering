@@ -3617,7 +3617,7 @@ common_speculative_init_result::common_speculative_init_result(
             mparams.tensor_buft_overrides = tbo.data();
         }
 
-        llama_model * model_dft = llama_model_load_from_file(model_path.c_str(), mparams);
+        llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
         if (model_dft == NULL) {
             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
             return;
