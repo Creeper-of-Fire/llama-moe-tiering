@@ -18,7 +18,7 @@ if not defined QWEN4_MODEL (
 
 if not exist "%QWEN4_BIN%" (
     echo [ERROR] llama-server.exe not found at "%QWEN4_BIN%".
-    echo         Build it first (see README), or set QWEN4_BIN.
+    echo         Build it first -- see README, or set QWEN4_BIN.
     exit /b 1
 )
 
