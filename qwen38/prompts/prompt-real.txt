@@ -1,0 +1,637 @@
+# FILE: C:\src\llama.cpp\README.md
+# llama.cpp
+
+![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
+
+<div align="center">
+
+<b>LLM inference in C/C++</b>
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?filter=v*&color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v0)
+[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
+[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
+[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
+[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+
+[ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/issues?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3Aallozaur%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Alhez%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+
+</div>
+
+## Quick start
+
+A few options to get `llama.cpp` installed on your machine:
+
+```bash
+# curl
+curl -LsSf https://llama.app/install.sh | sh
+
+# powershell
+irm https://llama.app/install.ps1 | iex
+```
+
+- Visit https://llama.app and follow the instructions
+- Run with Docker - see our [Docker documentation](docs/docker.md)
+- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
+- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+
+Once installed:
+
+```sh
+# Download and run a model directly from Hugging Face
+llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+
+# Launch OpenAI-compatible API server
+llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```
+
+<table align="center">
+    <tr>
+        <td align="center" width=50%>
+            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
+            <i>VLM session with <b>llama cli</b></i>
+        </td>
+        <td align="center">
+            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
+            <i>Built-in web UI against <b>llama serve</b></i>
+        </td>
+    </tr>
+<table>
+
+## Description
+
+The main goal of `llama.cpp` is to enable LLM (and VLM) inference with minimal setup and state-of-the-art performance on
+a wide range of hardware - locally and in the cloud.
+
+- Plain C/C++ implementation without any dependencies
+- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
+- AVX, AVX2, AVX512 and AMX support for x86 architectures
+- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
+- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
+- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
+- Vulkan and SYCL backend support
+- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
+
+The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-org/ggml) library.
+
+## Supported backends
+
+| Backend | Target devices |
+| --- | --- |
+| [BLAS](docs/build.md#blas-build) | All |
+| [BLIS](docs/backend/BLIS.md) | All |
+| [CANN](docs/build.md#cann) | Ascend NPU |
+| [CUDA](docs/build.md#cuda) | Nvidia GPU |
+| [HIP](docs/build.md#hip) | AMD GPU |
+| [Hexagon](docs/backend/snapdragon/README.md) | Snapdragon |
+| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
+| [MUSA](docs/build.md#musa) | Moore Threads GPU |
+| [Metal](docs/build.md#metal-build) | Apple Silicon |
+| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
+| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
+| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
+| [SYCL](docs/backend/SYCL.md) | Intel GPU |
+| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
+| [Vulkan](docs/build.md#vulkan) | GPU |
+| [WebGPU](docs/build.md#webgpu) | All |
+| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
+
+## Documentation
+
+#### Tools
+
+- [cli](tools/cli/README.md)
+- [completion](tools/completion/README.md)
+- [server](tools/server/README.md)
+- [GBNF grammars](grammars/README.md)
+
+#### Development
+
+- [How to build](docs
+# FILE: C:\src\llama.cpp\docs\build.md
+# Build llama.cpp locally
+
+The main product of this project is the `llama` library. Its C-style interface can be found in [include/llama.h](../include/llama.h).
+
+The project also includes many example programs and tools using the `llama` library. The examples range from simple, minimal code snippets to sophisticated sub-projects such as an OpenAI-compatible HTTP server.
+
+**To get the Code:**
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp
+cd llama.cpp
+```
+
+The following sections describe how to build with different backends and options.
+
+* [CPU Build](#cpu-build)
+* [BLAS Build](#blas-build)
+* [Metal Build](#metal-build)
+* [SYCL](#sycl)
+* [CUDA](#cuda)
+* [MUSA](#musa)
+* [HIP](#hip)
+* [Vulkan](#vulkan)
+* [CANN](#cann)
+* [ZenDNN](#zendnn)
+* [Arm  KleidiAI ](#arm-kleidiai)
+* [OpenCL](#opencl)
+* [Android](#android-1)
+* [OpenVINO](#openvino)
+* [Hexagon](#hexagon)
+* [Notes about GPU-accelerated backends](#notes-about-gpu-accelerated-backends)
+
+## CPU Build
+
+Build llama.cpp using `CMake`:
+
+```bash
+cmake -B build
+cmake --build build --config Release
+```
+
+**Notes**:
+
+- For faster compilation, add the `-j` argument to run multiple jobs in parallel, or use a generator that does this automatically such as Ninja. For example, `cmake --build build --config Release -j 8` will run 8 jobs in parallel.
+- For faster repeated compilation, install [ccache](https://ccache.dev/)
+- For debug builds, there are two cases:
+
+    1. Single-config generators (e.g. default = `Unix Makefiles`; note that they just ignore the `--config` flag):
+
+       ```bash
+       cmake -B build -DCMAKE_BUILD_TYPE=Debug
+       cmake --build build
+       ```
+
+    2. Multi-config generators (`-G` param set to Visual Studio, XCode...):
+
+       ```bash
+       cmake -B build -G "Xcode"
+       cmake --build build --config Debug
+       ```
+
+    For more details and a list of supported generators, see the [CMake documentation](https://cmake.org/cmake/help/latest/manual/cmake-generators.7.html).
+- For static builds, add `-DBUILD_SHARED_LIBS=OFF`:
+  ```
+  cmake -B build -DBUILD_SHARED_LIBS=OFF
+  cmake --build build --config Release
+  ```
+
+- Building for Windows (x86, x64 and arm64) with MSVC or clang as compilers:
+    - Install Visual Studio 2022, e.g. via the [Community Edition](https://visualstudio.microsoft.com/vs/community/). In the installer, select at least the following options (this also automatically installs the required additional tools like CMake,...):
+    - Tab Workload: Desktop-development with C++
+    - Tab Components (select quickly via search): C++-_CMake_ Tools for Windows, _Git_ for Windows, C++-_Clang_ Compiler for Windows, MS-Build Support for LLVM-Toolset (clang)
+    - Please remember to always use a Developer Command Prompt / PowerShell for VS2022 for git, build, test
+    - For Windows on ARM (arm64, WoA), build with:
+      ```bash
+      cmake --preset arm64-windows-llvm-release -D GGML_OPENMP_FETCH=ON
+      cmake --build build-arm64-windows-llvm-release
+      ```
+      - Use `ARM64 Native Tools Command Prompt for VS 2022` if you are building on an ARM64 machine.
+      - `GGML_OPENMP_FETCH` downloads the official LLVM OpenMP runtime and requires Clang, 7-Zip and network access during configuration. CMake selects the runtime from the target architecture, so this also works when cross-compiling for WoA from x64. The extracted header, import library, DLL and OpenMP license are placed under `build/_deps`. The build copies `libomp.dll` and `LICENSE-LLVM-OpenMP` to the runtime output directory and installs them together. Omit the option to use CMake's normal OpenMP detection, or pass `-D GGML_OPENMP=OFF` to disable OpenMP.
+    - For building with ninja generator and clang compiler as default:
+      - Set path:
+        ```
+        set LIB=C:\Program Files (x86)\Windows Kits\10\Lib\10.0.22621.0\um\x64;C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.41.34120\lib\x64\uwp;C:\Program Files (x86)\Windows Kits\10\Lib\10.0.22621.0\ucrt\x64
+        ```
+      - Run:
+        ```bash
+        cmake --preset x64-windows-llvm-release
+        cmake --build build-x64-windows-llvm-release
+        ```
+- If you want HTTPS/TLS features, you may install OpenSSL development libraries. If not installed, the project will build and run without SSL support.
+  - **Debian / Ubuntu:** `sudo apt-get install libssl-dev`
+  - **Fedora / RHEL / Rocky / Alma:** `sudo dnf install openssl-devel`
+  - **Arch / Manjaro:** `sudo pacman -S openssl`
+
+## BLAS Build
+
+Building the program with BLAS support may lead to some performance improvements in prompt processing using batch sizes higher than 32 (the default is 512). Using BLAS doesn't affect the generation performance. There are currently several different BLAS implementations available for build and use:
+
+### Accelerate Framework
+
+This is only available on Mac PCs and it's enabled by default. You can just build using the normal instructions.
+
+### OpenBLAS
+
+This provides BLAS acceleration using only the CPU. Make sure to have OpenBLAS installed on your machine.
+
+- Using `CMake` on Linux:
+
+    ```bash
+    cmake -B build -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS
+    cmake --build build --config Release
+    ```
+
+### BLIS
+
+Check [BLIS.md](./backend/BLIS.md) for more information.
+
+### AMD AOCL-BLAS
+
+For AMD CPU inference, the [ZenDNN backend](#zendnn) is recommended. AOCL-BLAS is also available as a vendor option for the generic `GGML_BLAS` backend.
+
+Source `amd-libs.cfg` from your AOCL install (MT tree by default), then build (CMake 3.27+ recommended for the `AOCL` / `AOCL_mt` vendors):
+
+```bash
+source /opt/aocl/<version>/aocc/MT/amd-libs.cfg   # adjust path; ST tree uses .../ST/amd-libs.cfg
+cmake -B build -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=AOCL_mt -DBLAS_INCLUDE_DIRS="${AOCL_ROOT}/include" -DGGML_NATIVE=ON
+cmake --build build --config Release
+```
+
+Full steps, threading notes, and a fallback for older CMake: [AOCL.md](./backend/AOCL.md).
+
+### Intel oneMKL
+
+Building through oneAPI compilers w
+# FILE: C:\src\qwen38\FINDINGS.md
+# Qwen3.8-Flash-Next    Windows prefill           
+
+  : 2025-xx, fork `C:\src\llama.cpp` (base c7dfe08 + 65 patches)
+
+---
+
+## 1.          256k / 64k ctx    
+
+   micro-batch   prefill   :
+
+```
+T(ub) = T_dma + T_kernel(ub)
+T_dma    = 1490 ms      (39.97 GiB      H2D, 28.8 GB/s,   ub   )
+T_kernel = 0.235 ms   ub  (GPU MoE kernel; 256k ctx    0.274 ms/token)
+```
+
+  : `t/s = ub*1000 / T(ub)`
+
+| ub |    t/s |    t/s |
+|----|----------|----------|
+| 2048 | 1108 | 1007 |
+| 4096 | 1670 | 1554 / 1558 |
+| 8192 | 2398 | 2194 / 2194 |
+| 16384| 3068 | 2567 |
+
+**  : DMA       (28.8 GB/s)     DMA   kernel    **
+
+---
+
+## 2.              
+
+|    |    |
+|------|------|
+| `cudaHostRegister`   file-backed mmap    | ** **    11.25   28.79 GB/s      `h2d_bw.exe` 5    + `h2d_bw2.exe`       |
+|                pin | **   **    VirtualAlloc+register 28.48 GB/s     pin       40 GiB commit |
+| pin       (   0.00 s) | ** ** `cudaPointerGetAttributes`   `cudaMemoryTypeHost` 144 ranges/39.97 GiB    4.6 ms |
+| WDDM         DMA | ** ** MoE cache 1k/4k/8k/16k   prefill    1555 t/s VRAM 40.7% 77.5%     |
+| `LLAMA_MOE_CACHE_FETCH=1`    commit | ** ** pin file-backed      private commit    WS +17 GiB       WDDM      1:1   commit |
+| 256k    MoE cache    | ** ** 256k   compute buffer = 15131 MiB (ub=8192) QSA indexer        n_ctx ub    |
+
+---
+
+## 3.        
+
+1. **DMA 1490 ms/micro-batch**      micro-batch     39.97 GiB        VRAM 
+       :    ub (  )     (Phase C) 
+2. **Kernel 0.235 ms/token**   GPU MoE    
+
+  **    **     CUDA stream     compute buffer  
+  **     = max(1490, 0.235 ub)   ub=8192   4256 t/s 1.94x **
+
+---
+
+## 4.       prefill            
+
+### 4.1      
+- `moe_stream_backend`:    GPU   **    ggml CUDA backend**      CUDA stream MoE cache     `pf_backend`      
+- `moe_stream_bufs[2]`: 2   852.6 MiB   device staging    gate_up/up/down         
+- `moe_stream_up_ev[2]`:          moe_stream_backend   record  
+- `moe_stream_cmp_ev[2]`:           backend   record  
+
+### 4.2     
+graph   `build_lora_mm_id()`     `ggml_mul_mat_id(ctx0, w, cur, ids)` `w`   host   
+  scheduler    host weight      `llama_context::sched_copy_experts`           39.97 GiB  
+
+  :
+1. `build_lora_mm_id`: prefill         staging    slots   `ids`          
+        host       graph **      **        trigger 
+2. **trigger**:     graph        host      **1    **   dummy   
+       `ggml_add(ctx0, dummy, ggml_view_1d(host_experts,1,0))`  
+     scheduler      host weight          1    
+        `src->data`      host      data   layer       
+3. **         **:
+   ```
+   //     staging[il%2]     stream
+   ggml_backend_tensor_set_async(moe_stream_backend, staging[il%2][t], src_host[t], 0, nbytes);
+   ggml_backend_event_record(moe_stream_up_ev[il%2], moe_stream_backend);
+   ggml_backend_event_wait(main_backend, moe_stream_up_ev[il%2]);   //       
+   //    buffer             (il-2)     
+   if (il >= 2) ggml_backend_event_wait(moe_stream_backend, moe_stream_cmp_ev[(il-2)%2]);
+   ```
+4. **    **:    "          kernel     "     
+      `il+1`      `ggml_backend_event_record(moe_stream_cmp_ev[il%2], main_backend)`
+         il    kernel          
+
+### 4.3 VRAM   
+- staging: 2   852.6 = 1705 MiB
+- scheduler compute buffer **  ** 852.6 MiB            
+-      +852 MiB
+
+### 4.4    
+-       layout     staging      gate_up / up / down        
+- trigger dummy      graph           1    add           greedy     token    
+-      upload_ev[il%2]   cmp_ev[il%2]   slot          
+
+---
+
+## 5.            
+
+### 64k ctx
+```
+-m <shard1> -c 65536 -ngl 99 --cpu-moe -lm mmap --moe-cache-mib 11000 -ub 16384 -b 16384 -np 1 --reasoning off
+env: LLAMA_MOE_CACHE_FETCH=1 LLAMA_MOE_CACHE_PIN=1 LLAMA_GRAPH_CACHE=16 LLAMA_MOE_UPLOAD_MIN_TOKENS=256
+  prefill 2567 t/s (30k prompt), VRAM 28032 MiB (86%)
+```
+
+### 256k ctx      
+```
+-c 262144 -ub 8192 --moe-cache-mib 2500    prefill 2194 t/s, VRAM 30162 MiB (92.5%)
+-c 262144 -ub 4096 --moe-cache-mib 4000    prefill 1558 t/s, VRAM 24158 MiB (74.1%)
+```
+
+###         
+- `src/llama-context.cpp` `sched_copy_experts`:         `LLAMA_MOE_UPLOAD_MIN_TOKENS`    256 
+     ids readback + `ggml_backend_synchronize` greedy         token    +1%~+6.6%
+       "      D2D"      1.92/50.98 GiB    MoE cache   slot map   prefill          
+         2544 vs 2567                
+- `ggml/src/ggml-backend.cpp`: `GGML_SCHED_HW_PROF`       event-wait / callback 
+- `ggml/src/ggml-cuda/ggml-cuda.cu`: `cudaHostRegister`    `cudaPointerGetAttributes`     pin
+- `ggml/src/ggml-backend.cpp`: `GGML_SCHED_PROF_SYNC=1`   split        GPU          
+
+## 6.           
+
+| ctx | ub | moe-cache-mib | prefill | VRAM |
+|-----|----|---------------|---------|------|
+| 65536 | 16384 | 11000 | **2544 t/s** | 28032 MiB (86%) |
+| 65536 | 8192  | 15000 | 2194 t/s | 27036 (83%) |
+| 262144| 8192  | 2500  | **2108 t/s** | 30162 (92.5%) |
+| 262144| 4096  | 4000  | 1558 t/s | 24158 (74%) |
+
+  :
+- 256k   compute buffer      ub=4096   7733 MiB ub=8192   15131 MiB ub=16384       
+- MoE cache      256k + ub=8192 + cache=6000   VRAM 98.4%   prefill    197 t/s
+- 64k + ub=16384 + cache=22000       OOM 
+
+  :
+```
+llama-server.exe -m <shard1> -c 262144 --port 8091 --host 127.0.0.1 -np 1 --reasoning off \
+  -ngl 99 --cpu-moe -lm mmap --moe-cache-mib 2500 -ub 8192 -b 8192 -lv 4
+env: LLAMA_MOE_CACHE_FETCH=1  LLAMA_MOE_CACHE_PIN=1  LLAMA_GRAPH_CACHE=16  LLAMA_MOE_UPLOAD_MIN_TOKENS=256
+```
+
+
+---
+
+## 7.      commit          2026-11-12 
+
+###   
+-       server    commit   5~35 GB  **    ** 10        141 GB private memory
+- commit    166.9 GB         server      `cudaMalloc: out of memory` `ggml_init`   `GGML_ASSERT(ctx->mem_buffer != NULL)` 
+-        `TerminateProcess`    *Access is denied*                **       **
+
+###   
+1. `cudaHostRegister()`    **    ** mmap      Windows/WDDM       **      ** 
+   -          commit              **  **
+   -           `0x7FFFFFFF`   **    **
+2. moe-cache   `pin_host_experts()`  **  **     40 GiB    36.9 GiB   mmap       
+
+###           
+- `ggml/src/ggml-backend.cpp`    `ggml_backend_cpu_b
+# FILE: C:\src\llama.cpp\ggml\src\ggml-alloc.c
+#include "ggml-alloc.h"
+#include "ggml-backend-impl.h"
+#include "ggml.h"
+#include "ggml-impl.h"
+
+#include <assert.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define MAX_FREE_BLOCKS 256
+
+//#define GGML_ALLOCATOR_DEBUG
+
+//#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
+#define AT_PRINTF(...)
+
+// ops that return true for this function must not use restrict pointers for their backend implementations
+bool ggml_op_can_inplace(enum ggml_op op) {
+    switch (op) {
+        case GGML_OP_FILL:
+        case GGML_OP_SCALE:
+        case GGML_OP_DIAG_MASK_ZERO:
+        case GGML_OP_DIAG_MASK_INF:
+        case GGML_OP_ADD:
+        case GGML_OP_ADD_ID:
+        case GGML_OP_ADD1:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_LOG:
+        case GGML_OP_UNARY:
+        case GGML_OP_ROPE:
+        case GGML_OP_ROPE_BACK:
+        case GGML_OP_SILU_BACK:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_RMS_NORM_BACK:
+        case GGML_OP_CLAMP:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_SOFT_MAX_BACK:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+static size_t aligned_offset(const void * buffer, size_t offset, size_t alignment) {
+    assert(alignment && !(alignment & (alignment - 1))); // power of 2
+    size_t align = (alignment - (((uintptr_t)buffer + offset) % alignment)) % alignment;
+    return offset + align;
+}
+
+// tallocr
+
+struct ggml_tallocr ggml_tallocr_new(ggml_backend_buffer_t buffer) {
+    void * base = ggml_backend_buffer_get_base(buffer);
+    size_t align = ggml_backend_buffer_get_alignment(buffer);
+
+    assert(align && !(align & (align - 1))); // power of 2
+
+    struct ggml_tallocr talloc = (struct ggml_tallocr) {
+        /*.buffer    = */ buffer,
+        /*.base      = */ base,
+        /*.alignment = */ align,
+        /*.offset    = */ aligned_offset(base, 0, align),
+    };
+    return talloc;
+}
+
+enum ggml_status ggml_tallocr_alloc(struct ggml_tallocr * talloc, struct ggml_tensor * tensor) {
+    size_t size = ggml_backend_buffer_get_alloc_size(talloc->buffer, tensor);
+    size = GGML_PAD(size, talloc->alignment);
+
+    if (talloc->offset + size > ggml_backend_buffer_get_size(talloc->buffer)) {
+        GGML_LOG_ERROR("%s: not enough space in the buffer to allocate %s (needed %zu, available %zu)\n",
+                __func__, tensor->name, size, ggml_backend_buffer_get_size(talloc->buffer) - talloc->offset);
+        GGML_ABORT("not enough space in the buffer");
+    }
+
+    void * addr = (char *)ggml_backend_buffer_get_base(talloc->buffer) + talloc->offset;
+    talloc->offset += size;
+
+    assert(((uintptr_t)addr % talloc->alignment) == 0);
+
+    return ggml_backend_tensor_alloc(talloc->buffer, tensor, addr);
+}
+
+// dynamic tensor allocator
+
+#define GGML_VBUFFER_MAX_CHUNKS 16
+
+// relative memory address within an allocation that can be split into multiple buffers (chunks)
+struct buffer_address {
+    int chunk;     // index of a backend buffer
+    size_t offset; // local memory offset within the buffer
+};
+
+static const struct buffer_address GGML_BUFFER_ADDRESS_INVALID = { -1, SIZE_MAX };
+
+static bool ggml_buffer_address_less(struct buffer_address a, struct buffer_address b) {
+    return a.chunk != b.chunk ? a.chunk < b.chunk : a.offset < b.offset;
+}
+
+struct free_block {
+    size_t offset;
+    size_t size;
+};
+
+struct tallocr_chunk {
+    struct free_block free_blocks[MAX_FREE_BLOCKS];
+    int n_free_blocks;
+    size_t max_size;
+};
+
+struct ggml_dyn_tallocr {
+    size_t alignment;
+    size_t max_chunk_size;
+    struct tallocr_chunk * chunks[GGML_VBUFFER_MAX_CHUNKS];
+    int n_chunks;
+
+#ifdef GGML_ALLOCATOR_DEBUG
+    struct {
+        const struct ggml_tensor * tensor;
+        struct buffer_address addr;
+    } allocated_tensors[1024];
+#endif
+};
+
+static void ggml_dyn_tallocr_insert_block(struct tallocr_chunk * chunk, size_t offset, size_t size) {
+    GGML_ASSERT(chunk->n_free_blocks < MAX_FREE_BLOCKS && "out of free blocks");
+    // insert the new block in the correct position to keep the array sorted by address (to make merging blocks faster)
+    int insert_pos = 0;
+    while (insert_pos < chunk->n_free_blocks && chunk->free_blocks[insert_pos].offset < offset) {
+        insert_pos++;
+    }
+    // shift all blocks from insert_pos onward to make room for the new block
+    for (int i = chunk->n_free_blocks; i > insert_pos; i--) {
+        chunk->free_blocks[i] = chunk->free_blocks[i-1];
+    }
+    // insert the new block
+    chunk->free_blocks[insert_pos].offset = offset;
+    chunk->free_blocks[insert_pos].size = size;
+    chunk->n_free_blocks++;
+}
+
+static void ggml_dyn_tallocr_remove_block(struct tallocr_chunk * chunk, int idx) {
+    // shift all elements after idx by 1 to the left, overwriting the element at idx
+    for (int i = idx; i < chunk->n_free_blocks - 1; i++) {
+        chunk->free_blocks[i] = chunk->free_blocks[i+1];
+    }
+    chunk->n_free_blocks--;
+}
+
+static int ggml_dyn_tallocr_new_chunk(struct ggml_dyn_tallocr * alloc, size_t min_size) {
+    if (alloc->n_chunks >= GGML_VBUFFER_MAX_CHUNKS) {
+        return -1;
+    }
+    struct tallocr_chunk * chunk = calloc(1, sizeof(struct tallocr_chunk));
+    chunk->n_free_blocks = 1;
+    chunk->free_blocks[0].offset = 0;
+    // available space in a chunk is limited to max_chunk_size, but can be higher if:
+    // 1. a single tensor exceeds the maximum, and cannot fit any other way
+    // 2. we are running out of chunks
+    // backends will either manage to allocate the larger size, or report an error.
+    chunk->free_blocks[0].size = MAX(min_size, alloc->max_chunk_size);
+    if (alloc->n_chunks == GGML_VBUFFER_MAX_CHUNKS - 1) {
+        chunk->free_blocks[0].size = SIZE_MAX/2;
+    }
+    alloc->chunks[alloc->n_chunks] = chunk;
+    alloc->n_chunks++;
+    return alloc->n_chunks - 1;
+}
+
+#ifdef GGML_ALLOCATOR_DEBUG
+static void
+# FILE: C:\src\qwen38\run-manual.ps1
+# Manual run with a commit timeline (samples every 200 ms) to see where the memory goes.
+param(
+  [int]$Port = 8220,
+  [int]$Ctx = 16384,
+  [int]$Ub = 4096,
+  [int]$CacheMiB = 8000,
+  [int]$ResidentMiB = 0,
+  [int]$Stream = 1,
+  [int]$PrivateLayers = 48,
+  [int]$PromptLen = 1500,
+  [int]$TimeoutSec = 300,
+  [string]$PromptFile = "",
+  [int]$NPredict = 96,
+  [int]$Fetch = 1,
+  [int]$Shrink = 1,
+  [string]$Draft = "",
+  [string]$DraftArgs = "",
+  [string]$Extra = ""
+)
+$bin = "C:\src\llama.cpp\build\bin\llama-server.exe"
+$md  = "F:\models\qwen38-fn-uncensored"
+
+function Get-CommitGB {
+  $os = Get-CimInstance Win32_OperatingSystem
+  return (($os.TotalVirtualMemorySize-$os.FreeVirtualMemory)/1MB)
+}
+
+Get-Process llama-server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+$base = Get-CommitGB
+Write-Host ("baseline commit {0:N1} GB" -f $base)
+
+$env:LLAMA_MOE_CACHE_FETCH="$Fetch"; $env:LLAMA_MOE_CACHE_PIN="1"; $env:LLAMA_GRAPH_CACHE="16"
+$env:LLAMA_SCHED_SHRINK_AFTER_PREFILL="$Shrink"
+$env:LLAMA_MOE_UPLOAD_MIN_TOKENS="256"
+$env:LLAMA_MOE_RESIDENT="-1"; $env:LLAMA_MOE_RESIDENT_MIB="$ResidentMiB"
+$env:LLAMA_MOE_STREAM_UPLOAD="$Stream"
+$env:LLAMA_MOE_PRIVATE_EXPERTS="$PrivateLayers"
+foreach ($v in @("LLAMA_MOE_UPLOAD_HOST_SYNC","LLAMA_MOE_UPLOAD_CHECK","GGML_SCHED_COPY_REUSE_OFFSET",
+                 "LLAMA_MOE_COPY_PROF","LLAMA_MOE_UPLOAD_EVT_PROF","GGML_SCHED_LOG_COPIES","GGML_SCHED_PROF",
+                 "GGML_SCHED_HW_PROF","GGML_SCHED_TIME","LLAMA_MOE_CACHE_LOG","GGML_SCHED_LOG_REUSE",
+                 "GGML_SCHED_LOG_STAGE")) {
+    Remove-Item ("Env:" + $v) -ErrorAction SilentlyContinue
+}
+if ($Extra -ne "") {
+    foreach ($kv in $Extra.Split(' ')) {
+        if ($kv -match '^([^=]+)=(.*)$') { Set-Item ("Env:" + $m
