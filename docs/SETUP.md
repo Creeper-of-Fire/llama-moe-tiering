@@ -142,14 +142,14 @@ python src/qwen38/scripts/verify_orca.py
 # 目录约定（默认值是开发机上的路径，按需改）
 set QWEN38_BIN=%SRC_ROOT%\llama.cpp\build\bin\llama-server.exe
 set QWEN38_WORKDIR=%SRC_ROOT%\qwen38
-set QWEN38_MODEL_ROOT=F:\models
+set QWEN38_MODEL_ROOT=%MODEL_ROOT%
 ```
 
 启动：
 
 ```
 powershell -File src\qwen38\runtime\start-local.ps1 ^
-  -Model "F:\models\qwen38-fn-uncensored-orca\IQ4_XS\Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00001-of-00003.gguf" ^
+  -Model "%MODEL_ROOT%\qwen38-fn-uncensored-orca\IQ4_XS\Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00001-of-00003.gguf" ^
   -Ctx 262144 -Mode IQ4_XS -WaitSec 900
 ```
 

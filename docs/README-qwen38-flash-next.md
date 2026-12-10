@@ -52,7 +52,7 @@ python qwen38/scripts/verify_orca.py   # sha256 校验
 
 ```powershell
 powershell -File qwen38\runtime\start-local.ps1 ^
-  -Model "F:\models\qwen38-fn-uncensored-orca\IQ4_XS\Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00001-of-00003.gguf" ^
+  -Model "%MODEL_ROOT%\qwen38-fn-uncensored-orca\IQ4_XS\Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00001-of-00003.gguf" ^
   -Ctx 262144 -Mode IQ4_XS -WaitSec 900
 ```
 

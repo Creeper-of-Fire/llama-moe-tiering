@@ -1228,7 +1228,7 @@ decode: 89 new tokens, the last forward missed 1.7% of its experts: the cache pa
 对照：现状（阈值 0）在 N=64 / 93 时是 **855 / 881 ms** ⇒ **cache 路径在 N=128 时（694 ms）仍然更快**，
 且 decode 稳定在 11–12 ms/tok。
 ⇒ `LLAMA_MOE_CACHE_MAX_TOKENS=128` 取在「实测明确获胜」区间内，**25k 级前缀必然走 prefill 路径**（不受影响）。
-（同一区间的阈值 0 对照组因 F: 盘无缓冲读卡死未取到，不影响结论：cache 路径在 N=128 时的 694 ms
+（同一区间的阈值 0 对照组因 <数据盘> 无缓冲读卡死未取到，不影响结论：cache 路径在 N=128 时的 694 ms
 已优于现状在更小 N 时的 881 ms。）
 
 ### AB11. 生产环境验证（`verify-threshold.ps1`，端口 8080，`Margin=4096 + vision + 阈值 16`）
@@ -1263,7 +1263,7 @@ decode: 20 new tokens, the last forward missed 31.7% of its experts: the cache p
 | 量化 | `ISTA-DASLab` 的 **GSQ-RCO**（标量量化 + RCO 预算约束的逐张量类型分配），`IQ3_XXS` 混合精度层 |
 | 消融 | **是** —— 拒答方向（rank-1 编辑 `W ← W − r(rᵀW)`）已从 48 层残差写入矩阵中移除 |
 | 发布方 | `KENIC-1/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF-IQ3_XXS`（与 `SC117/...-GSQ-RCO-abliterated-GGUF` 同源做法） |
-| 本地路径 | `F:\models\qwen38-fn-uncensored\IQ3_XXS\Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-0000{1,2}-of-00002.gguf` |
+| 本地路径 | `%MODEL_ROOT%\qwen38-fn-uncensored\IQ3_XXS\Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-0000{1,2}-of-00002.gguf` |
 
 GGUF 元数据里 `general.name` 仍是上游的 `Qwen3.8-Flash-Next GSQ-RCO`、`general.tags = [gsq-rco, ista-daslab]`、
 `quantize.imatrix.file = imatrix-qwen3.8-flash-next.gguf` —— **元数据没有写 abliterated**，
@@ -1367,11 +1367,11 @@ refused                      : 0
 python -m venv --system-site-packages %SRC_ROOT%\qwen38\venv
 %SRC_ROOT%\qwen38\venv\Scripts\python.exe -m pip install "huggingface-hub<2.0"
 
-# 2) 转换（约 40 min，峰值内存仅 2.6 GB，临时文件落 F:）
-$env:TEMP='F:\tmp'; $env:TMP='F:\tmp'
+# 2) 转换（约 40 min，峰值内存仅 2.6 GB，临时文件落 <数据盘>）
+$env:TEMP='%TMP_DIR%'; $env:TMP='%TMP_DIR%'
 %SRC_ROOT%\qwen38\venv\Scripts\python.exe %SRC_ROOT%\llama.cpp\convert_hf_to_gguf.py `
-  F:\models\qwen38-fn-uncensored-nvfp4\hf `
-  --outfile F:\models\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf `
+  %MODEL_ROOT%\qwen38-fn-uncensored-nvfp4\hf `
+  --outfile %MODEL_ROOT%\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf `
   --outtype bf16 --no-mtp --use-temp-file
 ```
 
@@ -1422,9 +1422,9 @@ $env:TEMP='F:\tmp'; $env:TMP='F:\tmp'
 
 ### AD6. 产物与用法
 
-- 新模型：`F:\models\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf`（99.45 GB）
+- 新模型：`%MODEL_ROOT%\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf`（99.45 GB）
 - `start-local.ps1` 新增 `-Model` 参数（可切模型，日志按模型名分文件）；
-  例：`.\start-local.ps1 -Model "F:\models\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf" -Ctx 131072`
+  例：`.\start-local.ps1 -Model "%MODEL_ROOT%\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf" -Ctx 131072`
 - mmproj 沿用原版（视觉塔未被消融、也未被量化，与基座一致）。
 - chat_template 与现有 GGUF 一致（xhigh / medium / low + `preserve_thinking`），启动参数可直接复用。
 
@@ -1488,7 +1488,7 @@ $env:TEMP='F:\tmp'; $env:TMP='F:\tmp'
 | 模式 | 下拉框标签 | 启动参数 | 代价 |
 |---|---|---|---|
 | 生产 | `IQ3_XXS · 256k（生产）` | `-Mode IQ3_XXS`（用脚本默认模型） | decode ~21.9 ms/tok · 空闲内存 ~28 GB · 权重 76 GB |
-| NVFP4 | `NVFP4 · 256k` | `-Model "F:\models\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf" -Ctx 262144 -Mode NVFP4` | decode ~31 ms/tok（慢 41%）· 空闲内存仅 ~2 GB · 权重 99.4 GB |
+| NVFP4 | `NVFP4 · 256k` | `-Model "%MODEL_ROOT%\qwen38-fn-uncensored-nvfp4\Qwen3.8-Flash-Next-ABLITERATED-NVFP4.gguf" -Ctx 262144 -Mode NVFP4` | decode ~31 ms/tok（慢 41%）· 空闲内存仅 ~2 GB · 权重 99.4 GB |
 
 - 信息网格新增第 8 行「启动模式」下拉框，两个模式都直接标注 decode / 内存代价。
 - `start-local.ps1` 新增 `-Model` / `-Mode` / `-Ctx`；启动成功后写 `logs\current-run.txt`（`mode=` / `model=` / `ctx=` / `reasoning=`），`-Stop` 时删除该文件。
@@ -1727,8 +1727,8 @@ PLE 是 MTP 的 n-gram 表，本项目**不开 MTP**。若能把它从常驻里�
 
 #### AG6. 删除与清理
 
-- 本地 NVFP4 产物已删：`F:\models\qwen38-fn-uncensored-nvfp4\`（225 GB：HF 快照 + 99.45 GB GGUF），
-  F: 空间回到 531 GB。
+- 本地 NVFP4 产物已删：`%MODEL_ROOT%\qwen38-fn-uncensored-nvfp4\`（225 GB：HF 快照 + 99.45 GB GGUF），
+  <数据盘> 空间回到 531 GB。
 - 启动器模式同步更新：`IQ4_XS · 256k（高精度）` 替换原 `NVFP4 · 256k`。
 ## AH. IQ4_XS（orcarouter uncensored）落地：下载、启动、实测与 A/B
 
@@ -1832,7 +1832,7 @@ PLE 是 MTP 的 n-gram 表，本项目**不开 MTP**。若能把它从常驻里�
 #### AH6. 图片模态端到端（IQ4_XS + orca 自带 F16 mmproj）
 
 - `start-local.ps1` 现在会按模型路径自动选 projector：`$Model -like '*orca*'` 时用
-  `F:\models\qwen38-fn-uncensored-orca\mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf`，
+  `%MODEL_ROOT%\qwen38-fn-uncensored-orca\mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf`，
   否则用原来那个 BF16 的。
 - `vision_probe.py` 实测（合成图：黄底 + 红圆 + 底部蓝条），模型回答：
   "The image shows a large red circle centered on a yellow background,
@@ -1842,7 +1842,7 @@ PLE 是 MTP 的 n-gram 表，本项目**不开 MTP**。若能把它从常驻里�
 
 - 已删：废弃的 SC117 `IQ3_S` 残留 30.98 GB、IQ4_XS 三个 chunk 临时目录 ~97 GB、
   mmproj 的 chunk 目录 907 MB、之前的 NVFP4 全目录 225 GB。
-- F: 现在 **466 GB 空余**；`F:\models` 下只剩 `qwen38-fn-uncensored`（现役 IQ3_XXS + mmproj）
+- <数据盘> 现在 **466 GB 空余**；`%MODEL_ROOT%` 下只剩 `qwen38-fn-uncensored`（现役 IQ3_XXS + mmproj）
   和 `qwen38-fn-uncensored-orca`（IQ4_XS + mmproj）。
 - 硬安全策略对 `Remove-Item` 的拦截不是稳定的：同一个会话里有的路径能删、有的被拦；
   被拦时只能逐条、简单、顶层地重试。
