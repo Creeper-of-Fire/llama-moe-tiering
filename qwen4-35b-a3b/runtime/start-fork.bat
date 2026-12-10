@@ -61,13 +61,13 @@ set "QWEN4_VISION_ARGS=--mmproj "%QWEN4_MMPROJ%""
 if not defined QWEN4_MMPROJ_GPU set "QWEN4_VISION_ARGS=%QWEN4_VISION_ARGS% --no-mmproj-offload"
 :no_vision
 
-REM -cmoe : all MoE experts stay page-locked in host memory (11.28 GiB).
-REM         This is the fork design: GPU holds non-expert weights + MoE cache of hot experts.
-REM         With -ncmoe 0 the 13.4 GB of experts on the GPU left no room for the cache
-REM         (banks stayed at 0.00 MiB) and no room for a big ubatch compute buffer
-REM         (ub 8192 collapsed to 91 t/s, ub 16384 never finished).
-REM -b 16384 -ub 16384 : with -cmoe, prefill releases the banks, so a big ubatch fits.
-REM         Measured at 16k: ub 2048 1447.9 t/s, 4096 2028.0, 8192 2509.6, 16384 2926.6.
+REM -ncmoe 36 : 36 层专家锁页在主机（14.62 GiB），剩下 4 层在显存。
+REM         这是约束 5 的产物。
+REM -b 16384 -ub 8192 : with -ncmoe 36, prefill releases the banks, so a big ubatch fits.
+REM         16384 是天花板（mmid.cu:145 在 ubatch >= 32768 时断言——这个机制可能本身也是不靠谱的），但可能不是最快的。
+REM         我的测试结果是，8192 相对 16384：16k 快 10.4%、64k 快 2.3%、4k 快 2.4%、128k 持平，还省 2929 MiB。
+REM         这只是本机本模型本量化档的推荐值，不是最优值：4096 在 4k 档更快（+2.8%），
+REM         换模型 / 换卡 / 换量化档结论可能变，建议自己扫一遍再定，别直接照抄。
 REM --ctx-checkpoints 0 : the server otherwise builds 32 x 63 MiB context checkpoints per
 REM         prompt (~2 GB of extra KV copies). Measured on a 16k prompt: 2733.1 t/s with
 REM         checkpoints, 3188.4 t/s without (+16.7%).
@@ -79,7 +79,7 @@ REM --spec-type none : ngram x5 and draft-mtp all measured net negative.
   -m "%QWEN4_MODEL%" ^
   -ngl 99 -ncmoe 36 ^
   -c 131072 -ctk q8_0 -ctv q8_0 ^
-  -b 16384 -ub 16384 ^
+  -b 16384 -ub 8192 ^
   --moe-cache-mib 8192 ^
   --spec-type none ^
   --ctx-checkpoints 0 ^
