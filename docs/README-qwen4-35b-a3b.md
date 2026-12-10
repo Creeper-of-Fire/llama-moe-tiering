@@ -76,6 +76,14 @@ qwen4-35b-a3b\runtime\start-fork.bat
 | `--spec-type` | none | ngram ×5 与 draft-mtp 全部实测净负收益 |
 | `--parallel` | 1 | 单 slot。多 slot 会把 KV cache 切成多份，挤掉专家 |
 
+#### 关于 `-ncmoe` 的设置方式
+
+根据我们的第五条约束“在内存不够，无法锁页放下所有专家的时候，常驻一部分专家在显存，不参与moe cache，也不在内存里再放一份”。
+结论：
+- 对于 `Qwen4-35B-A3B-UD-IQ4_XS`，如果条件允许，内存48G及以上显然无脑全开moe cache锁页，内存32G以下，尽力开moe cache，锁页内存不够用的就常驻在显存里。
+- 对于 `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` 这种体积更小的模型，把它全部放入内存，对于32GB来说是可行的。
+- 其他情况以类似的方式进行调整即可，即优先把专家放入内存。
+
 ### 多模态（图片 / 视频，可选）
 
 `start-fork.bat` 支持读图，用环境变量开启（projector 不在包内）：
