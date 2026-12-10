@@ -748,6 +748,12 @@ enum llm_tensor {
     LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,
     LLM_TENSOR_ATTN_V_GATE,
     LLM_TENSOR_ATTN_V_EXPS,
+
+    // qwen4exp: the upstream layout packs two fork tensors into a single [a|b] tensor
+    LLM_TENSOR_HC_ATTN_DOWN_INJECT,
+    LLM_TENSOR_HC_FFN_DOWN_INJECT,
+    LLM_TENSOR_ATTN_QKV_GATE,
+    LLM_TENSOR_SSM_BETA_ALPHA_Q4E,
 };
 
 
