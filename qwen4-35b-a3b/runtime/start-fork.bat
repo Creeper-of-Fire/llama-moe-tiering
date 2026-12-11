@@ -13,13 +13,12 @@ REM                  See docs/DESIGN-CONSTRAINTS.md.
 
 if not defined QWEN4_CUDA_DIR set "QWEN4_CUDA_DIR=%CUDA_PATH%"
 if not defined QWEN4_BIN      set "QWEN4_BIN=%~dp0..\..\llama.cpp\build\bin\llama-server.exe"
-if not defined QWEN4_MODEL    set "QWEN4_MODEL=X:\path\to\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf"
+if not defined QWEN4_MODEL    set "QWEN4_MODEL=X:\path\to\Qwen4-35B-A3B-UD-IQ4_XS-abliterated-00001-of-00002.gguf"
 if not defined QWEN4_PLE      set "QWEN4_PLE=X:\path\to\Qwen4-35B-A3B-PLE-IQ4_NL.gguf"
 
 if not exist "%QWEN4_MODEL%" (
     echo [ERROR] model not found at "%QWEN4_MODEL%".
-    echo         Set QWEN4_MODEL to the FIRST split of your GGUF, for example:
-    echo         set "QWEN4_MODEL=X:\path\to\Qwen4-35B-A3B-UD-IQ4_XS-fork-native.gguf"
+    echo         Set QWEN4_MODEL to the FIRST split of your GGUF
     exit /b 1
 )
 
