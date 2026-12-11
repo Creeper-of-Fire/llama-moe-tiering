@@ -673,12 +673,31 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]
     cb(res_hc, "mtp_eh_proj", il);
 
+    const int64_t hc_lr = hparams.hc_low_rank;
+
     ggml_tensor * inject = nullptr;
-    ggml_tensor * cur = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, &inject, il);
+
+    // the upstream layout packs [down|inject] into one tensor; the trunk graph splits it the
+    // same way, the MTP block has to do it too or build_hc_mix gets null weights
+    ggml_tensor * hc_attn_down   = layer.hc_attn_down;
+    ggml_tensor * hc_attn_inject = layer.hc_attn_inject;
+    if (hc_attn_down == nullptr) {
+        hc_attn_down   = q4e_view_rows(ctx0, layer.hc_attn_down_inject, hc_lr, 0);
+        hc_attn_inject = q4e_view_rows(ctx0, layer.hc_attn_down_inject, hc,     hc_lr);
+    }
+
+    ggml_tensor * cur = build_hc_mix(res_hc, layer.hc_attn_norm, hc_attn_down, layer.hc_attn_up, hc_attn_inject, &inject, il);
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
-    cur    = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, &inject, il);
+    ggml_tensor * hc_ffn_down   = layer.hc_ffn_down;
+    ggml_tensor * hc_ffn_inject = layer.hc_ffn_inject;
+    if (hc_ffn_down == nullptr) {
+        hc_ffn_down   = q4e_view_rows(ctx0, layer.hc_ffn_down_inject, hc_lr, 0);
+        hc_ffn_inject = q4e_view_rows(ctx0, layer.hc_ffn_down_inject, hc,     hc_lr);
+    }
+
+    cur    = build_hc_mix(res_hc, layer.hc_ffn_norm, hc_ffn_down, layer.hc_ffn_up, hc_ffn_inject, &inject, il);
     cur    = build_layer_ffn(cur, il);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
