@@ -38,23 +38,20 @@ prefill 和 decode 走两条互斥的搬运路径。
 
 5. 在内存不够，无法锁页放下所有专家的时候，常驻一部分专家在显存，不参与moe cache，也不在内存里再放一份。
 
-## 包里有什么 / 没有什么
+##  项目和原始llama.cpp的关系
 
-| | |
-|---|---|
-| **有** | 已打好补丁的 llama.cpp 完整源码（71 个提交，保留完整历史）、Windows 启动脚本与运行脚本、测量/分析脚本、设计文档、实测日志 |
-| **没有** | 模型权重、任何密钥（HF token / API key）、编译产物（`build/`）、预编译二进制 |
+项目中有已打好补丁的 llama.cpp 完整源码、Windows 启动脚本与运行脚本、测量/分析脚本、设计文档、实测日志
+我们计划做成一个独立的分支
 
-> 注：`llama.cpp/models/` 下有 19 个 `ggml-vocab-*.gguf`（共约 74 MB），
-> 那是**上游 llama.cpp 仓库自带**的词表测试文件（给 tests / llama-bench 用），不是模型权重。
+> 注：llama.cpp的781dbc5提交是我们的base，但是我们做了修改。
+> 例如，原始 `llama.cpp/models/` 下有 19 个 `ggml-vocab-*.gguf`（共约 74 MB），
+> 那是上游 llama.cpp 仓库自带的词表测试文件（给 tests / llama-bench 用）。
+> 我们已为这部分做好清理，从原版中去掉了，太占地方了，而且根本就用不到。
 
-> **可执行位提醒**：`llama.cpp/` 里有 125 个脚本（`ci/run.sh`、`.devops/tools.sh`、
-> `examples/llama.android/gradlew`、`examples/model-conversion/scripts/**/*.sh` 等）
+> 可执行位提醒：`llama.cpp/` 原始代码里有 125 个脚本
 > 在 Windows 环境重放时丢了可执行位（`100755` → `100644`）。
-> **Windows 上没有任何影响**；Linux / macOS 下需要先 `chmod +x` 才能直接执行它们。
+> Windows 上没有任何影响；Linux / macOS 下需要先 `chmod +x` 才能直接执行它们。
 > 核心构建路径（cmake + ninja）不受影响。
-
-体积：源码快照约 170 MB。
 
 ---
 
