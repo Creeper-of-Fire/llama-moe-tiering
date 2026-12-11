@@ -661,20 +661,54 @@ llama_model_loader::llama_model_loader(
 
             std::vector<char> prefix(llama_path_max(), 0);
             if (paths.empty() || llama_split_prefix(prefix.data(), prefix.size(), fname.c_str(), idx, n_split)) {
+                // 骨架分片默认按文件名规则拼出；显式给出的分片按它自己声明的 split.no 归位
                 auto backbone = llama_get_list_splits(fname, idx, n_split);
-                auto file_name = [](const std::string & path) {
-                    return path.substr(path.find_last_of("/\\") + 1);
-                };
                 std::vector<std::string> extras;
+                std::vector<bool> given(n_split, false); // 记录哪些位置已被显式路径接管
                 for (const auto & path : paths) {
-                    auto it = std::find_if(backbone.begin(), backbone.end(), [&](const std::string & b) {
-                        return file_name(b) == file_name(path);
-                    });
-                    if (it != backbone.end()) {
-                        *it = path; // given path wins, splits can be in different dirs
-                    } else {
-                        extras.push_back(path);
+                    // 只读 GGUF 头拿 split.no；路径打不开说明给错了，直接报错
+                    struct gguf_init_params probe_params = {
+                        /*.no_alloc = */ true,
+                        /*.ctx      = */ nullptr,
+                    };
+                    gguf_context_ptr probe { gguf_init_from_file(path.c_str(), probe_params) };
+                    if (!probe) {
+                        throw std::runtime_error(format("%s: failed to read GGUF header of %s", __func__, path.c_str()));
                     }
+                    const int kid = gguf_find_key(probe.get(), kv_split_no.c_str());
+                    if (kid < 0) {
+                        // 没有 split 元数据：当作外部附加表，不参与分片编号
+                        extras.push_back(path);
+                        continue;
+                    }
+                    if (gguf_get_kv_type(probe.get(), kid) != GGUF_TYPE_UINT16) {
+                        throw std::runtime_error(format("invalid type for %s in GGUF shard %s", kv_split_no.c_str(), path.c_str()));
+                    }
+                    const uint16_t split_no = gguf_get_val_u16(probe.get(), kid);
+
+                    // 分片总数必须和主模型一致，否则不是同一套分片
+                    const int kid_count = gguf_find_key(probe.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str());
+                    if (kid_count >= 0 && gguf_get_kv_type(probe.get(), kid_count) == GGUF_TYPE_UINT16 &&
+                            gguf_get_val_u16(probe.get(), kid_count) != n_split) {
+                        throw std::runtime_error(format("split count mismatch: %d (file: %s), expected %d",
+                            (int) gguf_get_val_u16(probe.get(), kid_count), path.c_str(), (int) n_split));
+                    }
+
+                    if (split_no == 0) {
+                        if (path == fname) {
+                            continue; // 主分片已经由 -m 加载，重复给出可以忽略
+                        }
+                        throw std::runtime_error(format("first split given twice: %s (already loaded from %s)", path.c_str(), fname.c_str()));
+                    }
+                    if (split_no >= n_split) {
+                        throw std::runtime_error(format("split file idx out of range: %d (file: %s), model has %d splits",
+                            (int) split_no, path.c_str(), (int) n_split));
+                    }
+                    if (given[split_no]) {
+                        throw std::runtime_error(format("split file idx %d given twice (file: %s)", (int) split_no, path.c_str()));
+                    }
+                    given[split_no] = true;
+                    backbone[split_no] = path; // 显式路径接管该位置
                 }
                 paths = std::move(backbone);
                 paths.insert(paths.end(), extras.begin(), extras.end());
@@ -691,35 +725,14 @@ llama_model_loader::llama_model_loader(
         }
         const bool has_extras = paths.size() > n_backbone;
 
-        // special case for PLE-only GGUFs: no need to follow the exact split numbering (allow flexibility)
-        // ref: https://github.com/ggml-org/llama.cpp/pull/31185
+        // 只含 1 个 per_layer_token_embd.weight 的 GGUF：外部附加表，允许覆盖模型里的同名 tensor
         auto is_ple_only = [](const gguf_context * ctx) {
             return gguf_get_n_tensors(ctx) == 1 && std::strcmp(gguf_get_tensor_name(ctx, 0), "per_layer_token_embd.weight") == 0;
         };
-        bool skip_shard_order_validation = false;
-        for (size_t idx = n_backbone; idx < paths.size(); idx++) {
-            struct gguf_init_params probe_params = {
-                /*.no_alloc = */ true,
-                /*.ctx      = */ nullptr,
-            };
-            gguf_context_ptr probe { gguf_init_from_file(paths[idx].c_str(), probe_params) };
-            skip_shard_order_validation |= probe && is_ple_only(probe.get());
-        }
 
-        size_t n_skipped = 0;
         size_t n_backbone_files = 1;
-        int n_backbone_tensors = gguf_get_n_tensors(metadata);
         for (size_t idx = 1; idx < paths.size(); idx++) {
             const char * fname_split = paths[idx].c_str();
-            if (skip_shard_order_validation && idx < n_backbone) {
-                FILE * f = ggml_fopen(fname_split, "rb");
-                if (f == nullptr) {
-                    LLAMA_LOG_INFO("%s: GGUF split %s not found, assuming it only holds the per-layer embedding table\n", __func__, fname_split);
-                    n_skipped++;
-                    continue;
-                }
-                fclose(f);
-            }
             ctx = nullptr; // still owned by contexts, not set by gguf on failure
             struct gguf_init_params split_params = {
                 /*.no_alloc = */ true,
@@ -728,6 +741,14 @@ llama_model_loader::llama_model_loader(
             gguf_context_ptr ctx_gguf { gguf_init_from_file(fname_split, split_params) };
             ggml_context_ptr ctx_ptr(ctx);
             if (!ctx_gguf) {
+                // 骨架分片必须齐全：区分「文件不存在」和「文件损坏」，报错直接指出缺的是哪个分片
+                if (idx < n_backbone) {
+                    FILE * f = ggml_fopen(fname_split, "rb");
+                    if (f == nullptr) {
+                        throw std::runtime_error(format("%s: missing GGUF split %zu of %d: %s (pass it explicitly with --shard if it is stored elsewhere)", __func__, idx, (int) n_split, fname_split));
+                    }
+                    fclose(f);
+                }
                 throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
             }
 
@@ -744,20 +765,11 @@ llama_model_loader::llama_model_loader(
                 if (idx_gguf != idx) {
                     throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %zu", idx_gguf, fname_split, idx));
                 }
-                if (skip_shard_order_validation && is_ple_only(ctx_gguf.get())) {
-                    LLAMA_LOG_INFO("%s: skipping GGUF split %s, per-layer embedding table given separately\n", __func__, fname_split);
-                    n_skipped++;
-                    continue;
-                }
-                n_backbone_tensors += gguf_get_n_tensors(ctx_gguf.get());
+                LLAMA_LOG_INFO("%s: GGUF split %zu of %d: %s (split.no=%d)\n", __func__, idx, (int) n_split, fname_split, (int) idx_gguf);
             } else {
-                // an external PLE table replaces the one in the model, if any
+                // 没有 split 元数据的外部附加表可以覆盖模型里的同名 tensor
                 allow_override_tensor = is_ple_only(ctx_gguf.get());
-                const bool numbered = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str()) >= 0 ||
-                    gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str()) >= 0 ||
-                    gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) >= 0;
-                LLAMA_LOG_INFO("%s: appended extra GGUF shard %s%s\n", __func__, fname_split,
-                    numbered ? " (declared split numbering ignored)" : "");
+                LLAMA_LOG_INFO("%s: appended extra GGUF shard %s\n", __func__, fname_split);
             }
 
             files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
@@ -766,7 +778,6 @@ llama_model_loader::llama_model_loader(
                 n_backbone_files = files.size();
             }
 
-            // skipped splits are not in files, so idx != file index
             const uint16_t file_idx = files.size() - 1;
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
@@ -787,14 +798,6 @@ llama_model_loader::llama_model_loader(
             }
         }
 
-        if (n_skipped > 0) {
-            // the external table can only replace one tensor of the numbered set
-            int declared_tensors = 0;
-            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors);
-            if (n_skipped != 1 || n_backbone_tensors + 1 != declared_tensors) {
-                throw std::runtime_error(format("incomplete model: %zu split(s) skipped, %d of %d tensors found in the split files", n_skipped, n_backbone_tensors, declared_tensors));
-            }
-        }
         if (n_split > 1 || has_extras) {
             int declared_tensors = gguf_get_n_tensors(metadata);
             get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors, n_split > 1 && !has_extras);
