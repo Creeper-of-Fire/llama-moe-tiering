@@ -2,8 +2,6 @@
 
 ## History
 
-Please refer to [multimodal.md](../../docs/multimodal.md) for a broader context.
-
 In short:
 - `libmtmd` started as a wrapper around `libllava` / `clip.cpp`
 - Various components that used to be in `clip.cpp` are moved progressively to mtmd. For example, preprocessor is now part of mtmd

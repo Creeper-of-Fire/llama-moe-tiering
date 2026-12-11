@@ -10,12 +10,6 @@
 #include <string>
 #include <vector>
 
-#ifdef GGML_USE_CPU_HBM
-#    include "hbm.h"
-#endif
-
-
-
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #    define NOMINMAX
@@ -566,9 +560,6 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
         if (ggml_cpu_has_llamafile()) {
             features.push_back({ "LLAMAFILE", "1" });
         }
-    #ifdef GGML_USE_CPU_HBM
-        features.push_back({ "CPU_HBM", "1" });
-    #endif
     #ifdef GGML_USE_OPENMP
         features.push_back({ "OPENMP", "1" });
     #endif
