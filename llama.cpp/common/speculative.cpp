@@ -1470,6 +1470,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    is_mem_shared = false;   // gemma4
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
 
+    // fork: LLAMA_MTP_LAZY_CATCHUP=1 把 prefill 期间的 catch-up 攒到 begin()，不在 prefill ubatch 上跑。
+    // catch-up 要 draft context 自己的 compute buffer（16k 档约 3.9 GiB），它和主模型 prefill 的
+    // compute buffer（9.3-9.8 GiB）同时存在时，16 GB 卡会被压到极限，prefill 明显变慢。
+    // begin() 是 prefill 完成后才调的，那时主模型的 buffer 已被 sched_shrink 释放。
+    // 攒下来的 h_nextn 放在 host：16k 档约 134 MB，64k 档约 537 MB。
+    bool                     lazy_catchup = false;
+    std::vector<llama_token>  stash_tok;
+    std::vector<llama_pos>    stash_pos;
+    std::vector<llama_seq_id> stash_seq;
+    std::vector<float>        stash_h;   // n_tokens * n_embd
+
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
     // call to pair with, so it's stashed here until that next call fires.
@@ -2029,6 +2040,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
+        // fork: 见成员声明处的说明
+        lazy_catchup = !is_mem_shared && getenv("LLAMA_MTP_LAZY_CATCHUP") &&
+                       atoi(getenv("LLAMA_MTP_LAZY_CATCHUP")) != 0;
+        if (lazy_catchup) {
+            LOG_INF("%s: MTP catch-up deferred to begin() (LLAMA_MTP_LAZY_CATCHUP)\n", __func__);
+        }
+
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
 
@@ -2112,9 +2130,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         auto * ctx_dft = this->params.ctx_dft;
+
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
-        if (pos_max < N - 1 && !is_mem_shared) {
+        // fork: lazy 模式下 catch-up 在 draft() 才做，这里的 pos_max 还是旧的，跳过警告
+        if (pos_max < N - 1 && !is_mem_shared && !lazy_catchup) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / output flag on every prompt position?). "
@@ -2194,8 +2214,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // fork: LLAMA_MTP_LAZY_CATCHUP —— prefill batch 只攒 h_nextn，不 catch-up。
+        // 判断用 batch 大小：上面 merge 那段把 <=16 token 的单序列 batch 当作 generation 阶段，
+        // prefill 的 ubatch 远大于 16。注意不能提前 return —— process() 末尾还要更新 verify_h / pending_h。
+        bool skip_catchup = false;
+        if (lazy_catchup && batch_in.has_token() && n_tokens > 16) {
+            const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+            for (int k = 0; k < n_tokens; ++k) {
+                const llama_seq_id sk = batch_in.tokens[k].seq_id;
+                if (sk < 0 || sk >= (llama_seq_id) n_seq) {
+                    continue;
+                }
+                const float * h_row = k == i_batch_beg[sk]
+                    ? pending_h[sk].data()
+                    : h_tgt + (size_t) (k - 1) * n_embd;
+                stash_tok.push_back(batch_in.tokens[k].id);
+                stash_pos.push_back(batch_in.tokens[k].pos[0]);
+                stash_seq.push_back(sk);
+                stash_h.insert(stash_h.end(), h_row, h_row + n_embd);
+            }
+            skip_catchup = true;
+        }
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared && !deferred) {
+        if (!is_mem_shared && !deferred && !skip_catchup) {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -2280,15 +2322,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
             verify_h_rows[seq_id] = n_rows;
-            verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
-            for (int32_t i = 0; i < n_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
-            }
+            // 生成阶段只用到 verify_h 的前 n_max+1 行：draft 时是 verify_h[k-1]（k < draft 长度
+            // ≤ n_max），accept 时是 i_h = min(n_accepted, n_rows-1) ≤ n_max。prefill 阶段把
+            // n_rows 行整块拷进来是 256 MB 的 resize+memcpy，实测 ~500 ms/请求且 GPU 全程空转。
+            // ctx_tgt 在 MTP 里是 unmasked（llama_set_embeddings_nextn(ctx_tgt, true, false)），
+            // 所以 _ith(i) 就是 data + i*n_embd，按偏移直接取与逐行拷贝等价。
+            const int32_t n_keep = std::min<int32_t>(n_rows, n_max + 1);
+            verify_h[seq_id].resize((size_t) n_keep * n_embd);
 
+            const float * h_all = llama_get_embeddings_nextn(ctx_tgt);
+            std::memcpy(verify_h[seq_id].data(),
+                    h_all + (size_t) i_batch_beg[seq_id] * n_embd,
+                    (size_t) n_keep * row_bytes);
+
+            // pending_h 要本 batch 最后一行，它可能落在 n_keep 之外，直接从源 buffer 取
             std::memcpy(pending_h[seq_id].data(),
-                    verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
+                    h_all + (size_t) (i_batch_beg[seq_id] + n_rows - 1) * n_embd, row_bytes);
         }
 
         return true;
@@ -2296,6 +2346,47 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        // fork: LLAMA_MTP_LAZY_CATCHUP —— 把攒下的 prefill h_nextn 一次性 catch-up。
+        // 放 draft() 而不是 begin()：begin() 紧跟 prefill，那时主模型的 compute buffer 还没被
+        // sched_shrink 释放（它在 n_tokens_all <= 8 的那次 decode 才触发），64k/128k 的 catch-up
+        // 要 3728 MiB 会直接 OOM。draft() 之前主模型已经 decode 过，buffer 已释放。
+        if (lazy_catchup && !stash_tok.empty()) {
+            const uint32_t n_ubatch = llama_n_ubatch(ctx_dft);
+            size_t k = 0;
+            while (k < stash_tok.size()) {
+                batch.clear();
+                const size_t end = std::min(k + (size_t) n_ubatch, stash_tok.size());
+                for (size_t j = k; j < end; ++j) {
+                    const int32_t idx = batch.add(stash_tok[j], stash_pos[j], stash_seq[j], false);
+                    batch.set_embd_state(idx, { &stash_h[j*(size_t) n_embd], 1, (size_t) n_embd });
+                }
+                bool ok = true;
+                for (int head = 0; head < n_mtp_layers; ++head) {
+                    if (chain_heads) {
+                        llama_set_nextn_layer_offset(ctx_dft, head);
+                    }
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (rc != 0) {
+                        SPC_ERR("lazy catch-up: llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+                                head, (int) rc, (int) stash_pos[k]);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (chain_heads) {
+                    llama_set_nextn_layer_offset(ctx_dft, 0);
+                }
+                if (!ok) {
+                    break;
+                }
+                k = end;
+            }
+            stash_tok.clear();
+            stash_pos.clear();
+            stash_seq.clear();
+            stash_h.clear();
+        }
 
         if (pa.enabled) {
             pa.begin_round();
@@ -3597,6 +3688,21 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+
+    // fork: LLAMA_SPEC_DRAFT_UBATCH —— draft context 的 compute buffer 与它的 n_ubatch 成正比。
+    // draft 参数是从主参数派生的（common_base_params_to_speculative 里 common_params result = params），
+    // 所以它继承了主模型的 n_ubatch=16384，reserve pp buffer 要 16 GiB，16 GB 卡上直接 OOM。
+    // DFlash 的 injection 和 MTP 的 catch-up 都是按 n_ubatch 分块跑的，小一点只是分更多批。
+    if (const char * ub = getenv("LLAMA_SPEC_DRAFT_UBATCH")) {
+        const uint32_t v = (uint32_t) atoi(ub);
+        if (v > 0) {
+            cparams.n_ubatch = v;
+            if (cparams.n_batch < v) {
+                cparams.n_batch = v;
+            }
+            LOG_INF("%s: draft context n_ubatch = %u (LLAMA_SPEC_DRAFT_UBATCH)\n", __func__, v);
+        }
+    }
 
     std::string model_path;
     if (has_draft) {
