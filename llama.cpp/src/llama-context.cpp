@@ -3107,6 +3107,59 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 (long long) ids_dbg->ne[0], (long long) ids_dbg->ne[1], (long long) ids_dbg->ne[2],
                 (long long) (ids_dbg->ne[1]));
     }
+    // fork: LLAMA_DENSE_STAGE=1 stages the dense weights (attention / norm / hyper-connection / router /
+    // output / token_embd, i.e. every host weight that is not the expert weight of a MUL_MAT_ID) on the
+    // same staging ring as the experts. the destination of the copy already lives in a slot of the ring
+    // (ggml_backend_sched_stage_host_weights assigns every host weight copy of a split), so the whole
+    // tensor is uploaded into it and the compute of the split waits for the upload event.
+    // without the switch the callback returns false for these nodes and ggml_backend_sched_copy_input
+    // returns right after the callback: the copy is skipped entirely and the destination keeps whatever
+    // the previous user of the slot left there.
+    static const bool dense_stage = []() {
+        const char * env = getenv("LLAMA_DENSE_STAGE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (dense_stage) {
+        // the expert weights must keep going through the expert path below. the split graph is checked
+        // as a whole, not only its first node, so that a dense copy never takes the expert path and an
+        // expert copy never takes this one. the name is checked as well: a *_exps tensor is never
+        // staged here, whatever the graph looks like.
+        bool is_expert = strstr(src->name, "_exps") != nullptr;
+        for (int i = 0; i < ggml_graph_n_nodes(graph) && !is_expert; i++) {
+            const ggml_tensor * n = ggml_graph_node(graph, i);
+            if (n->op == GGML_OP_MUL_MAT_ID && n->src[0] == dst) {
+                is_expert = true;
+            }
+        }
+        if (!is_expert) {
+            const size_t nbytes = ggml_nbytes(src);
+
+            // the upload can only be staged on the second stream if the destination lives on the same
+            // device as the upload backend (same condition as the expert fast path)
+            const bool same_device = ctx && ctx->upload_backend != NULL &&
+                ggml_backend_get_device(backend) == ggml_backend_get_device(ctx->upload_backend);
+            const bool streamed = same_device && ctx->upload_event != NULL;
+            ggml_backend_t up = streamed ? ctx->upload_backend : backend;
+
+            if (streamed && ctx->reuse_event) {
+                // the slot is the unit of reuse: the split that used the same slot last may still be
+                // reading it, so the upload stream waits for the compute of that split
+                ggml_backend_event_wait(up, ctx->reuse_event);
+            }
+
+            ggml_backend_tensor_set_async(up, dst, src->data, 0, nbytes);
+
+            if (streamed) {
+                // the compute of this split waits for this event (ggml_backend_sched_copy_input does
+                // ggml_backend_event_wait(split_backend, ctx.staged_event) when the callback returns)
+                ggml_backend_event_record(ctx->upload_event, up);
+                ctx->staged_event = ctx->upload_event;
+            }
+
+            return true;
+        }
+    }
+
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
         return false;
     }
