@@ -502,7 +502,24 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = res_hc;
+        // fork: DFlash 要从指定层取 n_embd 维的 input（llama_get_embeddings_layer_inp），
+        // 而 qwen4exp 的残差是 [n_embd, hc, n_tokens]，直接给会让 row_floats = n_embd * hc，
+        // 撞上 llama-context.cpp:2733 的 GGML_ASSERT(row_floats == model.hparams.n_embd)。
+        // 所以在 embeddings_layer_inp[il] 打开时对 hc 维取平均，逻辑与 deepseek4 的 build_hc_mean 一致。
+        // 只在需要提取的层做，不影响正常推理。
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            const int64_t hc_n = res_hc->ne[1];
+            ggml_tensor * acc = ggml_view_2d(ctx0, res_hc, res_hc->ne[0], res_hc->ne[2], res_hc->nb[2], 0);
+            for (int64_t s = 1; s < hc_n; ++s) {
+                acc = ggml_add(ctx0, acc,
+                        ggml_view_2d(ctx0, res_hc, res_hc->ne[0], res_hc->ne[2], res_hc->nb[2], s*res_hc->nb[1]));
+            }
+            res->t_layer_inp[il] = ggml_scale(ctx0, acc, 1.0f/hc_n);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        } else {
+            res->t_layer_inp[il] = res_hc;
+        }
 
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
