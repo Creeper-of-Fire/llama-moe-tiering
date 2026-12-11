@@ -41,17 +41,13 @@ prefill 和 decode 走两条互斥的搬运路径。
 ##  项目和原始llama.cpp的关系
 
 项目中有已打好补丁的 llama.cpp 完整源码、Windows 启动脚本与运行脚本、测量/分析脚本、设计文档、实测日志
-我们计划做成一个独立的分支
+这是一个独立的分支，致力于大刀阔斧的重构、调整和优化
+我们最多只会从原 llama.cpp 主干上的性能优化等 PR 中提取部分 hunk 到这里
 
 > 注：llama.cpp的781dbc5提交是我们的base，但是我们做了修改。
 > 例如，原始 `llama.cpp/models/` 下有 19 个 `ggml-vocab-*.gguf`（共约 74 MB），
 > 那是上游 llama.cpp 仓库自带的词表测试文件（给 tests / llama-bench 用）。
 > 我们已为这部分做好清理，从原版中去掉了，太占地方了，而且根本就用不到。
-
-> 可执行位提醒：`llama.cpp/` 原始代码里有 125 个脚本
-> 在 Windows 环境重放时丢了可执行位（`100755` → `100644`）。
-> Windows 上没有任何影响；Linux / macOS 下需要先 `chmod +x` 才能直接执行它们。
-> 核心构建路径（cmake + ninja）不受影响。
 
 ---
 
@@ -72,19 +68,12 @@ cmake -B build -G Ninja ^
       -DCMAKE_BUILD_TYPE=Release ^
       -DGGML_CUDA=ON ^
       -DCMAKE_CUDA_ARCHITECTURES=89 ^
-      -DGGML_NATIVE=ON ^
-      -DLLAMA_CURL=OFF ^
-      -DLLAMA_BUILD_UI=OFF ^
-      -DLLAMA_USE_PREBUILT_UI=OFF
+      -DGGML_NATIVE=ON
 cmake --build build --config Release -j
 ```
 
 - `CMAKE_CUDA_ARCHITECTURES` 按显卡改：**89 = Ada（RTX 40 系）**，120 = Blackwell（RTX 50 系），
   90 = Hopper，40 = Ampere，86 = Ampere 消费级。
-- `LLAMA_CURL=OFF`：不需要 libcurl，少一个依赖。
-- `LLAMA_USE_PREBUILT_UI=OFF` **必须加**：不加会从 HF 拉 UI 资源，
-  与本仓库 `scripts/ui-assets.cmake` 校验脚本要的 `bundle[hash].js` / `workbox[hash].js` 对不上，
-  报 `UI: missing required asset(s)`。只用 HTTP API 就不需要 Web UI。
 - 产物：`build/bin/llama-server.exe`
 
 ### 2. 拿模型 / 3. 启动 / 4. 验证
