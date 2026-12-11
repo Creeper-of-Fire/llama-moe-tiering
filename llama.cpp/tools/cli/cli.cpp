@@ -6,15 +6,12 @@
 
 #include <signal.h>
 
-#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
-#   define NOMINMAX
+#define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
-#if defined (_WIN32)
 static void signal_handler(int) {
     if (cli_context::interrupted().load()) {
         // second Ctrl+C - exit immediately
@@ -25,7 +22,6 @@ static void signal_handler(int) {
     }
     cli_context::interrupted().store(true);
 }
-#endif
 
 // satisfies -Wmissing-declarations
 int llama_cli(int argc, char ** argv);
@@ -44,12 +40,10 @@ int llama_cli(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
-#if defined (_WIN32)
     auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
         return (ctrl_type == CTRL_C_EVENT) ? (signal_handler(SIGINT), true) : false;
     };
     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
-#endif
 
     cli_context ctx_cli(params);
 

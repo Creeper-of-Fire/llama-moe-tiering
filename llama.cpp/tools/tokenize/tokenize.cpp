@@ -12,10 +12,8 @@
 #include <iostream>
 #include <sstream>
 
-#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#endif
 
 static void print_usage(int argc, char ** argv) {
     (void) argc;
@@ -41,7 +39,6 @@ static void print_usage(int argc, char ** argv) {
 static void write_utf8_cstr_to_stdout(const char * str, bool & invalid_utf8) {
         invalid_utf8 = false;
 
-#if defined(_WIN32)
         // Are we in a console?
         HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
         DWORD dwMode = 0;
@@ -85,11 +82,6 @@ static void write_utf8_cstr_to_stdout(const char * str, bool & invalid_utf8) {
         WriteConsoleW(hConsole, wstr, length_needed, NULL, NULL);
 
         free(wstr);
-#else
-        // TODO: reporting invalid_utf8 would be useful on non-Windows too.
-        // printf will silently just write bad unicode.
-        printf("%s", str);
-#endif
 }
 
 int main(int argc, char ** argv) {

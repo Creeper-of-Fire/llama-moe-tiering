@@ -16,18 +16,14 @@
 #include <string>
 #include <vector>
 
-#if defined (_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <signal.h>
-#endif
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
 
 static llama_context           ** g_ctx;
 static common_sampler          ** g_smpl;
@@ -56,7 +52,6 @@ static bool file_is_empty(const std::string & path) {
     return f.tellg() == 0;
 }
 
-#if defined (_WIN32)
 static void sigint_handler(int signo) {
     if (signo == SIGINT) {
         if (!is_interacting && g_params->interactive) {
@@ -75,7 +70,6 @@ static void sigint_handler(int signo) {
         }
     }
 }
-#endif
 
 // satisfies -Wmissing-declarations
 int llama_completion(int argc, char ** argv);
@@ -392,12 +386,10 @@ int llama_completion(int argc, char ** argv) {
 
     // ctrl+C handling
     {
-#if defined (_WIN32)
         auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
             return (ctrl_type == CTRL_C_EVENT) ? (sigint_handler(SIGINT), true) : false;
         };
         SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
-#endif
     }
 
     if (params.interactive) {
@@ -473,9 +465,7 @@ int llama_completion(int argc, char ** argv) {
                               " - If you want to submit another line, end your input with '\\'.\n";
         }
         LOG_INF("== Running in interactive mode. ==\n");
-#if defined (_WIN32)
         LOG_INF(       " - Press Ctrl+C to interject at any time.\n");
-#endif
         LOG_INF(       "%s", control_message);
         if (params.conversation_mode && params.enable_chat_template && params.system_prompt.empty()) {
             LOG_INF(   " - Not using system message. To change it, set a different value via -sys PROMPT\n");

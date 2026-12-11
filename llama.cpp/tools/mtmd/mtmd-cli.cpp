@@ -15,14 +15,12 @@
 #include <cinttypes>
 #include <clocale>
 
-#if defined (_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <signal.h>
-#endif
 
 // volatile, because of signal being an interrupt
 static volatile bool g_is_generating = false;
@@ -46,7 +44,6 @@ static void show_additional_info(int /*argc*/, char ** argv) {
     );
 }
 
-#if defined (_WIN32)
 static void sigint_handler(int signo) {
     if (signo == SIGINT) {
         if (g_is_generating) {
@@ -60,7 +57,6 @@ static void sigint_handler(int signo) {
         }
     }
 }
-#endif
 
 // this is only used by tests.sh to capture the response ; it's not meant to be used in production
 static void inject_test_response_marker() {
@@ -453,12 +449,10 @@ int main(int argc, char ** argv) {
 
     // Ctrl+C handling
     {
-#if defined (_WIN32)
         auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
             return (ctrl_type == CTRL_C_EVENT) ? (sigint_handler(SIGINT), true) : false;
         };
         SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
-#endif
     }
 
     if (g_is_interrupted) return 130;

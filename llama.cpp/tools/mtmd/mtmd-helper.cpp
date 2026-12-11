@@ -1,11 +1,9 @@
 // fix problem with std::min and std::max
-#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
-#   define NOMINMAX
+#define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -42,11 +40,6 @@
 #ifdef MTMD_VIDEO
 #include "sheredom/subprocess.h"
 #include <thread>
-#ifndef _WIN32
-#include <csignal>
-#include <fcntl.h>
-#include <pthread.h>
-#endif
 #endif
 
 //
@@ -458,7 +451,6 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
 
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context * ctx, const char * fname, bool placeholder,
                                                              mtmd_helper_init_opt opt) {
-#ifdef _WIN32
     int wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, NULL, 0);
     if (!wlen) {
         LOG_ERR("Unable to convert filename to UTF-16: %s\n", fname);
@@ -471,9 +463,6 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
         return {nullptr, nullptr};
     }
     FILE * f = _wfopen(wfname.data(), L"rb");
-#else
-    FILE * f = fopen(fname, "rb");
-#endif
     if (!f) {
         LOG_ERR("Unable to open file %s: %s\n", fname, strerror(errno));
         return {nullptr, nullptr};
@@ -554,13 +543,11 @@ struct mtmd_helper_video {
                 return;
             }
             subprocess_terminate(&proc);
-#ifdef _WIN32
             // no SIGPIPE on windows: a blocked feeder only gets a broken pipe once we close our read end of the child stdin
             if (proc.hStdInput) {
                 CloseHandle(proc.hStdInput);
                 proc.hStdInput = nullptr;
             }
-#endif
             // join before destroy: feeder holds a FILE* from subprocess_stdin;
             // subprocess_destroy closes it, so the thread must finish first
             if (feeder.joinable()) {
@@ -579,21 +566,10 @@ struct mtmd_helper_video {
         // buf is tied to lifetime of mtmd_helper_video, so it's guaranteed to outlive the feeder thread
         void start_feeder(const std::vector<uint8_t> & buf) {
             feeder = std::thread([this, &buf]() {
-#ifndef _WIN32
-                // ffmpeg can exit before it reads all the input, for example when ffprobe already got the metadata.
-                // the write below must then fail with EPIPE, instead of killing the process with SIGPIPE
-                sigset_t sigpipe_set;
-                sigemptyset(&sigpipe_set);
-                sigaddset(&sigpipe_set, SIGPIPE);
-                pthread_sigmask(SIG_BLOCK, &sigpipe_set, nullptr); // linux sends the signal to the writing thread
-#endif
                 FILE * f = subprocess_stdin(&proc);
                 if (!f) {
                     return;
                 }
-#ifdef F_SETNOSIGPIPE
-                fcntl(fileno(f), F_SETNOSIGPIPE, 1); // macos/bsd send it to the process, so turn it off per fd
-#endif
                 fwrite(buf.data(), 1, buf.size(), f);
                 fclose(f);
                 proc.stdin_file = nullptr; // prevent double-close in subprocess_destroy
@@ -885,16 +861,10 @@ static std::string video_resolve_bin(const char * bin_dir, const char * name) {
     std::string result = bin_dir;
     char last = result.back();
     if (last != '/' && last != '\\') {
-#ifdef _WIN32
         result += '\\';
-#else
-        result += '/';
-#endif
     }
     result += name;
-#ifdef _WIN32
     result += ".exe";
-#endif
     return result;
 }
 

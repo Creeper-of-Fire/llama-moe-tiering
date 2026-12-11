@@ -33,7 +33,6 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #   define NOMINMAX
@@ -43,11 +42,8 @@
 #include <string.h>
 #include <fcntl.h>
 #include <io.h>
-#endif
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
 
 common_time_meas::common_time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
 
@@ -62,7 +58,6 @@ common_time_meas::~common_time_meas() {
 //
 
 int32_t common_cpu_get_num_physical_cores() {
-#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
     // TODO: windows + arm64 + mingw64
     unsigned int n_threads_win = std::thread::hardware_concurrency();
     unsigned int default_threads = n_threads_win > 0 ? (n_threads_win <= 4 ? n_threads_win : n_threads_win / 2) : 4;
@@ -90,87 +85,19 @@ int32_t common_cpu_get_num_physical_cores() {
     }
 
     return num_physical_cores > 0 ? num_physical_cores : default_threads;
-#endif
     unsigned int n_threads = std::thread::hardware_concurrency();
     return n_threads > 0 ? (n_threads <= 4 ? n_threads : n_threads / 2) : 4;
 }
-
-#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
-#include <pthread.h>
-
-static void cpuid(unsigned leaf, unsigned subleaf,
-                  unsigned *eax, unsigned *ebx, unsigned *ecx, unsigned *edx) {
-    __asm__("movq\t%%rbx,%%rsi\n\t"
-            "cpuid\n\t"
-            "xchgq\t%%rbx,%%rsi"
-            : "=a"(*eax), "=S"(*ebx), "=c"(*ecx), "=d"(*edx)
-            : "0"(leaf), "2"(subleaf));
-}
-
-static int pin_cpu(int cpu) {
-    cpu_set_t mask;
-    CPU_ZERO(&mask);
-    CPU_SET(cpu, &mask);
-    return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
-}
-
-static bool is_hybrid_cpu(void) {
-    unsigned eax, ebx, ecx, edx;
-    cpuid(7, 0, &eax, &ebx, &ecx, &edx);
-    return !!(edx & (1u << 15));
-}
-
-static bool is_running_on_efficiency_core(void) {
-    unsigned eax, ebx, ecx, edx;
-    cpuid(0x1a, 0, &eax, &ebx, &ecx, &edx);
-    int intel_atom = 0x20;
-    int core_type = (eax & 0xff000000u) >> 24;
-    return core_type == intel_atom;
-}
-
-static int cpu_count_math_cpus(int n_cpu) {
-    int result = 0;
-    for (int cpu = 0; cpu < n_cpu; ++cpu) {
-        if (pin_cpu(cpu)) {
-            return -1;
-        }
-        if (is_running_on_efficiency_core()) {
-            continue; // efficiency cores harm lockstep threading
-        }
-        ++cpu; // hyperthreading isn't useful for linear algebra
-        ++result;
-    }
-    return result;
-}
-
-#endif // __x86_64__ && __linux__
 
 /**
  * Returns number of CPUs on system that are useful for math.
  */
 int32_t common_cpu_get_num_math() {
-#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
-    int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n_cpu < 1) {
-        return common_cpu_get_num_physical_cores();
-    }
-    if (is_hybrid_cpu()) {
-        cpu_set_t affinity;
-        if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
-            int result = cpu_count_math_cpus(n_cpu);
-            pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity);
-            if (result > 0) {
-                return result;
-            }
-        }
-    }
-#endif
     return common_cpu_get_num_physical_cores();
 }
 
 // Helper for setting process priority
 
-#if defined(_WIN32)
 
 bool set_process_priority(enum ggml_sched_priority prio) {
     if (prio == GGML_SCHED_PRIO_NORMAL) {
@@ -193,8 +120,6 @@ bool set_process_priority(enum ggml_sched_priority prio) {
 
     return true;
 }
-
-#endif
 
 //
 // CLI argument parsing
@@ -299,10 +224,8 @@ bool parse_cpu_mask(const std::string & mask, bool (&boolmask)[GGML_MAX_N_THREAD
 }
 
 void common_init() {
-#if defined(_WIN32)
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
-#endif
 
     common_log_set_prefix(common_log_main(), true);
     common_log_set_timestamps(common_log_main(), true);
@@ -341,13 +264,9 @@ std::string common_params_get_system_info(const common_params & params) {
     if (params.cpuparams_batch.n_threads != -1) {
         os << " (n_threads_batch = " << params.cpuparams_batch.n_threads << ")";
     }
-#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
     // TODO: windows + arm64 + mingw64
     DWORD logicalProcessorCount = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     os << " / " << logicalProcessorCount << " | " << llama_print_system_info();
-#else
-    os << " / " << std::thread::hardware_concurrency() << " | " << llama_print_system_info();
-#endif
 
     return os.str();
 }
@@ -787,7 +706,6 @@ bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
 #include <iostream>
 
 
-#ifdef _WIN32
 std::wstring utf8_to_wstring(const std::string & str) {
     if (str.empty()) {
         return std::wstring();
@@ -821,7 +739,6 @@ std::string wstring_to_utf8(const std::wstring & str) {
 
     return utf8;
 }
-#endif
 
 // returns the path as a UTF-8 string, preserving its separators
 std::string fs_path_to_utf8(const std::filesystem::path & path) {
@@ -863,26 +780,13 @@ std::string common_get_env(const std::string & name) {
 }
 
 void common_set_env(const std::string & name, const std::string & value) {
-#if defined(_WIN32)
     _putenv_s(name.c_str(), value.c_str());
-#else
-    if (value.empty()) {
-        unsetenv(name.c_str());
-    } else {
-        setenv(name.c_str(), value.c_str(), 1);
-    }
-#endif
 }
 
 std::filesystem::path common_get_path_from_env(const std::string & name) {
-#if defined(_WIN32)
     const std::wstring wname = utf8_to_wstring(name);
     const wchar_t * wvalue = _wgetenv(wname.c_str());
     return wvalue ? std::filesystem::path(wvalue) : std::filesystem::path();
-#else
-    const char * value = std::getenv(name.c_str());
-    return value ? std::filesystem::path(value) : std::filesystem::path();
-#endif
 }
 
 std::filesystem::path fs_get_cache_directory() {
@@ -922,11 +826,7 @@ std::filesystem::path fs_get_cache_file(const std::string & filename) {
 //
 
 bool common_is_tty(FILE * file) {
-#if defined(_WIN32)
     return _isatty(_fileno(file));
-#else
-    return isatty(fileno(file));
-#endif
 }
 
 bool tty_can_use_colors() {
@@ -950,7 +850,6 @@ bool tty_can_use_colors() {
 }
 
 bool tty_enable_ansi() {
-#if defined(_WIN32)
     // a Windows console renders ANSI sequences only in virtual terminal mode, pipes and files take them as is
     for (DWORD id : { STD_OUTPUT_HANDLE, STD_ERROR_HANDLE }) {
         HANDLE h    = GetStdHandle(id);
@@ -959,7 +858,6 @@ bool tty_enable_ansi() {
             return false;
         }
     }
-#endif
     return true;
 }
 
@@ -2015,11 +1913,7 @@ ggml_opt_optimizer_params common_opt_lr_pars(void * userdata) {
 // TODO make all command line args case-insensitive
 static inline bool eq_case_insensitive(char const* a, char const* b) {
     return !
-#if defined(_MSC_VER)
         _stricmp
-#else
-        strcasecmp
-#endif // defined(_MSC_VER)
         (a, b);
 }
 

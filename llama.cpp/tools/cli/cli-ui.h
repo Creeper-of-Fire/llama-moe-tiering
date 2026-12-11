@@ -53,17 +53,7 @@ static std::vector<std::pair<std::string, size_t>> auto_completion_callback(std:
         std::string cur_dir_str = cur_dir.string();
         std::string expanded_prefix = path_prefix;
 
-#if !defined(_WIN32)
-        if (string_starts_with(path_prefix, '~')) {
-            const char * home = std::getenv("HOME");
-            if (home && home[0]) {
-                expanded_prefix = home + path_prefix.substr(1);
-            }
-        }
-        if (string_starts_with(expanded_prefix, '/')) {
-#else
         if (std::isalpha(static_cast<unsigned char>(expanded_prefix[0])) && expanded_prefix.find(':') == 1) {
-#endif
             cur_dir = std::filesystem::path(expanded_prefix).parent_path();
             cur_dir_str.clear();
         } else if (!path_prefix.empty()) {

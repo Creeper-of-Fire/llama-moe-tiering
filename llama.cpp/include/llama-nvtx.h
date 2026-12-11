@@ -2,9 +2,7 @@
 // fork: NVTX ranges for Nsight Systems (LLAMA_NVTX is defined by the build when the CUDA toolkit is found)
 #if defined(LLAMA_NVTX) && defined(__has_include)
 #if __has_include(<nvtx3/nvToolsExt.h>)
-#if defined(_WIN32) && !defined(NOMINMAX)
 #define NOMINMAX
-#endif
 #include <nvtx3/nvToolsExt.h>
 #ifdef small
 #undef small

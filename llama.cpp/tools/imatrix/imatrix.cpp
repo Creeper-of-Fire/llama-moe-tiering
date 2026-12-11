@@ -19,9 +19,7 @@
 #include <thread>
 #include <unordered_map>
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
 
 static void print_usage(int, char ** argv) {
     LOG("\nexample usage:\n");

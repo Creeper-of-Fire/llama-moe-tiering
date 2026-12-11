@@ -11,16 +11,8 @@
 #include <sstream>
 #include <thread>
 
-#if defined(_WIN32)
-#  include <io.h>
-#  include <windows.h>
-#else
-#  include <errno.h>
-#  include <fcntl.h>
-#  include <poll.h>
-#  include <unistd.h>
-extern char ** environ;
-#endif
+#include <io.h>
+#include <windows.h>
 
 // read NDJSON lines from a child pipe, calling on_line per line until `running` clears, EOF/error, or on_line returns false.
 // polled, not blocking: a grandchild can inherit the pipe's write end and hold it open (terminate() kills only the direct child), so a blocking read would hang teardown on an EOF that never comes.
@@ -31,21 +23,12 @@ static void mcp_pump_ndjson(FILE * f, std::atomic<bool> & running,
     }
     const int    poll_ms  = 50;
     const size_t max_line = 8 * 1024 * 1024; // drop any single NDJSON line larger than this, so a child that never emits '\n' can't grow buf without bound
-#if defined(_WIN32)
     HANDLE h = (HANDLE) _get_osfhandle(_fileno(f));
-#else
-    int fd = fileno(f);
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) {
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
-#endif
     std::string buf;
     bool        skipping = false; // discarding an over-long line until its terminating newline
     char        chunk[4096];
     while (running.load()) {
         size_t n = 0;
-#if defined(_WIN32)
         DWORD avail = 0;
         if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
             break; // pipe broken / child gone
@@ -60,36 +43,6 @@ static void mcp_pump_ndjson(FILE * f, std::atomic<bool> & running,
             break;
         }
         n = (size_t) got;
-#else
-        struct pollfd pfd;
-        pfd.fd      = fd;
-        pfd.events  = POLLIN;
-        pfd.revents = 0;
-        int pr      = poll(&pfd, 1, poll_ms);
-        if (pr < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (pr == 0) {
-            continue; // timeout -> re-check running
-        }
-        if (pfd.revents & (POLLERR | POLLNVAL)) {
-            break;
-        }
-        ssize_t r = read(fd, chunk, sizeof(chunk));
-        if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                continue;
-            }
-            break;
-        }
-        if (r == 0) {
-            break; // EOF: child (and any pipe writers) closed the stream
-        }
-        n = (size_t) r;
-#endif
         buf.append(chunk, n);
 
         // resync after an over-long, unterminated line: discard bytes until the next newline
@@ -348,15 +301,12 @@ struct server_mcp_stdio::process_handle {
     FILE * err = nullptr; // child stderr
 };
 
-#if defined(_WIN32)
 // config strings are UTF-8 (from JSON) and subprocess.h converts them with CP_UTF8, so inputs must be UTF-8, not the active code page
 static std::string wide_to_utf8(const wchar_t * s, int len /* -1 for NUL-terminated */) {
     return wstring_to_utf8(len == -1 ? std::wstring(s) : std::wstring(s, s + len));
 }
-#endif
 
 static std::string mcp_resolve_command(const std::string & command) {
-#if defined(_WIN32)
     // For Windows: make sure we handle ".exe" correctly, as well as UTF-8
     std::wstring wcmd = utf8_to_wstring(command);
     wchar_t      buf[MAX_PATH * 4];
@@ -397,14 +347,10 @@ static std::string mcp_resolve_command(const std::string & command) {
         start = sep + 1;
     }
     return command; // give up and let subprocess.h report the spawn error
-#else
-    return command;
-#endif // _WIN32
 }
 
 static std::vector<std::string> mcp_parent_env() {
     std::vector<std::string> env;
-#if defined(_WIN32)
     LPWCH block = GetEnvironmentStringsW();
     if (block) {
         for (LPWCH e = block; *e; e += wcslen(e) + 1) {
@@ -412,13 +358,6 @@ static std::vector<std::string> mcp_parent_env() {
         }
         FreeEnvironmentStringsW(block);
     }
-#else
-    if (environ) {
-        for (char ** e = environ; *e; ++e) {
-            env.emplace_back(*e);
-        }
-    }
-#endif
     return env;
 }
 
@@ -519,7 +458,6 @@ static bool mcp_write_all(FILE * f, const std::string & data, std::atomic<bool> 
         return false;
     }
     size_t total = 0;
-#if defined(_WIN32)
     HANDLE h      = (HANDLE) _get_osfhandle(_fileno(f));
     DWORD  nowait = PIPE_NOWAIT;
     SetNamedPipeHandleState(h, &nowait, NULL, NULL);
@@ -540,43 +478,6 @@ static bool mcp_write_all(FILE * f, const std::string & data, std::atomic<bool> 
         // no writable-wait exists for a PIPE_NOWAIT anonymous pipe, so this polls like the POSIX poll() path.
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-#else
-    int fd = fileno(f);
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) {
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
-    while (total < data.size() && running.load()) {
-        ssize_t n = write(fd, data.data() + total, data.size() - total);
-        if (n > 0) {
-            total += (size_t) n;
-            continue;
-        }
-        if (n == 0) {
-            return false;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            return false;
-        }
-        struct pollfd pfd;
-        pfd.fd      = fd;
-        pfd.events  = POLLOUT;
-        pfd.revents = 0;
-        int pr      = poll(&pfd, 1, 50);
-        if (pr < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (pfd.revents & (POLLERR | POLLNVAL | POLLHUP)) {
-            return false;
-        }
-    }
-#endif
     return total == data.size();
 }
 

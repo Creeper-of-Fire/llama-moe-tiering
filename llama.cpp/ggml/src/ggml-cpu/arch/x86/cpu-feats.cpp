@@ -2,9 +2,7 @@
 
 #if defined(__x86_64__) || (defined(_MSC_VER) && defined(_M_AMD64))
 
-#ifdef _MSC_VER
 #include <intrin.h>
-#endif
 
 #include <cstring>
 #include <vector>
@@ -87,27 +85,12 @@ struct cpuid_x86 {
     bool AMX_FP16(void) { return f_7_1_eax[21]; }
     bool AMX_BF16(void) { return f_7_edx[22]; }
 
-#ifdef _MSC_VER
     static void cpuid(int cpu_info[4], int eax) {
         __cpuid(cpu_info, eax);
     }
     static void cpuidex(int cpu_info[4], int eax, int ecx) {
         __cpuidex(cpu_info, eax, ecx);
     }
-#else
-    static void cpuid(int cpu_info[4], int eax) {
-        __asm__ __volatile__(
-            "cpuid"
-            : "=a"(cpu_info[0]), "=b"(cpu_info[1]), "=c"(cpu_info[2]), "=d"(cpu_info[3])
-            : "a"(eax), "c"(0));
-    }
-    static void cpuidex(int cpu_info[4], int eax, int ecx) {
-        __asm__ __volatile__(
-            "cpuid"
-            : "=a"(cpu_info[0]), "=b"(cpu_info[1]), "=c"(cpu_info[2]), "=d"(cpu_info[3])
-            : "a"(eax), "c"(ecx));
-    }
-#endif
 
     cpuid_x86() {
         std::array<int, 4> cpui;

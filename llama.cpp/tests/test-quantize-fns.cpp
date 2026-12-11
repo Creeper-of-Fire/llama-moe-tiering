@@ -12,9 +12,7 @@
 #include <string>
 #include <vector>
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
 
 constexpr float MAX_QUANTIZATION_REFERENCE_ERROR = 0.0001f;
 constexpr float MAX_QUANTIZATION_TOTAL_ERROR = 0.002f;

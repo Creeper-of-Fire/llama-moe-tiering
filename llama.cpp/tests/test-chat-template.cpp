@@ -223,12 +223,8 @@ void run_multiple(const std::string& dir_path, bool stop_on_first_fail, const js
 
 
 static std::string normalize_newlines(const std::string & s) {
-#ifdef _WIN32
   static const std::regex nl_regex("\r\n");
   return std::regex_replace(s, nl_regex, "\n");
-#else
-  return s;
-#endif
 }
 
 

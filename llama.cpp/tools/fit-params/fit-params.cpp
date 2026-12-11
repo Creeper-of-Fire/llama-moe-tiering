@@ -8,9 +8,7 @@
 
 #include <cinttypes>
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
 
 // satisfies -Wmissing-declarations
 int llama_fit_params(int argc, char ** argv);

@@ -13,14 +13,12 @@
 #include "preset.h"
 
 // fix problem with std::min and std::max
-#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #   define NOMINMAX
 #endif
 #include <windows.h>
 #include <shellapi.h>
-#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -38,11 +36,9 @@
 #include <thread> // for hardware_concurrency
 #include <vector>
 
-#if defined(_WIN32)
 #   if !defined(PATH_MAX)
 #   define PATH_MAX MAX_PATH
 #   endif
-#endif
 
 #define LLAMA_MAX_URL_LENGTH 2084 // Maximum URL Length in Chrome: 2083
 
@@ -717,14 +713,10 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 static void common_params_apply_system_config(common_params & params, llama_example ex) {
     std::vector<std::filesystem::path> paths;
 
-#if defined(_WIN32)
     const std::filesystem::path program_data = common_get_path_from_env("PROGRAMDATA");
     if (!program_data.empty()) {
         paths.push_back(program_data / "llama.cpp" / "config.ini");
     }
-#else
-    paths.push_back("/etc/llama.cpp/config.ini");
-#endif
 
     try {
         paths.push_back(fs_get_config_directory() / "config.ini");
@@ -1243,7 +1235,6 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
     return true;
 }
 
-#ifdef _WIN32
 struct utf8_argv {
     std::vector<std::string> buf;
     std::vector<char*> ptrs;
@@ -1270,16 +1261,13 @@ static utf8_argv make_utf8_argv() {
     out.ptrs.push_back(nullptr);
     return out;
 }
-#endif
 
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
-#ifdef _WIN32
     auto utf8 = make_utf8_argv();
     // repair argv only when it matches the process command line
     if (static_cast<int>(utf8.buf.size()) == argc) {
         argv = utf8.ptrs.data();
     }
-#endif
 
     auto ctx_arg = common_params_parser_init(params, ex, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params

@@ -11,9 +11,7 @@
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
 
-#if defined(_MSC_VER) || defined(__MINGW32__)
-#include <malloc.h> // using malloc.h with MSC/MINGW
-#endif
+#include <malloc.h> // using malloc.h with MSC
 
 #include <assert.h>
 #include <errno.h>
@@ -28,13 +26,11 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <signal.h>
-#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
     #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 #define UNUSED GGML_UNUSED
 
@@ -136,16 +132,12 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
 void * ggml_aligned_malloc(size_t size) {
     const int alignment = 64;
 
-#if defined(_MSC_VER) || defined(__MINGW32__)
     return _aligned_malloc(size, alignment);
-#endif
 }
 
 void ggml_aligned_free(void * ptr, size_t size) {
     GGML_UNUSED(size);
-#if defined(_MSC_VER) || defined(__MINGW32__)
     _aligned_free(ptr);
-#endif
 }
 
 
@@ -270,7 +262,6 @@ const char * ggml_commit(void) {
 // timing
 //
 
-#if defined(_MSC_VER) || defined(__MINGW32__)
 static int64_t timer_freq, timer_start;
 static BOOL CALLBACK ggml_time_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     UNUSED(once);
@@ -303,7 +294,6 @@ int64_t ggml_time_us(void) {
     QueryPerformanceCounter(&t);
     return ((t.QuadPart-timer_start) * 1000000) / timer_freq;
 }
-#endif
 
 int64_t ggml_cycles(void) {
     return clock();
@@ -317,7 +307,6 @@ int64_t ggml_cycles_per_ms(void) {
 // cross-platform UTF-8 file paths
 //
 
-#ifdef _WIN32
 static wchar_t * ggml_mbstowcs(const char * mbs) {
     int wlen = MultiByteToWideChar(CP_UTF8, 0, mbs, -1, NULL, 0);
     if (!wlen) {
@@ -335,10 +324,8 @@ static wchar_t * ggml_mbstowcs(const char * mbs) {
 
     return wbuf;
 }
-#endif
 
 FILE * ggml_fopen(const char * fname, const char * mode) {
-#ifdef _WIN32
     FILE * file = NULL;
 
     // convert fname (UTF-8)
@@ -356,8 +343,6 @@ FILE * ggml_fopen(const char * fname, const char * mode) {
     }
 
     return file;
-#endif
-
 }
 
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {

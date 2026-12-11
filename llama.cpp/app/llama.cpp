@@ -29,11 +29,7 @@ static int llama_update(int argc, char ** argv) {
     (void) argv;
 
 #ifdef LLAMA_INSTALL_BUILD
-#if defined(_WIN32)
     return system("powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://llama.app/install.ps1 | iex\"");
-#else
-    return system("curl -fsSL https://llama.app/install.sh | sh");
-#endif
 #else
     printf("Updates are available only when installed from https://llama.app\n");
     return 1;
@@ -134,11 +130,7 @@ int main(int argc, char ** argv) {
     for (const auto & cmd : cmds) {
         if (matches(arg, cmd)) {
             // keep cmd.name so the router's child processes re-invoke correctly
-#ifdef _WIN32
             _putenv_s("LLAMA_APP_CMD", cmd.name);
-#else
-            setenv("LLAMA_APP_CMD", cmd.name, 1);
-#endif
             return cmd.func(argc - 1, argv + 1);
         }
     }

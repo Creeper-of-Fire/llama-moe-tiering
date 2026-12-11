@@ -1,21 +1,14 @@
 #pragma once
 
-#ifdef _WIN32
-#   define WIN32_LEAN_AND_MEAN
-#   ifndef NOMINMAX
-#       define NOMINMAX
-#   endif
-#   include <windows.h>
-#   include <winevt.h>
-#else
-#    include <dlfcn.h>
-#    include <unistd.h>
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#   define NOMINMAX
 #endif
+#include <windows.h>
+#include <winevt.h>
 #include <filesystem>
 
 namespace fs = std::filesystem;
-
-#ifdef _WIN32
 
 using dl_handle = std::remove_pointer_t<HMODULE>;
 
@@ -24,18 +17,6 @@ struct dl_handle_deleter {
         FreeLibrary(handle);
     }
 };
-
-#else
-
-using dl_handle = void;
-
-struct dl_handle_deleter {
-    void operator()(void * handle) {
-        dlclose(handle);
-    }
-};
-
-#endif
 
 using dl_handle_ptr = std::unique_ptr<dl_handle, dl_handle_deleter>;
 

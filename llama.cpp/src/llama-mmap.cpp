@@ -11,7 +11,6 @@
 #include <cerrno>
 #include <algorithm>
 
-#if defined(_WIN32)
     #define WIN32_LEAN_AND_MEAN
     #ifndef NOMINMAX
         #define NOMINMAX
@@ -21,13 +20,11 @@
         #define PATH_MAX MAX_PATH
     #endif
     #include <io.h>
-#endif
 
 #    define llama_mmap_ftell _ftelli64
 #    define llama_mmap_fseek _fseeki64
 
 // TODO: consider moving to llama-impl.h if needed in more places
-#if defined(_WIN32)
 static std::string llama_format_win_err(DWORD err) {
     LPSTR buf;
     size_t size = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -39,12 +36,10 @@ static std::string llama_format_win_err(DWORD err) {
     LocalFree(buf);
     return ret;
 }
-#endif
 
 // llama_file
 
 struct llama_file::impl {
-#if defined(_WIN32)
     HANDLE fp_win32;
     HANDLE h_unbuffered = INVALID_HANDLE_VALUE;
     void * unbuf_stage  = nullptr;
@@ -306,7 +301,6 @@ struct llama_file::impl {
     FILE * fp{};
     size_t size{};
     bool owns_fp = true;
-#endif
 };
 
 llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
@@ -339,7 +333,6 @@ void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
 
 // llama_mmap
 
-#if defined(_WIN32)
 // merge `ranges` and return their complement within [0, limit)
 static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t limit) {
     llama_mmap::ranges res;
@@ -360,10 +353,8 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 
     return res;
 }
-#endif
 
 struct llama_mmap::impl {
-#ifdef _WIN32
     HANDLE hMapping = nullptr;
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
@@ -389,7 +380,6 @@ struct llama_mmap::impl {
         }
 
         if (prefetch > 0) {
-#if _WIN32_WINNT >= 0x602
             BOOL (WINAPI *pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
             HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
 
@@ -409,9 +399,6 @@ struct llama_mmap::impl {
                             llama_format_win_err(GetLastError()).c_str());
                 }
             }
-#else
-            LLAMA_LOG_DEBUG("skipping PrefetchVirtualMemory because _WIN32_WINNT < 0x602\n");
-#endif
         }
     }
 
@@ -434,7 +421,6 @@ struct llama_mmap::impl {
             }
         }
     }
-#endif
 
     void * addr;
     size_t size;
@@ -454,7 +440,6 @@ const bool llama_mmap::SUPPORTED  = true;
 // llama_mlock
 
 struct llama_mlock::impl {
-#ifdef _WIN32
     static size_t lock_granularity() {
         SYSTEM_INFO si;
         GetSystemInfo(&si);
@@ -495,18 +480,6 @@ struct llama_mlock::impl {
                     llama_format_win_err(GetLastError()).c_str());
         }
     }
-#else
-    static size_t lock_granularity() {
-        return (size_t) 65536;
-    }
-
-    bool raw_lock(const void * addr, size_t len) const {
-        LLAMA_LOG_WARN("warning: mlock not supported on this system\n");
-        return false;
-    }
-
-    static void raw_unlock(const void * addr, size_t len) {}
-#endif
 
     impl() : addr(NULL), size(0), failed_already(false) {}
 
@@ -546,12 +519,10 @@ void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
 const bool llama_mlock::SUPPORTED = true;
 
 void llama_prefetch(llama_memory_ranges mr) {
-#if defined(_WIN32) && _WIN32_WINNT >= 0x602
     if (mr.empty()) {
         return;
     }
 
-#if defined(_WIN32)
     using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
     static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
     if (!pPrefetchVirtualMemory) {
@@ -563,7 +534,6 @@ void llama_prefetch(llama_memory_ranges mr) {
         GetSystemInfo(&info);
         return (long) info.dwPageSize;
     }();
-#endif
     if (page_size <= 0) {
         return;
     }
@@ -601,15 +571,10 @@ void llama_prefetch(llama_memory_ranges mr) {
     if (end) {
         prefetch();
     }
-#if defined(_WIN32)
     if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
         LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
                 llama_format_win_err(GetLastError()).c_str());
     }
-#endif
-#else
-    GGML_UNUSED(mr);
-#endif
 }
 
 size_t llama_path_max() {

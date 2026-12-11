@@ -13,9 +13,7 @@
 #include <string>
 #include <vector>
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
 
 #define MAX_ALIGNMENT 64
 #define QK 32
@@ -44,20 +42,8 @@ struct quantize_perf_params {
 // defines (it uses _M_X64 / _M_IX86), so this used to fall through to cpu_cycles() == 0.
 #include <intrin.h>
 inline int64_t cpu_cycles() {
-// Rough way to detect new-ish CPUs
-#ifdef __POPCNT__
-    unsigned int dummy;
-    return __rdtscp(&dummy);
-#else
     return __rdtsc();
-#endif
 }
-
-#else
-
-#define cpu_cycles() 0
-
-#endif
 
 
 // Generate synthetic data

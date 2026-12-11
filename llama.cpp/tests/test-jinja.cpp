@@ -2389,11 +2389,7 @@ static void test_template_py(testing & t, const std::string & name, const std::s
         merged["tmpl"] = json(tmpl);
         merged["vars"] = vars;
 
-#ifdef _WIN32
         const char * python_executable = "python.exe";
-#else
-        const char * python_executable = "python3";
-#endif
 
         std::vector<std::string> args = {python_executable, "-c", py_script, };
 

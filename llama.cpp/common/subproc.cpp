@@ -50,11 +50,7 @@ bool common_subproc::has_handle() const {
     if (!is_created) {
         return false;
     }
-#if defined(_WIN32)
     return proc.hProcess != nullptr;
-#else
-    return proc.child > 0;
-#endif
 }
 
 bool common_subproc::alive() {

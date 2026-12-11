@@ -1,7 +1,3 @@
-#if defined(__GNUC__)
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wunused-local-typedefs"
-#endif
 
 #include "amx.h"
 #include "mmq.h"
@@ -13,24 +9,10 @@
 #include <algorithm>
 #include <type_traits>
 
-#if defined(__gnu_linux__)
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 
-#if (defined(_WIN32) || defined(_WIN64))
 #define RESTRICT __restrict
-#else
-#define RESTRICT __restrict__
-#endif
 
-#if (defined(_WIN32) || defined(_WIN64))
 #define ALWAYS_INLINE __forceinline
-#elif __has_attribute(always_inline) || defined(__GNUC__)
-#define ALWAYS_INLINE __attribute__((__always_inline__)) inline
-#else
-#define ALWAYS_INLINE inline
-#endif
 
 #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
 

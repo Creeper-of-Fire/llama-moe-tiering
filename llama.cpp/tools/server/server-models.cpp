@@ -30,10 +30,6 @@
 #include <sstream>
 #include <cstring>
 
-#ifndef _WIN32
-extern char **environ;
-#endif
-
 #include <limits.h>
 
 #define DEFAULT_STOP_TIMEOUT 10 // seconds
@@ -432,21 +428,12 @@ struct server_lru_sched {
 static constexpr int STREAM_LOOKUP_TIMEOUT_MS = 250;
 
 static std::filesystem::path get_server_exec_path() {
-#if defined(_WIN32)
     wchar_t buf[32768] = { 0 };  // Large buffer to handle long paths
     DWORD len = GetModuleFileNameW(nullptr, buf, _countof(buf));
     if (len == 0 || len >= _countof(buf)) {
         throw std::runtime_error("GetModuleFileNameW failed or path too long");
     }
     return std::filesystem::path(buf);
-#else
-    char path[FILENAME_MAX];
-    ssize_t count = readlink("/proc/self/exe", path, FILENAME_MAX);
-    if (count <= 0) {
-        throw std::runtime_error("failed to resolve /proc/self/exe");
-    }
-    return std::filesystem::path(std::string(path, count));
-#endif
 }
 
 static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
@@ -470,7 +457,6 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
 static std::vector<std::string> get_environment() {
     std::vector<std::string> env;
 
-#ifdef _WIN32
     LPWCH env_block = GetEnvironmentStringsW();
     if (!env_block) {
         return env;
@@ -479,7 +465,6 @@ static std::vector<std::string> get_environment() {
         env.emplace_back(wstring_to_utf8(e));
     }
     FreeEnvironmentStringsW(env_block);
-#endif
 
     return env;
 }

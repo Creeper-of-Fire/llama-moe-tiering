@@ -18,9 +18,7 @@
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
 
-#if defined(_WIN32)
 #include <windows.h>
-#endif
 
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
@@ -94,11 +92,6 @@ int llama_server(int argc, char ** argv) {
     server_child child;
 
     std::setlocale(LC_NUMERIC, "C");
-
-#ifndef _WIN32
-    // Ignore SIGPIPE so the server does not crash if a child (MCP server, tools runtime) exits while we are writing to its stdin
-    signal(SIGPIPE, SIG_IGN);
-#endif
 
     // own arguments required by this example
     common_params params;
@@ -506,12 +499,10 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
 
     // register signal handler if not running by CLI
     if (!is_run_by_cli) {
-#if defined (_WIN32)
         auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
             return (ctrl_type == CTRL_C_EVENT) ? (signal_handler(SIGINT), true) : false;
         };
         SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
-#endif
     }
 
     for (const auto & address : ctx_http.listening_addresses) {

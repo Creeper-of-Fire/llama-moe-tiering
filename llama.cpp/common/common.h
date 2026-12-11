@@ -21,15 +21,9 @@
 #include <fstream>
 #include <cstdio>
 
-#if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
-#endif
 
-#ifdef _WIN32
 #define DIRECTORY_SEPARATOR '\\'
-#else
-#define DIRECTORY_SEPARATOR '/'
-#endif // _WIN32
 
 #define COM_DBG(fmt, ...) LOG_DBG("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_TRC(fmt, ...) LOG_TRC("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -795,15 +789,7 @@ bool set_process_priority(enum ggml_sched_priority prio);
 // String utils
 //
 
-#ifdef __GNUC__
-#    if defined(__MINGW32__) && !defined(__clang__)
-#        define LLAMA_COMMON_ATTRIBUTE_FORMAT(...) __attribute__((format(gnu_printf, __VA_ARGS__)))
-#    else
-#        define LLAMA_COMMON_ATTRIBUTE_FORMAT(...) __attribute__((format(printf, __VA_ARGS__)))
-#    endif
-#else
-#    define LLAMA_COMMON_ATTRIBUTE_FORMAT(...)
-#endif
+#define LLAMA_COMMON_ATTRIBUTE_FORMAT(...)
 
 LLAMA_COMMON_ATTRIBUTE_FORMAT(1, 2)
 std::string string_format(const char * fmt, ...);
@@ -906,10 +892,8 @@ bool glob_match(const std::string & pattern, const std::string & str);
 // Unicode utils
 //
 
-#ifdef _WIN32
 std::wstring utf8_to_wstring(const std::string & str);
 std::string  wstring_to_utf8(const std::wstring & str);
-#endif
 
 // returns the path as a UTF-8 string, preserving its separators
 std::string fs_path_to_utf8(const std::filesystem::path & path);

@@ -804,15 +804,11 @@ static std::pair<int, int> test_handcrafted_file(const unsigned int seed) {
         printf("%s: handcrafted_file_type=%s\n", __func__, handcrafted_file_type_name(hft).c_str());
         FILE * file = get_handcrafted_file(seed, hft);
 
-#ifdef _WIN32
         if (!file) {
             printf("failed to create tmpfile(), needs elevated privileges on Windows");
             printf("skipping tests");
             continue;
         }
-#else
-        GGML_ASSERT(file);
-#endif // _WIN32
 
         struct ggml_context * ctx = nullptr;
         struct gguf_init_params gguf_params = {
@@ -1216,15 +1212,11 @@ static std::pair<int, int> test_roundtrip(
 
     FILE * file = tmpfile();
 
-#ifdef _WIN32
     if (!file) {
         printf("failed to create tmpfile(), needs elevated privileges on Windows");
         printf("skipping tests");
         return std::make_pair(0, 0);
     }
-#else
-    GGML_ASSERT(file);
-#endif // _WIN32
 
     // not a multiple of any alignment, so the data section padding must be relative to the GGUF start
     const long prefix = read_mode == ROUNDTRIP_READ_MODE_FILE_OFFSET ? 7 : 0;

@@ -11,13 +11,11 @@
 #include <vector>
 #include <cctype>
 
-#ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
 #    ifndef NOMINMAX
 #        define NOMINMAX
 #    endif
 #    include <windows.h>
-#endif
 
 // Backend registry
 #ifdef GGML_USE_CPU
@@ -351,7 +349,6 @@ void ggml_backend_unload(ggml_backend_reg_t reg) {
 }
 
 static fs::path get_executable_path() {
-#if defined(_WIN32)
     std::vector<wchar_t> path(MAX_PATH);
     DWORD len = GetModuleFileNameW(NULL, path.data(), path.size());
     if (len == 0) {
@@ -364,7 +361,6 @@ static fs::path get_executable_path() {
         base_path = base_path.substr(0, last_slash);
     }
     return base_path + L"\\";
-#endif
 }
 
 static fs::path backend_filename_prefix() {

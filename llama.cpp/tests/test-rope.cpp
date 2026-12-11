@@ -7,13 +7,7 @@
 #include <cassert>
 #include <vector>
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
-
-#if defined(__GNUC__)
-#pragma GCC diagnostic ignored "-Wdouble-promotion"
-#endif
 
 #define MAX_NARGS 3
 

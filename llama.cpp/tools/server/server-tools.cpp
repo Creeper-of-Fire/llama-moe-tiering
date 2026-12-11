@@ -21,17 +21,12 @@
 #include <memory>
 #include <mutex>
 
-#if defined(_WIN32)
-#   ifndef NOMINMAX
-#       define NOMINMAX
-#   endif
-#   include <windows.h>
-#   include <fcntl.h>
-#   include <io.h>
-#else
-#   include <cerrno>
-#   include <unistd.h>
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 
 namespace fs = std::filesystem;
 
@@ -43,7 +38,6 @@ namespace fs = std::filesystem;
 // the JSON layer as invalid bytes. run() spawns without a console, so the
 // console code page never applies
 static std::string console_output_to_utf8(const std::string & text) {
-#if defined(_WIN32)
     // a chunk can end mid sequence, so the incomplete tail is dropped first
     if (text.empty() || is_valid_utf8(text.substr(0, validate_utf8(text)))) {
         // never decode twice a child that already emits UTF-8
@@ -67,9 +61,6 @@ static std::string console_output_to_utf8(const std::string & text) {
     std::string utf8(utf8_len, '\0');
     WideCharToMultiByte(CP_UTF8, 0, wide.data(), wide_len, utf8.data(), utf8_len, nullptr, nullptr);
     return utf8;
-#else
-    return text;
-#endif
 }
 
 json server_tool::to_json() const {
@@ -111,15 +102,10 @@ static std::string path_to_utf8(const fs::path & p) {
 // home directory, read once at first use (getenv is not thread safe against setenv)
 static const std::string & home_dir() {
     static const std::string home = [] {
-#ifdef _WIN32
         // the narrow getenv would return the profile path in the active code page
         const wchar_t * w = _wgetenv(L"HOME");
         if (w == nullptr) w = _wgetenv(L"USERPROFILE");
         return w ? path_to_utf8(fs::path(w)) : std::string();
-#else
-        const char * h = getenv("HOME");
-        return h ? std::string(h) : std::string();
-#endif
     }();
     return home;
 }
@@ -227,10 +213,8 @@ static tools_io::exec_result run_subprocess(
     // always close stdin, a transport client waits forever if its stdin pipe stays open
     if (FILE * in = proc.stdin_file()) {
         if (stdin_data != nullptr && !stdin_data->empty()) {
-#if defined(_WIN32)
             // pipe fds default to CRT text mode: binary keeps the bytes untranslated
             _setmode(_fileno(in), _O_BINARY);
-#endif
             // a short write is not an error by itself, the exit code below decides
             fwrite(stdin_data->data(), 1, stdin_data->size(), in);
         }
@@ -242,22 +226,13 @@ static tools_io::exec_result run_subprocess(
     std::string output;
     bool truncated = false;
     if (f) {
-#if defined(_WIN32)
         // pipe fds default to CRT text mode: binary keeps the bytes untranslated
         _setmode(_fileno(f), _O_BINARY);
-#endif
         // read raw bytes, not lines: the output can hold NUL and must arrive as soon as it is ready
         // keep draining past the size cap, else the child blocks on a full pipe
         char buf[4096];
         for (;;) {
-#if defined(_WIN32)
             const int n = _read(_fileno(f), buf, (unsigned) sizeof(buf));
-#else
-            ssize_t n = read(fileno(f), buf, sizeof(buf));
-            while (n < 0 && errno == EINTR) {
-                n = read(fileno(f), buf, sizeof(buf));
-            }
-#endif
             if (n <= 0) {
                 break;
             }
@@ -418,7 +393,6 @@ private:
         if (entry.is_symlink(ec) || ec) {
             return true;
         }
-#if defined(_WIN32)
         // a junction looks like a plain directory to std::filesystem, so read the reparse tag
         WIN32_FIND_DATAW data;
         const HANDLE h = FindFirstFileW(entry.path().c_str(), &data);
@@ -431,21 +405,14 @@ private:
         }
         // other reparse points (cloud placeholder, dedup stub) are real directories
         return data.dwReserved0 == IO_REPARSE_TAG_SYMLINK || data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT;
-#else
-        return false;
-#endif
     }
 
     // NTFS is case insensitive, so Build and build are the same directory
     static std::string get_effective_name(const std::string & fname) {
-#if defined(_WIN32)
         std::string lowered = fname;
         std::transform(lowered.begin(), lowered.end(), lowered.begin(),
                        [](unsigned char c) { return (char) std::tolower(c); });
         return lowered;
-#else
-        return fname;
-#endif
     }
 
     static const std::unordered_set<std::string> & junk_dir_names() {
@@ -1279,13 +1246,9 @@ struct server_tool_exec_shell_command : server_tool {
         max_output = std::min(max_output, SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE);
 
         // an isolate is always POSIX regardless of host OS, so it always gets `sh -c`
-#ifdef _WIN32
         std::vector<std::string> args = !json_value(params, "runtime", std::string()).empty()
             ? std::vector<std::string>{"sh", "-c", command}
             : std::vector<std::string>{"cmd", "/c", command};
-#else
-        std::vector<std::string> args = {"sh", "-c", command};
-#endif
 
         auto io = make_tools_io(params);
 
@@ -1724,13 +1687,9 @@ struct server_tool_get_info : server_tool {
         auto io = make_tools_io(params);
 
         // inside an isolate, we always use the linux command
-#ifdef _WIN32
         std::vector<std::string> args = !json_value(params, "runtime", std::string()).empty()
             ? std::vector<std::string>{"uname", "-a"}
             : std::vector<std::string>{"cmd", "/c", "ver"};
-#else
-        std::vector<std::string> args = {"uname", "-a"};
-#endif
 
         auto res = io->run(args, SERVER_TOOL_GET_INFO_MAX_OUTPUT, SERVER_TOOL_GET_INFO_TIMEOUT);
         // "ver" prints a blank line before the version, so the output is stripped on both ends;

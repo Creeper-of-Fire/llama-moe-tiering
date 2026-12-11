@@ -11,9 +11,7 @@
 #include <ggml.h>
 #include <ggml-cpu.h>
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
 
 constexpr int kVecSize = 1 << 18;
 

@@ -536,15 +536,9 @@ static bool output_format_from_str(const std::string & s, output_formats & forma
 static std::string test_time_now() {
     time_t t = time(NULL);
     struct tm tm_buf;
-#ifdef _WIN32
     if (gmtime_s(&tm_buf, &t) != 0) {
         return "";
     }
-#else
-    if (gmtime_r(&t, &tm_buf) == nullptr) {
-        return "";
-    }
-#endif
     char buf[32];
     if (std::strftime(buf, sizeof(buf), "%FT%TZ", &tm_buf) == 0) {
         return "";
@@ -9574,10 +9568,8 @@ static const ggml_type other_types[] = {
     GGML_TYPE_BF16,
 };
 
-#ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
-#endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
@@ -11929,9 +11921,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     return test_cases;
 }
-#ifdef _MSC_VER
 #pragma optimize("", on)
-#endif
 
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {

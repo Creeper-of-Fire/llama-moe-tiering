@@ -1,11 +1,9 @@
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
-#ifdef _WIN32
-#  define NOMINMAX
-#  include <windows.h>
-#  include <fcntl.h>
-#  include <io.h>
-#endif
+#define NOMINMAX
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #include <algorithm>
 #include <clocale>
 #include <codecvt>
@@ -16,12 +14,6 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
-#include <sys/types.h>
-#include <pwd.h>
-#endif
-
-
 // NOTE: this is copied from common.cpp to avoid linking with libcommon
 static std::string fs_path_to_utf8(const std::filesystem::path & path) {
     const auto value = path.u8string();
@@ -30,30 +22,13 @@ static std::string fs_path_to_utf8(const std::filesystem::path & path) {
 
 // common_get_path_from_env() is adapted to avoid utf8_to_wstring
 static std::filesystem::path common_get_path_from_env(const std::string & name) {
-#ifdef _WIN32
     std::wstring wname;
     for (const char * p = name.c_str(); *p; ++p) {
         wname.push_back((wchar_t)*p);
     }
     const wchar_t * wvalue = _wgetenv(wname.c_str());
     return wvalue ? std::filesystem::path(wvalue) : std::filesystem::path();
-#endif
 }
-
-// NOTE: this is copied from common.cpp to avoid linking with libcommon
-#if !defined(_WIN32)
-static std::filesystem::path get_home_directory() {
-    std::filesystem::path home = common_get_path_from_env("HOME");
-    if (!home.empty()) {
-        return home;
-    }
-    const struct passwd * pw = getpwuid(getuid());
-    if (!pw || !pw->pw_dir || !*pw->pw_dir) {
-        throw std::runtime_error("Failed to find $HOME directory");
-    }
-    return pw->pw_dir;
-}
-#endif
 
 // NOTE: this is copied from common.cpp to avoid linking with libcommon
 static std::filesystem::path fs_get_cache_directory() {
@@ -61,27 +36,16 @@ static std::filesystem::path fs_get_cache_directory() {
     if (!cache_directory.empty()) {
         return cache_directory;
     }
-#if defined(_WIN32)
     cache_directory = common_get_path_from_env("LOCALAPPDATA");
     if (cache_directory.empty()) {
         throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
     }
-#else
-    cache_directory = common_get_path_from_env("XDG_CACHE_HOME");
-    if (cache_directory.empty()) {
-        cache_directory = get_home_directory() / ".cache";
-    }
-#endif
     return cache_directory / "llama.cpp";
 }
 
 // NOTE: this is copied from common.h to avoid linking with libcommon
 static bool common_create_directories(const std::filesystem::path & path, std::error_code & ec) {
-#if defined(__linux__)
-    return std::filesystem::create_directories(path / "", ec);
-#else
     return std::filesystem::create_directories(path, ec);
-#endif
 }
 
 struct rpc_server_params {

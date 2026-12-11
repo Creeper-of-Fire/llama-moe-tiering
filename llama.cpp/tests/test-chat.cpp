@@ -8042,49 +8042,6 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
-#ifndef _WIN32
-    // Check if any argument is a .jinja file (for template format detection mode)
-    bool has_jinja_files = false;
-    for (int i = 1; i < argc; i++) {
-        std::string arg = argv[i];
-        if (arg == "--detailed") {
-            continue;
-        }
-        if (arg.size() >= 6 && arg.rfind(".jinja") == arg.size() - 6) {
-            has_jinja_files = true;
-            break;
-        }
-    }
-
-    if (has_jinja_files) {
-        common_chat_templates_inputs inputs;
-        common_chat_msg              msg;
-        msg.role        = "user";
-        msg.content     = "Hey";
-        inputs.messages = { msg };
-        inputs.tools    = { special_function_tool };
-
-        std::cout << "| Template | Format |\n";
-        std::cout << "|----------|--------|\n";
-
-        for (int i = 1; i < argc; i++) {
-            try {
-                std::string path = argv[i];
-                if (path.rfind(".jinja") != path.size() - 6) {
-                    std::cerr << "Skipping non-jinja file: " << path << '\n';
-                    continue;
-                }
-                auto         tmpls  = read_templates(path);
-                auto         parts  = string_split(path, "/");
-                const auto & name   = parts[parts.size() - 1];
-                const auto * format = common_chat_format_name(common_chat_templates_apply(tmpls.get(), inputs).format);
-                std::cout << "| " << name << " | " << format << " |\n";
-            } catch (const std::exception & e) {
-                std::cerr << "Failed to process " << argv[i] << ": " << e.what() << '\n';
-            }
-        }
-    } else
-#endif
     {
         test_msg_diffs_compute();
         test_msgs_oaicompat_json_conversion();

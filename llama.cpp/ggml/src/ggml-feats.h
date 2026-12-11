@@ -46,7 +46,6 @@ typedef struct ggml_feats_arch64_runtime {
 static inline ggml_feats_arch64_runtime_t ggml_feats_get_arch64_runtime(void) {
     ggml_feats_arch64_runtime_t runtime_feat = {};
 
-#if defined (_WIN32)
     runtime_feat.has_dotprod = IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
     runtime_feat.has_fp16    = IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE) != 0;
     runtime_feat.has_sve     = IsProcessorFeaturePresent(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE) != 0;
@@ -57,7 +56,6 @@ static inline ggml_feats_arch64_runtime_t ggml_feats_get_arch64_runtime(void) {
 
     // Windows exposes SVE feature presence, but not the runtime SVE vector length here.
     runtime_feat.sve_cnt = 0;
-#endif
 
     return runtime_feat;
 }

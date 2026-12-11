@@ -10,9 +10,7 @@
 #include <ctime>
 #include <vector>
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267)  // possible loss of data
-#endif
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");

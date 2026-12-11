@@ -18,13 +18,11 @@
 #include <string>
 #include <vector>
 
-#if defined(_WIN32)
-    #include <windows.h>
-    #ifndef PATH_MAX
-        #define PATH_MAX MAX_PATH
-    #endif
-    #include <io.h>
+#include <windows.h>
+#ifndef PATH_MAX
+#define PATH_MAX MAX_PATH
 #endif
+#include <io.h>
 
 enum split_operation : uint8_t {
     OP_NONE,

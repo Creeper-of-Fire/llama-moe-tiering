@@ -34,14 +34,10 @@
  */
 
 #ifdef LLAMA_SHARED
-#    if defined(_WIN32) && !defined(__MINGW32__)
-#        ifdef LLAMA_BUILD
-#            define MTMD_API __declspec(dllexport)
-#        else
-#            define MTMD_API __declspec(dllimport)
-#        endif
+#    ifdef LLAMA_BUILD
+#        define MTMD_API __declspec(dllexport)
 #    else
-#        define MTMD_API __attribute__ ((visibility ("default")))
+#        define MTMD_API __declspec(dllimport)
 #    endif
 #else
 #    define MTMD_API

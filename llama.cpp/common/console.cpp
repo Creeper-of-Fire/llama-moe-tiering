@@ -13,7 +13,6 @@
 #include <thread>
 #include <stdarg.h>
 
-#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -23,16 +22,6 @@
 #include <io.h>
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
-#endif
-#else
-#include <climits>
-#include <sys/ioctl.h>
-#include <unistd.h>
-#include <wchar.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <signal.h>
-#include <termios.h>
 #endif
 
 #define ANSI_COLOR_RED     "\x1b[31m"
@@ -47,7 +36,6 @@
 
 namespace console {
 
-#if defined (_WIN32)
     namespace {
         // Use private-use unicode values to represent special keys that are not reported
         // as characters (e.g. arrows on Windows). These values should never clash with
@@ -66,7 +54,6 @@ namespace console {
     //
     // Console state
     //
-#endif
 
     static bool         advanced_display = false;
     static bool         simple_io        = true;
@@ -74,12 +61,7 @@ namespace console {
 
     static FILE*        out              = stdout;
 
-#if defined (_WIN32)
     static void*        hConsole;
-#else
-    static FILE*        tty              = nullptr;
-    static termios      initial_state;
-#endif
 
     static completion_callback completion_cb = nullptr;
 
@@ -90,7 +72,6 @@ namespace console {
     void init(bool use_simple_io, bool use_advanced_display) {
         advanced_display = use_advanced_display;
         simple_io = use_simple_io;
-#if defined(_WIN32)
         // Windows-specific console initialization
         DWORD dwMode = 0;
         hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -128,42 +109,11 @@ namespace console {
         if (simple_io) {
             _setmode(_fileno(stdin), _O_U8TEXT);
         }
-#else
-        // POSIX-specific console initialization
-        if (!simple_io) {
-            struct termios new_termios;
-            tcgetattr(STDIN_FILENO, &initial_state);
-            new_termios = initial_state;
-            new_termios.c_lflag &= ~(ICANON | ECHO);
-            new_termios.c_cc[VMIN] = 1;
-            new_termios.c_cc[VTIME] = 0;
-            tcsetattr(STDIN_FILENO, TCSANOW, &new_termios);
-
-            tty = fopen("/dev/tty", "w+");
-            if (tty != nullptr) {
-                out = tty;
-            }
-        }
-
-        setlocale(LC_ALL, "");
-#endif
     }
 
     void cleanup() {
         // Reset console display
         set_display(DISPLAY_TYPE_RESET);
-
-#if !defined(_WIN32)
-        // Restore settings on POSIX systems
-        if (!simple_io) {
-            if (tty != nullptr) {
-                out = stdout;
-                fclose(tty);
-                tty = nullptr;
-            }
-            tcsetattr(STDIN_FILENO, TCSANOW, &initial_state);
-        }
-#endif
     }
 
     //
@@ -199,7 +149,6 @@ namespace console {
     }
 
     static char32_t getchar32() {
-#if defined(_WIN32)
         HANDLE hConsole = GetStdHandle(STD_INPUT_HANDLE);
         wchar_t high_surrogate = 0;
 
@@ -241,30 +190,9 @@ namespace console {
                 return static_cast<char32_t>(wc);
             }
         }
-#else
-        wchar_t wc = getwchar();
-        if (static_cast<wint_t>(wc) == WEOF) {
-            return WEOF;
-        }
-
-#if WCHAR_MAX == 0xFFFF
-        if ((wc >= 0xD800) && (wc <= 0xDBFF)) { // Check if wc is a high surrogate
-            wchar_t low_surrogate = getwchar();
-            if ((low_surrogate >= 0xDC00) && (low_surrogate <= 0xDFFF)) { // Check if the next wchar is a low surrogate
-                return (static_cast<char32_t>(wc & 0x03FF) << 10) + (low_surrogate & 0x03FF) + 0x10000;
-            }
-        }
-        if ((wc >= 0xD800) && (wc <= 0xDFFF)) { // Invalid surrogate pair
-            return 0xFFFD; // Return the replacement character U+FFFD
-        }
-#endif
-
-        return static_cast<char32_t>(wc);
-#endif
     }
 
     static void pop_cursor() {
-#if defined(_WIN32)
         if (hConsole != NULL) {
             CONSOLE_SCREEN_BUFFER_INFO bufferInfo;
             GetConsoleScreenBufferInfo(hConsole, &bufferInfo);
@@ -280,21 +208,15 @@ namespace console {
             SetConsoleCursorPosition(hConsole, newCursorPosition);
             return;
         }
-#endif
         putc('\b', out);
     }
 
     static int estimateWidth(char32_t codepoint) {
-#if defined(_WIN32)
         (void)codepoint;
         return 1;
-#else
-        return wcwidth(codepoint);
-#endif
     }
 
     static int put_codepoint(const char* utf8_codepoint, size_t length, int expectedWidth) {
-#if defined(_WIN32)
         CONSOLE_SCREEN_BUFFER_INFO bufferInfo;
         if (!GetConsoleScreenBufferInfo(hConsole, &bufferInfo)) {
             // go with the default
@@ -319,48 +241,11 @@ namespace console {
             width += newBufferInfo.dwSize.X;
         }
         return width;
-#else
-        // We can trust expectedWidth if we've got one
-        if (expectedWidth >= 0 || tty == nullptr) {
-            fwrite(utf8_codepoint, length, 1, out);
-            return expectedWidth;
-        }
-
-        fputs("\033[6n", tty); // Query cursor position
-        int x1;
-        int y1;
-        int x2;
-        int y2;
-        int results = 0;
-        results = fscanf(tty, "\033[%d;%dR", &y1, &x1);
-
-        fwrite(utf8_codepoint, length, 1, tty);
-
-        fputs("\033[6n", tty); // Query cursor position
-        results += fscanf(tty, "\033[%d;%dR", &y2, &x2);
-
-        if (results != 4) {
-            return expectedWidth;
-        }
-
-        int width = x2 - x1;
-        if (width < 0) {
-            // Calculate the width considering text wrapping
-            struct winsize w;
-            ioctl(STDOUT_FILENO, TIOCGWINSZ, &w);
-            width += w.ws_col;
-        }
-        return width;
-#endif
     }
 
     static void replace_last(char ch) {
-#if defined(_WIN32)
         pop_cursor();
         put_codepoint(&ch, 1, 1);
-#else
-        fprintf(out, "\b%c", ch);
-#endif
     }
 
     static char32_t decode_utf8(const std::string & input, size_t pos, size_t & advance) {
@@ -666,7 +551,6 @@ namespace console {
 
     static void move_cursor(int delta) {
         if (delta == 0) return;
-#if defined(_WIN32)
         if (hConsole != NULL) {
             CONSOLE_SCREEN_BUFFER_INFO bufferInfo;
             GetConsoleScreenBufferInfo(hConsole, &bufferInfo);
@@ -688,13 +572,6 @@ namespace console {
             newCursorPosition.Y = newY;
             SetConsoleCursorPosition(hConsole, newCursorPosition);
         }
-#else
-        if (delta < 0) {
-            for (int i = 0; i < -delta; i++) fprintf(out, "\b");
-        } else {
-            for (int i = 0; i < delta; i++) fprintf(out, "\033[C");
-        }
-#endif
     }
 
     struct history_t {
@@ -893,7 +770,6 @@ namespace console {
                         }
                     }
                 }
-#if defined(_WIN32)
             } else if (input_char == KEY_ARROW_LEFT) {
                 if (char_pos > 0) {
                     int w = widths[char_pos - 1];
@@ -926,7 +802,6 @@ namespace console {
                     history_next();
                     is_special_char = false;
                 }
-#endif
             } else if (input_char == 0x08 || input_char == 0x7F) { // Backspace
                 if (char_pos > 0) {
                     int w = widths[char_pos - 1];
@@ -1046,7 +921,6 @@ namespace console {
     }
 
     static bool readline_simple(std::string & line, bool multiline_input) {
-#if defined(_WIN32)
         std::wstring wline;
         if (!std::getline(std::wcin, wline)) {
             // Input stream is bad or EOF received
@@ -1055,13 +929,6 @@ namespace console {
         }
 
         line = wstring_to_utf8(wline);
-#else
-        if (!std::getline(std::cin, line)) {
-            // Input stream is bad or EOF received
-            line.clear();
-            return false;
-        }
-#endif
         if (!line.empty()) {
             char last = line.back();
             if (last == '/') { // Always return control on '/' symbol

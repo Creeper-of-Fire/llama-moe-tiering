@@ -59,9 +59,7 @@
 #define TN_FFN_DOWN    "blk.%d.ffn_down.weight"
 #define TN_FFN_UP      "blk.%d.ffn_up.weight"
 
-#if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
-#endif
 
 #define LLAMA_FILE_MAGIC_GGJT        0x67676a74u // 'ggjt'
 #define LLAMA_FILE_VERSION_GGJT_V3   3
@@ -455,21 +453,13 @@ struct my_llama_file {
     }
 
     size_t tell() const {
-#ifdef _WIN32
         __int64 ret = _ftelli64(fp);
-#else
-        long ret = std::ftell(fp);
-#endif
         GGML_ASSERT(ret != -1); // this really shouldn't fail
         return (size_t) ret;
     }
 
     void seek(size_t offset, int whence) {
-#ifdef _WIN32
         int ret = _fseeki64(fp, (__int64) offset, whence);
-#else
-        int ret = std::fseek(fp, (long) offset, whence);
-#endif
         GGML_ASSERT(ret == 0); // same
     }
 

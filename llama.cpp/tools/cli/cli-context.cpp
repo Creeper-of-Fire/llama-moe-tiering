@@ -569,14 +569,6 @@ int cli_context::run() {
                 auto endpath = pattern.substr(0, startglob).find_last_of('/');
                 if (endpath != std::string::npos) {
                     std::string rel_pattern = pattern.substr(0, endpath);
-#if !defined(_WIN32)
-                    if (string_starts_with(rel_pattern, '~')) {
-                        const char * home = std::getenv("HOME");
-                        if (home && home[0]) {
-                            rel_pattern = home + rel_pattern.substr(1);
-                        }
-                    }
-#endif
                     rel_path = rel_pattern;
                     pattern.erase(0, endpath + 1);
                     curdir /= rel_path;

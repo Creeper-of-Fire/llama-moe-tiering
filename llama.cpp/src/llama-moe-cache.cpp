@@ -14,20 +14,13 @@
 #include <functional>
 #include <mutex>
 #include <thread>
-#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
 #include <immintrin.h>
-#endif
 #include <cmath>
 #include <string>
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif defined(__linux__)
-#include <pthread.h>
-#include <sched.h>
-#endif
 
 #include <algorithm>
 #include <cstdarg>
@@ -41,16 +34,10 @@ namespace {
 
 
 // --- AVX2 down kernels for the CPU help (x86-64 only; checked at run time) ---
-#if defined(_M_X64) || defined(__x86_64__)
 #define MOE_CPU_X86 1
-#ifdef _MSC_VER
 #include <intrin.h>
-#else
-#include <cpuid.h>
-#endif
 static bool moe_cpu_has_avx2() {
     static const bool ok = [] {
-#ifdef _MSC_VER
         int r[4];
         __cpuid(r, 0);
         if (r[0] < 7) return false;
@@ -59,9 +46,6 @@ static bool moe_cpu_has_avx2() {
         __cpuid(r, 1);
         const bool f16c = (r[2] >> 29) & 1, fma = (r[2] >> 12) & 1;
         return avx2 && f16c && fma;
-#else
-        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
-#endif
     }();
     return ok;
 }
@@ -71,11 +55,7 @@ struct moe_bq2 { uint16_t d; uint8_t qs[16]; };   // block_q2_0 (64 weights, 2 b
 struct moe_bi4 { uint16_t d; uint8_t qs[16]; };   // block_iq4_nl (32 weights)
 static_assert(sizeof(moe_bq8) == 34 && sizeof(moe_bq2) == 18 && sizeof(moe_bi4) == 18, "block layouts");
 
-#if defined(__GNUC__) || defined(__clang__)
-#define MOE_AVX2 __attribute__((target("avx2,fma,f16c")))
-#else
 #define MOE_AVX2
-#endif
 
 static inline MOE_AVX2 float moe_hsum8(__m256 v) {
     __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
@@ -152,7 +132,6 @@ static MOE_AVX2 void moe_down_iq4_nl(const uint8_t * w, size_t nb1, int64_t r0, 
         }
     }
 }
-#endif
 
 // CPU help (LLAMA_MOE_CPU=1): computes the experts the GPU left to the CPU (see ggml_moe_fetch_set_cpu in ggml.h).
 // One master thread watches the bell of the box; the master and its helpers split the rows of the gate/up and down matrices of the
@@ -206,11 +185,7 @@ struct moe_cpu_worker {
     }
 
     static void relax() {
-#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
         _mm_pause();
-#else
-        std::this_thread::yield();
-#endif
     }
 
     void start() {
@@ -225,17 +200,8 @@ struct moe_cpu_worker {
     }
 
     static void pin(int cpu) {
-#ifdef _WIN32
         SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-#elif defined(__linux__)
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(cpu, &set);
-        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-#else
-        (void) cpu;
-#endif
     }
 
     void stop() {

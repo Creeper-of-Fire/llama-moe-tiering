@@ -324,64 +324,7 @@ static void test(void) {
     assert(params.lora_adapters[3].path == "file4\".gguf");
 
 // skip this part on windows, because setenv is not supported
-#ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");
-#else
-    printf("test-arg-parser: test environment variables (valid + invalid usages)\n\n");
-
-    setenv("LLAMA_ARG_THREADS", "blah", true);
-    argv = {"binary_name"};
-    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-
-    setenv("LLAMA_ARG_MODEL", "blah.gguf", true);
-    setenv("LLAMA_ARG_THREADS", "1010", true);
-    argv = {"binary_name"};
-    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.model.path == "blah.gguf");
-    assert(params.cpuparams.n_threads == 1010);
-
-    setenv("LLAMA_ARG_LOAD_MODE", "blah", true);
-    argv = {"binary_name"};
-    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-
-    setenv("LLAMA_ARG_LOAD_MODE", "mmap", true);
-    argv = {"binary_name"};
-    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.load_mode == LLAMA_LOAD_MODE_MMAP);
-
-    setenv("LLAMA_ARG_LOAD_MODE", "mlock", true);
-    argv = {"binary_name"};
-    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.load_mode == LLAMA_LOAD_MODE_MLOCK);
-
-    setenv("LLAMA_ARG_LOAD_MODE", "mmap+mlock", true);
-    argv = {"binary_name"};
-    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK);
-
-    setenv("LLAMA_ARG_LOAD_MODE", "dio", true);
-    argv = {"binary_name"};
-    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
-
-    printf("test-arg-parser: test negated environment variables\n\n");
-
-    setenv("LLAMA_ARG_LOAD_MODE", "none", true);
-    setenv("LLAMA_ARG_NO_PERF", "1", true); // legacy format
-    argv = {"binary_name"};
-    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.load_mode == LLAMA_LOAD_MODE_NONE);
-    assert(params.no_perf == true);
-
-    printf("test-arg-parser: test environment variables being overwritten\n\n");
-
-    setenv("LLAMA_ARG_MODEL", "blah.gguf", true);
-    setenv("LLAMA_ARG_THREADS", "1010", true);
-    argv = {"binary_name", "-m", "overwritten.gguf"};
-    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.model.path == "overwritten.gguf");
-    assert(params.cpuparams.n_threads == 1010);
-#endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");
     const char * GOOD_URL = "http://ggml.ai/";

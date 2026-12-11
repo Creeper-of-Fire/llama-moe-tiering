@@ -21,11 +21,9 @@
 
 #include "http.h"
 
-#if defined(_WIN32)
 #   if !defined(PATH_MAX)
 #   define PATH_MAX MAX_PATH
 #   endif
-#endif
 
 //
 // downloader
