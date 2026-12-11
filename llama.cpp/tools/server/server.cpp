@@ -1,7 +1,6 @@
 #include "server-context.h"
 #include "server-http.h"
 #include "server-models.h"
-#include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
 
@@ -334,19 +333,9 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
     }
 
-    // CORS proxy (EXPERIMENTAL, only used by the Web UI for MCP)
     std::vector<std::string> warn_names;
     if (is_router_server) {
         warn_names.push_back("router mode");
-    }
-
-    if (params.ui_mcp_proxy) {
-        ctx_http.get ("/cors-proxy",      ex_wrapper(proxy_handler_get));
-        ctx_http.post("/cors-proxy",      ex_wrapper(proxy_handler_post));
-        warn_names.push_back("MCP proxy (experimental)");
-    } else {
-        ctx_http.get ("/cors-proxy",      ex_wrapper(res_403));
-        ctx_http.post("/cors-proxy",      ex_wrapper(res_403));
     }
 
     try {

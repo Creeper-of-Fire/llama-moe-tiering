@@ -676,11 +676,6 @@ struct common_params {
     // CLI params
     std::string server_base; // if set, connect to this server instead of starting a new one
 
-    // UI configs
-    bool ui = true;
-    bool ui_mcp_proxy = false;
-    std::string ui_config_json;
-
     // "advanced" endpoints are disabled by default for better security
     bool endpoint_slots   = true;
     bool endpoint_props   = false; // only control POST requests, not GET

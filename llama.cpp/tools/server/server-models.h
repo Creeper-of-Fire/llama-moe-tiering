@@ -345,21 +345,10 @@ private:
 
 struct server_models_routes {
     common_params params;
-    json ui_settings = json::object();     // Primary: new name
     std::atomic<bool> stopping = false;    // for graceful disconnecting SSE clients during shutdown
     server_models models;
     server_models_routes(const common_params & params, int argc, char ** argv)
             : params(params), models(params, argc, argv) {
-        const std::string & cfg = this->params.ui_config_json;
-        if (!cfg.empty()) {
-            try {
-                json json_settings = json::parse(cfg);
-                ui_settings = json_settings;
-            } catch (const std::exception & e) {
-                LOG_ERR("%s: failed to parse UI config: %s\n", __func__, e.what());
-                throw;
-            }
-        }
         init_routes();
     }
 

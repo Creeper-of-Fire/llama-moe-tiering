@@ -1022,8 +1022,6 @@ private:
     int64_t  t_prompt_start  = 0; // start of the oldest queued prompt decode
     uint64_t n_prompt_queued = 0;
 
-    json json_ui_settings = json::object();
-
     // Necessary similarity of prompt for slot selection
     float slot_prompt_similarity = 0.0f;
 
@@ -1562,19 +1560,6 @@ private:
                     SRV_TRC("%s", "idle slots will be saved to prompt cache upon starting a new task\n");
                 }
                 SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__\n");
-            }
-        }
-
-        {
-            const std::string & cfg = params_base.ui_config_json;
-            if (!cfg.empty()) {
-                try {
-                    json json_settings = json::parse(cfg);
-                    json_ui_settings = json_settings;
-                } catch (const std::exception & e) {
-                    SRV_ERR("%s: failed to parse UI config: %s\n", __func__, e.what());
-                    return false;
-                }
             }
         }
 
@@ -4707,7 +4692,6 @@ server_context_meta server_context::get_meta() const {
         /* has_inp_image           */ impl->chat_params.allow_image,
         /* has_inp_audio           */ impl->chat_params.allow_audio,
         /* has_inp_video           */ impl->chat_params.allow_video,
-        /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
@@ -5136,15 +5120,12 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },
         { "endpoint_metrics",            params.endpoint_metrics },
-        { "ui",                          params.ui },
-        { "ui_settings",                 meta.json_ui_settings },
         { "chat_template",               tmpl_default },
         { "chat_template_caps",          meta.chat_template_caps },
         { "bos_token",                   meta.bos_token_str },
         { "eos_token",                   meta.eos_token_str },
         { "build_info",                  meta.build_info },
         { "is_sleeping",                 is_sleeping },
-        { "cors_proxy_enabled",          params.ui_mcp_proxy },
     };
     if (params.use_jinja) {
         if (!tmpl_tools.empty()) {
