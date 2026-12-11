@@ -1,11 +1,13 @@
 #include "../llama-moe-cache.h"
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-ple.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -474,7 +476,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0) {
-        ple_emb = build_inp_ple(mctx_hyb);
+        ple_emb = build_inp_ple(mctx_hyb, params.ple_lookahead);
         // make sure ple_emb and build_inp_embd are in the same graph split
         ggml_build_forward_expand(gf, ple_emb);
     }
@@ -1406,49 +1408,44 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
-                        const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
+                        const llama_kv_cache_context * mctx,
+                          llama_ple_lookahead * lookahead) : model(model), mctx(mctx), lookahead(lookahead) {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return embd->ne[0] == (int64_t) model.hparams.ple_head_dim * model.hparams.ple_n_heads &&
+               embd->ne[1] == (int64_t) params.ubatch.n_tokens;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    // fork: the gathered rows, uploaded by set_input(). the 20 GiB table never enters the graph, so
+    // the gather is not a CPU split sitting between two ubatches
+    ggml_tensor * embd = nullptr;   // F32 [ple_head_dim * ple_n_heads, n_tokens]
 
     const llama_model & model;
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
 
+    // fork: prepares the rows of the next ubatch on a worker thread; nullptr without a look-ahead
+    llama_ple_lookahead * lookahead;
+
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+
+private:
+    // fork: the synchronous path - hash with the predecessors of the KV cells, gather on this thread
+    void gather_sync(const llama_ubatch * ubatch, std::vector<int32_t> & idx, std::vector<float> & rows);
 };
 
-void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+void llm_graph_input_qwen4exp_ple::gather_sync(const llama_ubatch * ubatch, std::vector<int32_t> & idx, std::vector<float> & rows) {
     const auto & hparams = model.hparams;
 
-    // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row for ggml_get_rows
-    // stand in the image token id that the reference hashes, or EOS if the file has no such key
-    // gemma3n and gemma4 do the same with a hardcoded row 0 of per_layer_token_embd.
-    const llama_token img_tok = hparams.ple_image_token_id != 0
-        ? (llama_token) hparams.ple_image_token_id
-        : (llama_token) hparams.ple_eos_token_id;
-    auto tok_of = [&](int64_t k) -> llama_token {
-        const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[k]);
-        return is_embd ? img_tok : ubatch->token[k];
-    };
-
     const int64_t n_tokens = ubatch->n_tokens;
-    const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
-    const int64_t eos      = hparams.ple_eos_token_id;
-    const int64_t n_prev   = n_gram - 1;
-
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    const int64_t n_prev   = hparams.ple_ngram_size - 1;
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -1460,44 +1457,78 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
-    for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
+    idx.resize(n_heads * n_tokens);
+    llama_ple_hash(hparams, ubatch, prev.data(), idx.data());
 
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+    ggml_tensor * ple = model.per_layer_tok_embd;
+
+    if (model.can_prefetch.count(ple)) {
+        llama_prefetch_rows(ple, idx.data(), idx.size());
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
+    // fork: the graph holds the gathered rows, not a get_rows of the 20 GiB table
+    rows.resize(hparams.ple_head_dim * n_heads * n_tokens);
+    llama_ple_gather(ple, idx.data(), idx.size(), rows.data());
+}
 
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+    // fork: LLAMA_PLE_VERIFY=1 gathers both ways and compares them, LLAMA_PLE_LOG=1 prints the path
+    // taken. both are for correctness runs, the normal path does neither.
+    static const bool verify = getenv("LLAMA_PLE_VERIFY") != nullptr;
+    static const bool log_p  = getenv("LLAMA_PLE_LOG") != nullptr;
+    static int64_t n_hit  = 0;
+    static int64_t n_miss = 0;
+
+    // the look-ahead gathered the rows of this ubatch while the previous one was computing
+    const llama_ple_plan * plan = lookahead ? lookahead->take(ubatch) : nullptr;
+
+    if (plan && !verify) {
+        n_hit++;
+        if (log_p) {
+            LLAMA_LOG_WARN("%s: ple-path look-ahead n_tokens=%u (hit %lld miss %lld)\n",
+                    __func__, ubatch->n_tokens, (long long) n_hit, (long long) n_miss);
         }
+        ggml_backend_tensor_set(embd, plan->embd.data(), 0, plan->embd.size()*sizeof(float));
+        return;
     }
 
-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    std::vector<int32_t> idx;
+    std::vector<float>   rows;
+    gather_sync(ubatch, idx, rows);
+
+    if (plan) {
+        n_hit++;
+
+        // the look-ahead derives the predecessors from the ubatches, this path reads them from the KV
+        // cells. they are two different pieces of code, so compare the rows they produce
+        size_t n_idx_bad = 0;
+        for (size_t i = 0; i < idx.size(); ++i) {
+            n_idx_bad += plan->idx[i] != idx[i];
+        }
+
+        size_t n_embd_bad = 0;
+        float  max_diff   = 0.0f;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const float d = std::fabs(plan->embd[i] - rows[i]);
+            n_embd_bad += d != 0.0f;
+            max_diff = d > max_diff ? d : max_diff;
+        }
+
+        LLAMA_LOG_WARN("%s: ple-verify n_tokens=%u idx_bad=%zu/%zu embd_bad=%zu/%zu max_diff=%g (hit %lld miss %lld)\n",
+                __func__, ubatch->n_tokens, n_idx_bad, idx.size(), n_embd_bad, rows.size(), max_diff,
+                (long long) n_hit, (long long) n_miss);
+
+        // still upload the look-ahead rows: this run is the real path, the other one only checks it
+        ggml_backend_tensor_set(embd, plan->embd.data(), 0, plan->embd.size()*sizeof(float));
+        return;
+    }
+
+    n_miss++;
+    if (log_p) {
+        LLAMA_LOG_WARN("%s: ple-path synchronous n_tokens=%u (hit %lld miss %lld)\n",
+                __func__, ubatch->n_tokens, (long long) n_hit, (long long) n_miss);
+    }
+    ggml_backend_tensor_set(embd, rows.data(), 0, rows.size()*sizeof(float));
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1558,20 +1589,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
-        const llama_memory_hybrid_idx_context * mctx_hyb) {
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+              llama_ple_lookahead * lookahead) {
     const int64_t n_heads = hparams.ple_n_heads;
 
     // the attention cells see every ubatch regardless of the layer types
-    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
+    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn(), lookahead);
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
+    // fork: the rows are gathered on the host (by the look-ahead, or by set_input) and uploaded, so
+    // the 20 GiB table never enters the graph and the gather is not a CPU split between two ubatches.
+    // the layout is the one get_rows produced: the head dimension slowest, as the reference does
+    ple_inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
+    ggml_set_input(ple_inp->embd);
+    ggml_tensor * emb = ple_inp->embd;
     res->add_input(std::move(ple_inp));
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
-    emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", -1);
 
     return emb;

@@ -394,6 +394,11 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    const llama_ubatch * peek_ubatch(size_t ahead) const override {
+        const size_t i = i_cur + ahead;
+        return i < ubatches.size() ? &ubatches[i] : nullptr;
+    }
+
     //
     // llama_kv_cache_context specific API
     //

@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-ple.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -315,6 +316,9 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    // fork: prepares the PLE n-gram rows of the next ubatch on a worker thread, so the 20 GiB table
+    // is never gathered on the GPU critical path between two ubatches
+    std::unique_ptr<llama_ple_lookahead> ple_lookahead;
     // fork: the page-locked ranges of the host experts. they belong to the context, not to the MoE
     // cache: the prefill streams the experts through the staging ring (FSDP/ZeRO-3 style) and never
     // reads the cache banks, so the experts must be page-locked even without a cache.

@@ -62,6 +62,13 @@ struct llama_memory_context_i {
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 
+    // fork: look ahead - the ubatch that will be processed some steps from now, or nullptr when
+    // there is none. used to start host-side work for the next ubatch while this one is computing.
+    virtual const llama_ubatch * peek_ubatch(size_t ahead) const {
+        (void) ahead;
+        return nullptr;
+    }
+
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
 };

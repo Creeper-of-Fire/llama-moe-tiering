@@ -35,6 +35,7 @@ class llama_kv_cache_iswa_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
+class llama_ple_lookahead;
 
 // certain models (typically multi-modal) can produce different types of graphs
 enum llm_graph_type {
@@ -798,6 +799,9 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+
+    // fork: prepares the PLE n-gram rows of the next ubatch on a worker thread
+    llama_ple_lookahead * ple_lookahead = nullptr;
 
     const llama_prec_policy * prec_policy = nullptr;
 

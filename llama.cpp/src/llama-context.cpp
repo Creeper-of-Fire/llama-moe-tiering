@@ -23,6 +23,10 @@
 #include <string>
 #include <unordered_map>
 #include <time.h>
+
+// fork: the predecessors of the tokens of the next ubatch for the PLE n-gram look-ahead
+static bool ple_lookahead_prev(const llama_hparams & hparams, const llama_ubatch & cur, const llama_ubatch & next, std::vector<llama_token> & prev);
+
 static double llama_host_mark_ms() {
 #if defined(__APPLE__)
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e6;
@@ -557,6 +561,15 @@ llama_context::llama_context(
             }
         }
 
+        // fork: the PLE n-gram look-ahead. only models with a per-layer token embedding table have one.
+        // LLAMA_PLE_LOOKAHEAD=0 keeps the synchronous gather of set_input(), for A/B runs
+        if (model.hparams.ple_n_heads > 0 && model.per_layer_tok_embd != nullptr) {
+            static const char * ple_env = getenv("LLAMA_PLE_LOOKAHEAD");
+            if (!ple_env || atoi(ple_env) != 0) {
+                ple_lookahead = std::make_unique<llama_ple_lookahead>(model);
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -580,6 +593,9 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // the PLE look-ahead worker reads the ubatches and the table, stop it before anything else goes
+    ple_lookahead.reset();
 
     // the MoE cache must go before the page-locked ranges it refers to
     moe_cache.reset();
@@ -2000,6 +2016,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // fork: the PLE look-ahead must not outlive the ubatches of this batch, its worker reads them
+    struct ple_scope {
+        llama_ple_lookahead * pl;
+        ~ple_scope() { if (pl) { pl->clear(); } }
+    } ple_guard{ ple_lookahead.get() };
+
     llama_host_mark("decode-start", -1);
     LLAMA_NVTX_RANGE(model.hparams.n_layer() <= 4 ? "decode-dft" : "decode-tgt");
     if (!memory) {
@@ -2296,6 +2318,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             moe_cache->begin_forward();
         }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        // fork: start the PLE look-ahead of the next ubatch while this one is still on the GPU
+        if (ple_lookahead) {
+            const llama_ubatch * next = mctx->peek_ubatch(1);
+            std::vector<llama_token> prev;
+            if (next && ple_lookahead_prev(model.hparams, ubatch, *next, prev)) {
+                ple_lookahead->submit(next, std::move(prev));
+            }
+        }
         if (ub_time_every > 0 && ubatch.n_tokens <= 16) {
             synchronize();
             ub_time_sum[ubatch.n_tokens] += (ggml_time_us() - t_ub0)/1000.0;
@@ -3024,6 +3055,236 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
+//
+// PLE n-gram look-ahead
+//
+
+void llama_ple_hash(const llama_hparams & hparams, const llama_ubatch * ubatch, const llama_token * prev, int32_t * idx) {
+    // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row for ggml_get_rows
+    // stand in the image token id that the reference hashes, or EOS if the file has no such key
+    // gemma3n and gemma4 do the same with a hardcoded row 0 of per_layer_token_embd.
+    const llama_token img_tok = hparams.ple_image_token_id != 0
+        ? (llama_token) hparams.ple_image_token_id
+        : (llama_token) hparams.ple_eos_token_id;
+    auto tok_of = [&](int64_t k) -> llama_token {
+        const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[k]);
+        return is_embd ? img_tok : ubatch->token[k];
+    };
+
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t n_heads  = hparams.ple_n_heads;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    const int64_t eos      = hparams.ple_eos_token_id;
+    const int64_t n_prev   = n_gram - 1;
+
+    // the window of the current token, reused across the tokens instead of allocated per token
+    std::vector<int64_t> ctx(n_gram);
+
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        // an EOS in the window resets everything at or before it
+        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+        // the EOS of the token itself does not cut its own context, as in the reference
+        ctx[0] = tok_of(i);
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
+            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+
+        for (int64_t n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+            for (int64_t j = 1; j < n; ++j) {
+                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+            }
+            const int64_t base = (n - 2) * per_gram;
+            for (int64_t g = 0; g < per_gram; ++g) {
+                const int64_t h_i = base + g;
+                idx[i * n_heads + h_i] =
+                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+            }
+        }
+    }
+}
+
+void llama_ple_gather(const ggml_tensor * table, const int32_t * idx, size_t n_rows, float * dst) {
+    const auto * tt  = ggml_get_type_traits(table->type);
+    const int64_t ne0 = table->ne[0];
+    const char * base = (const char *) table->data;
+
+    for (size_t i = 0; i < n_rows; ++i) {
+        tt->to_float(base + (size_t) idx[i] * table->nb[1], dst + i*ne0, ne0);
+    }
+}
+
+llama_ple_lookahead::llama_ple_lookahead(const llama_model & model) : model(model) {
+    thread = std::thread(&llama_ple_lookahead::run, this);
+}
+
+llama_ple_lookahead::~llama_ple_lookahead() {
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        stop = true;
+    }
+
+    cv_work.notify_all();
+
+    if (thread.joinable()) {
+        thread.join();
+    }
+}
+
+void llama_ple_lookahead::submit(const llama_ubatch * ubatch, std::vector<llama_token> prev) {
+    if (!ubatch) {
+        return;
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mtx);
+
+        // a job that is still running owns the work plan
+        cv_done.wait(lock, [this]() { return !job_pending; });
+
+        plan_ready  = false;
+        plan_ubatch = nullptr;
+        job_ubatch  = ubatch;
+        job_prev    = std::move(prev);
+        job_pending = true;
+    }
+
+    cv_work.notify_one();
+}
+
+const llama_ple_plan * llama_ple_lookahead::take(const llama_ubatch * ubatch) {
+    std::unique_lock<std::mutex> lock(mtx);
+
+    if (job_pending && job_ubatch == ubatch) {
+        cv_done.wait(lock, [this]() { return !job_pending; });
+    }
+
+    if (!plan_ready || plan_ubatch != ubatch) {
+        return nullptr;
+    }
+
+    plan_ready = false;
+
+    return &plan;
+}
+
+void llama_ple_lookahead::clear() {
+    std::unique_lock<std::mutex> lock(mtx);
+
+    cv_done.wait(lock, [this]() { return !job_pending; });
+
+    plan_ready  = false;
+    plan_ubatch = nullptr;
+    job_ubatch  = nullptr;
+    job_prev.clear();
+}
+
+void llama_ple_lookahead::run() {
+    std::unique_lock<std::mutex> lock(mtx);
+
+    while (true) {
+        cv_work.wait(lock, [this]() { return stop || job_pending; });
+
+        if (stop) {
+            return;
+        }
+
+        const llama_ubatch * ub = job_ubatch;
+        std::vector<llama_token> prev = std::move(job_prev);
+
+        lock.unlock();
+
+        const auto & hparams = model.hparams;
+        const ggml_tensor * table = model.per_layer_tok_embd;
+
+        // the plan is filled in place. nobody reads it while job_pending is set: take() waits for the
+        // job of its own ubatch and returns nullptr for any other one, and submit() clears plan_ready
+        plan.idx.resize(hparams.ple_n_heads * ub->n_tokens);
+        llama_ple_hash(hparams, ub, prev.data(), plan.idx.data());
+
+        // the page-in of the rows is issued a whole ubatch before they are needed
+        if (model.can_prefetch.count(table)) {
+            llama_prefetch_rows(table, plan.idx.data(), plan.idx.size());
+        }
+
+        plan.embd.resize(hparams.ple_head_dim * hparams.ple_n_heads * ub->n_tokens);
+        llama_ple_gather(table, plan.idx.data(), plan.idx.size(), plan.embd.data());
+
+        lock.lock();
+
+        plan_ubatch = ub;
+        plan_ready  = true;
+        job_pending = false;
+
+        cv_done.notify_all();
+    }
+}
+
+// fork: the predecessors of the tokens of next for the PLE n-gram window. the cells of next are not
+// applied yet when the look-ahead is submitted, so the tokens of next itself come from the ubatch
+// and only the ones before it from cur. returns false when the two ubatches are not one plain
+// contiguous run of a single sequence, in which case the look-ahead is not used for them.
+static bool ple_lookahead_prev(const llama_hparams & hparams, const llama_ubatch & cur, const llama_ubatch & next, std::vector<llama_token> & prev) {
+    const int64_t n_prev = hparams.ple_ngram_size - 1;
+
+    // only a plain run of token ids of one sequence, in one contiguous chunk. then the predecessors
+    // of next are the tail of cur and the head of next, which is all this function can see.
+    // get_prev_tokens() reads the KV cells instead and would also resolve a position before cur, so
+    // cur must be long enough to hold every predecessor itself. pos[] is indexed like get_prev_tokens()
+    // does it: entry i is section 0 (the sequential position) of token i, whatever n_pos is.
+    if (!cur.token || !next.token || cur.is_mixed() || next.is_mixed()) {
+        return false;
+    }
+
+    if (cur.n_seqs != 1 || next.n_seqs != 1) {
+        return false;
+    }
+
+    if (cur.n_tokens == 0 || next.n_tokens == 0 || (int64_t) cur.n_tokens < n_prev) {
+        return false;
+    }
+
+    const llama_seq_id seq = next.seq_id[0][0];
+
+    for (uint32_t i = 0; i < next.n_tokens; ++i) {
+        if (next.n_seq_id[i] != 1 || next.seq_id[i][0] != seq || next.pos[i] != next.pos[0] + (llama_pos) i) {
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i < cur.n_tokens; ++i) {
+        if (cur.n_seq_id[i] != 1 || cur.seq_id[i][0] != seq || cur.pos[i] != cur.pos[0] + (llama_pos) i) {
+            return false;
+        }
+    }
+
+    if (cur.pos[0] + (llama_pos) cur.n_tokens != next.pos[0]) {
+        return false;
+    }
+
+    prev.assign((size_t) next.n_tokens * n_prev, LLAMA_TOKEN_NULL);
+
+    for (uint32_t i = 0; i < next.n_tokens; ++i) {
+        for (int64_t j = 0; j < n_prev; ++j) {
+            // predecessor j positions back, oldest first, as get_prev_tokens() lays them out
+            const int64_t k = (int64_t) i - (n_prev - j);
+
+            // k >= 0: an earlier token of next. k < 0: cur is at least n_prev long, so it is inside
+            // cur, and the position is never below cur.pos[0] - get_prev_tokens() keeps those
+            prev[(size_t) i * n_prev + j] = k >= 0
+                ? next.token[k]
+                : cur.token[(int64_t) cur.n_tokens + k];
+        }
+    }
+
+    return true;
+}
+
 llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -3042,6 +3303,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.ple_lookahead =*/ ple_lookahead.get(),
         /*.prec_policy =*/ &model.prec_policy,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
