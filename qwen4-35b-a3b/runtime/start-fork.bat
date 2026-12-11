@@ -5,13 +5,20 @@ cd /d "%~dp0"
 REM ---- deploy-time paths ----
 REM QWEN4_CUDA_DIR : CUDA Toolkit root. Defaults to the system CUDA_PATH.
 REM QWEN4_BIN      : llama-server.exe. Defaults to this repo's build output.
-REM QWEN4_MODEL    : absolute path to the GGUF. NOT in the repo -- you MUST set it.
+REM QWEN4_MODEL    : FIRST split of the GGUF (-m). NOT in the repo -- you MUST set it.
+REM QWEN4_PLE      : external PLE table (--ple, alias of --shard). NOT in the repo -- you MUST set it.
+REM                  PLE stays on SSD and is looked up per token (working set 1.15 KB/token),
+REM                  so it must NOT be page-locked -- it would eat the expert budget.
+REM                  See docs/DESIGN-CONSTRAINTS.md.
 
 if not defined QWEN4_CUDA_DIR set "QWEN4_CUDA_DIR=%CUDA_PATH%"
 if not defined QWEN4_BIN      set "QWEN4_BIN=%~dp0..\..\llama.cpp\build\bin\llama-server.exe"
+if not defined QWEN4_MODEL    set "QWEN4_MODEL=X:\path\to\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf"
+if not defined QWEN4_PLE      set "QWEN4_PLE=X:\path\to\Qwen4-35B-A3B-PLE-IQ4_NL.gguf"
 
-if not defined QWEN4_MODEL (
-    echo [ERROR] QWEN4_MODEL is not set. Point it at your Qwen4-35B-A3B GGUF, for example:
+if not exist "%QWEN4_MODEL%" (
+    echo [ERROR] model not found at "%QWEN4_MODEL%".
+    echo         Set QWEN4_MODEL to the FIRST split of your GGUF, for example:
     echo         set "QWEN4_MODEL=X:\path\to\Qwen4-35B-A3B-UD-IQ4_XS-fork-native.gguf"
     exit /b 1
 )
@@ -61,6 +68,20 @@ set "QWEN4_VISION_ARGS=--mmproj "%QWEN4_MMPROJ%""
 if not defined QWEN4_MMPROJ_GPU set "QWEN4_VISION_ARGS=%QWEN4_VISION_ARGS% --no-mmproj-offload"
 :no_vision
 
+REM ---- external PLE table ----
+REM QWEN4_PLE is passed as --ple (alias --shard). A PLE-only GGUF holds just
+REM per_layer_token_embd.weight and replaces the table inside the model, so the split
+REM numbering is ignored. If the file is missing the server still starts, but the model
+REM has no per-layer embedding table.
+set "QWEN4_SHARD_ARGS="
+if not defined QWEN4_PLE goto :no_ple
+if not exist "%QWEN4_PLE%" (
+    echo [WARN] QWEN4_PLE not found: "%QWEN4_PLE%" -- starting without the external PLE table
+    goto :no_ple
+)
+set "QWEN4_SHARD_ARGS=--ple "%QWEN4_PLE%""
+:no_ple
+
 REM -ncmoe 36 : 36 层专家锁页在主机（14.62 GiB），剩下 4 层在显存。
 REM         这是约束 5 的产物。
 REM -b 16384 -ub 8192 : with -ncmoe 36, prefill releases the banks, so a big ubatch fits.
@@ -77,6 +98,7 @@ REM --spec-type none : ngram x5 and draft-mtp all measured net negative.
 
 "%QWEN4_BIN%" ^
   -m "%QWEN4_MODEL%" ^
+  %QWEN4_SHARD_ARGS% ^
   -ngl 99 -ncmoe 36 ^
   -c 131072 -ctk q8_0 -ctv q8_0 ^
   -b 16384 -ub 8192 ^
