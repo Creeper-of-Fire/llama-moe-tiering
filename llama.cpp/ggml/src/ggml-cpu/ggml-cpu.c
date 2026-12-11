@@ -475,13 +475,13 @@ struct ggml_compute_state {
 };
 
 // Helpers for polling loops
-#if defined(__x86_64__)
+// x86-64 only build: the PAUSE hint is what keeps the barrier spin (below) and the
+// poll loop in ggml_graph_compute_thread from starving the sibling hyperthread and
+// from taking memory-order-violation pipeline flushes. It used to be gated on
+// __x86_64__, which MSVC does not define (it defines _M_X64), so it never ran.
 static inline void ggml_thread_cpu_relax(void) {
     _mm_pause();
 }
-#else
-static inline void ggml_thread_cpu_relax(void) {;}
-#endif
 
 //
 // NUMA support

@@ -40,9 +40,9 @@ struct quantize_perf_params {
     int64_t iterations = ITERATIONS;
 };
 
-#if defined(__x86_64__) || defined(__i386__)
-
-#include <x86intrin.h>
+// x86-64 only build. The old gate was __x86_64__ / __i386__, which MSVC never
+// defines (it uses _M_X64 / _M_IX86), so this used to fall through to cpu_cycles() == 0.
+#include <intrin.h>
 inline int64_t cpu_cycles() {
 // Rough way to detect new-ish CPUs
 #ifdef __POPCNT__
