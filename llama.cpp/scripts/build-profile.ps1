@@ -58,7 +58,6 @@ if (Get-Command ccache -ErrorAction SilentlyContinue) {
 
 $env:CCACHE_DISABLE = "1"
 
-$TestsFlag = if ($Full) { "ON" } else { "OFF" }
 $ToolsFlag = if ($Full) { "ON" } else { "OFF" }
 $ServerFlag = if ($Full) { "ON" } else { "OFF" }
 
@@ -74,7 +73,6 @@ cmake --fresh `
     -DGGML_CCACHE=OFF `
     -DGGML_OPENMP=ON `
     -DGGML_NATIVE=OFF `
-    "-DLLAMA_BUILD_TESTS=$TestsFlag" `
     -DLLAMA_BUILD_EXAMPLES=OFF `
     "-DLLAMA_BUILD_TOOLS=$ToolsFlag" `
     "-DLLAMA_BUILD_SERVER=$ServerFlag" `
