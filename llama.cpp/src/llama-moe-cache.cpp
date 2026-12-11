@@ -2507,13 +2507,9 @@ void llama_moe_cache::pin_host_experts_for_model(
             LLAMA_LOG_WARN("%s: %s cannot page-lock host memory\n", __func__, ggml_backend_name(b));
             continue;
         }
-#ifndef _WIN32
-        setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
-#else
         if (!getenv("GGML_CUDA_REGISTER_HOST")) {
             _putenv_s("GGML_CUDA_REGISTER_HOST", "1");
         }
-#endif
         std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
         std::vector<std::pair<uintptr_t, uintptr_t>> locked;
         size_t skip_bytes = 0;

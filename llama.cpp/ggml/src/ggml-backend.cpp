@@ -24,11 +24,6 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef __APPLE__
-#include <sys/types.h>
-#include <sys/sysctl.h>
-#endif
-
 
 // backend buffer type
 

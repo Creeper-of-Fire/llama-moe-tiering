@@ -35,16 +35,6 @@ prefill 是大批量（ubatch 可到 16384 token）。token 一多，每层的�
 整层专家一次 DMA 上传、用完即释放：不做挑选，整层传上去，算完就扔。
 3 槽 staging ring 让「上传第 L+1 层」与「计算第 L 层」重叠。
 
-### 代码位置
-
-| 位置 | 内容 |
-|---|---|
-| `src/llama-context.cpp:534` | prefill 走 staging ring（FSDP/ZeRO-3 式），不读 cache banks |
-| `src/llama-context.cpp:546` | 3-slot staging ring |
-| `src/llama-context.cpp:3084` | `sched_copy_experts` 入口 |
-| `src/llama-context.cpp:3146` | `LLAMA_MOE_UPLOAD_MIN_TOKENS`（默认 256，≥256 token 走整层上传） |
-| `src/llama-moe-cache.cpp:2619` | prefill 流式走 staging ring，从不读 banks |
-
 ---
 
 ## 约束 2：decode 采用 MoE cache 方案
@@ -59,15 +49,6 @@ decode 是小 batch（1 token 或几个 token）。每层只激活少数专家�
 - 热专家缓存在显存（MoE cache banks）
 - 冷专家以锁页形式常驻主机内存（`cudaMallocHost`，实测 26.71 GB/s，对比 mmap 的 5–16 GB/s）
 - 需要时临时读取，**读取与热专家的计算 overlap**（stream 异步下发，不串行等待）
-
-### 代码位置
-
-| 位置 | 内容 |
-|---|---|
-| `src/llama-moe-cache.cpp:2172` | `copy_experts`：命中专家走 D2D，miss 才上传 |
-| `src/llama-moe-cache.cpp:2465` | `pin_host_experts_for_model`（`locked` 走 `cudaMallocHost`） |
-| `src/llama-model-loader.cpp:37` | `LLAMA_MOE_PRIVATE_EXPERTS`：不设则专家保持 mmap，不真正锁页 |
-
 ---
 
 ## 约束 3：只关注单并发，prefill 与 decode 互不拖累
@@ -93,14 +74,6 @@ prefill 前把 banks 卸空给 compute buffer 让路，decode 前再按空闲显
 LLAMA_MOE_RESIDENT 是实验开关，但是在 16 GB 卡上，挤掉 compute buffer 降 ubatch 的代价，远大于省 PCIe 的收益。
 如果显存更大的话，也许可以考虑打开，这部分可以进行权衡和讨论。
 
-### 代码位置
-
-| 位置 | 内容 |
-|---|---|
-| `src/llama-context.cpp:948` | `moe_cache_resize(size, resident)` |
-| `src/llama-context.cpp:2142` | prefill 前 `moe_cache_resize(0, want_res)` |
-| `src/llama-context.cpp:1018` | `moe_cache_fit_to_free`（decode 前 banks 长回来） |
-
 ---
 
 ## 约束 4：ngram 全部放进 SSD
@@ -113,14 +86,6 @@ PLE（`per_layer_token_embd.weight`，10.73 GiB）是按 token 查表的，
 ### 目前怎么做的
 
 PLE 留在 SSD 上，按 token 查表时触发页面预取。
-
-### 代码位置
-
-| 位置 | 内容 |
-|---|---|
-| `src/llama-impl.cpp:23` | `llama_prefetch_rows`：按行预取 |
-| `src/llama-mmap.cpp:987` | `llama_prefetch_touch_page`：并发触发页面加载 |
-| `src/llama-arch.cpp:319` | `LLM_KV_PLE_NGRAM_SIZE` / `PLE_HEADS_PER_NGRAM` |
 
 ---
 

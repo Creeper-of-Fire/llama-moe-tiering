@@ -14,7 +14,7 @@
 #include <windows.h>
 #endif
 
-#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__)) || defined (_WIN32)
+#if defined (_WIN32)
 static void signal_handler(int) {
     if (cli_context::interrupted().load()) {
         // second Ctrl+C - exit immediately
@@ -44,14 +44,7 @@ int llama_cli(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
-#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
-    struct sigaction sigint_action;
-    sigint_action.sa_handler = signal_handler;
-    sigemptyset (&sigint_action.sa_mask);
-    sigint_action.sa_flags = 0;
-    sigaction(SIGINT, &sigint_action, NULL);
-    sigaction(SIGTERM, &sigint_action, NULL);
-#elif defined (_WIN32)
+#if defined (_WIN32)
     auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
         return (ctrl_type == CTRL_C_EVENT) ? (signal_handler(SIGINT), true) : false;
     };

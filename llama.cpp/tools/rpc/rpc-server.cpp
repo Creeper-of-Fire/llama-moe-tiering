@@ -5,8 +5,6 @@
 #  include <windows.h>
 #  include <fcntl.h>
 #  include <io.h>
-#else
-#  include <unistd.h>
 #endif
 #include <algorithm>
 #include <clocale>
@@ -39,9 +37,6 @@ static std::filesystem::path common_get_path_from_env(const std::string & name) 
     }
     const wchar_t * wvalue = _wgetenv(wname.c_str());
     return wvalue ? std::filesystem::path(wvalue) : std::filesystem::path();
-#else
-    const char * value = std::getenv(name.c_str());
-    return value ? std::filesystem::path(value) : std::filesystem::path();
 #endif
 }
 
@@ -71,8 +66,6 @@ static std::filesystem::path fs_get_cache_directory() {
     if (cache_directory.empty()) {
         throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
     }
-#elif defined(__APPLE__)
-    cache_directory = get_home_directory() / "Library/Caches";
 #else
     cache_directory = common_get_path_from_env("XDG_CACHE_HOME");
     if (cache_directory.empty()) {

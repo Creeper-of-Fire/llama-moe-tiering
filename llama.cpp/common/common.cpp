@@ -33,11 +33,6 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(__APPLE__) && defined(__MACH__)
-#include <sys/types.h>
-#include <sys/sysctl.h>
-#endif
-
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -48,18 +43,6 @@
 #include <string.h>
 #include <fcntl.h>
 #include <io.h>
-#else
-#include <sys/ioctl.h>
-#include <unistd.h>
-#endif
-
-#if !defined(_WIN32)
-#include <sys/types.h>
-#include <pwd.h>
-#endif
-
-#if defined(_AIX)
-#include <sys/systemcfg.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -79,44 +62,7 @@ common_time_meas::~common_time_meas() {
 //
 
 int32_t common_cpu_get_num_physical_cores() {
-#if defined(_AIX)
-    int32_t logical_cpus = _system_configuration.ncpus;
-    int32_t smt_threads = _system_configuration.smt_threads;
-    if (smt_threads > 0) {
-        return static_cast<int32_t>(logical_cpus / smt_threads);
-    }
-    if (logical_cpus > 0) {
-        return static_cast<int32_t>(logical_cpus);
-    }
-#elif defined(__linux__)
-    // enumerate the set of thread siblings, num entries is num cores
-    std::unordered_set<std::string> siblings;
-    for (uint32_t cpu=0; cpu < UINT32_MAX; ++cpu) {
-        std::ifstream thread_siblings("/sys/devices/system/cpu/cpu"
-            + std::to_string(cpu) + "/topology/thread_siblings");
-        if (!thread_siblings.is_open()) {
-            break; // no more cpus
-        }
-        std::string line;
-        if (std::getline(thread_siblings, line)) {
-            siblings.insert(line);
-        }
-    }
-    if (!siblings.empty()) {
-        return static_cast<int32_t>(siblings.size());
-    }
-#elif defined(__APPLE__) && defined(__MACH__)
-    int32_t num_physical_cores;
-    size_t len = sizeof(num_physical_cores);
-    int result = sysctlbyname("hw.perflevel0.physicalcpu", &num_physical_cores, &len, NULL, 0);
-    if (result == 0) {
-        return num_physical_cores;
-    }
-    result = sysctlbyname("hw.physicalcpu", &num_physical_cores, &len, NULL, 0);
-    if (result == 0) {
-        return num_physical_cores;
-    }
-#elif defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
+#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
     // TODO: windows + arm64 + mingw64
     unsigned int n_threads_win = std::thread::hardware_concurrency();
     unsigned int default_threads = n_threads_win > 0 ? (n_threads_win <= 4 ? n_threads_win : n_threads_win / 2) : 4;
@@ -218,14 +164,6 @@ int32_t common_cpu_get_num_math() {
             }
         }
     }
-#elif defined(__powerpc64__) || defined(__powerpc__)
-    int32_t smt_factor = 1;
-    int phy_cpus = common_cpu_get_num_physical_cores();
-    int logical_cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (phy_cpus > 0 && logical_cpus > phy_cpus) {
-        smt_factor = logical_cpus / phy_cpus;
-    }
-    return phy_cpus * std::min(smt_factor, 2);
 #endif
     return common_cpu_get_num_physical_cores();
 }
@@ -253,31 +191,6 @@ bool set_process_priority(enum ggml_sched_priority prio) {
         return false;
     }
 
-    return true;
-}
-
-#else // MacOS and POSIX
-#include <sys/types.h>
-#include <sys/resource.h>
-
-bool set_process_priority(enum ggml_sched_priority prio) {
-    if (prio == GGML_SCHED_PRIO_NORMAL) {
-        return true;
-    }
-
-    int p = 0;
-    switch (prio) {
-        case GGML_SCHED_PRIO_LOW:      p =  5;  break;
-        case GGML_SCHED_PRIO_NORMAL:   p =  0;  break;
-        case GGML_SCHED_PRIO_MEDIUM:   p = -5;  break;
-        case GGML_SCHED_PRIO_HIGH:     p = -10; break;
-        case GGML_SCHED_PRIO_REALTIME: p = -20; break;
-    }
-
-    if (setpriority(PRIO_PROCESS, 0, p) != 0) {
-        COM_WRN("failed to set process priority %d : %s (%d)\n", prio, strerror(errno), errno);
-        return false;
-    }
     return true;
 }
 
@@ -972,54 +885,24 @@ std::filesystem::path common_get_path_from_env(const std::string & name) {
 #endif
 }
 
-#if !defined(_WIN32)
-static std::filesystem::path get_home_directory() {
-    std::filesystem::path home = common_get_path_from_env("HOME");
-    if (!home.empty()) {
-        return home;
-    }
-    const struct passwd * pw = getpwuid(getuid());
-    if (!pw || !pw->pw_dir || !*pw->pw_dir) {
-        throw std::runtime_error("Failed to find $HOME directory");
-    }
-    return pw->pw_dir;
-}
-#endif
-
 std::filesystem::path fs_get_cache_directory() {
     std::filesystem::path cache_directory = common_get_path_from_env("LLAMA_CACHE");
     if (!cache_directory.empty()) {
         return cache_directory;
     }
-#if defined(_WIN32)
     cache_directory = common_get_path_from_env("LOCALAPPDATA");
     if (cache_directory.empty()) {
         throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
     }
-#elif defined(__APPLE__)
-    cache_directory = get_home_directory() / "Library/Caches";
-#else
-    cache_directory = common_get_path_from_env("XDG_CACHE_HOME");
-    if (cache_directory.empty()) {
-        cache_directory = get_home_directory() / ".cache";
-    }
-#endif
     return cache_directory / "llama.cpp";
 }
 
 std::filesystem::path fs_get_config_directory() {
     std::filesystem::path config_directory;
-#if defined(_WIN32)
     config_directory = common_get_path_from_env("APPDATA");
     if (config_directory.empty()) {
         throw std::runtime_error("Failed to find %APPDATA% directory");
     }
-#else
-    config_directory = common_get_path_from_env("XDG_CONFIG_HOME");
-    if (config_directory.empty()) {
-        config_directory = get_home_directory() / ".config";
-    }
-#endif
     return config_directory / "llama.cpp";
 }
 

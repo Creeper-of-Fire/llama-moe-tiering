@@ -28,9 +28,7 @@
 static bool ple_lookahead_prev(const llama_hparams & hparams, const llama_ubatch & cur, const llama_ubatch & next, std::vector<llama_token> & prev);
 
 static double llama_host_mark_ms() {
-#if defined(__APPLE__)
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e6;
-#elif defined(_WIN32)
+#if defined(_WIN32)
     return ggml_time_us()/1e3;
 #else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1e3 + ts.tv_nsec/1e6;
