@@ -73,7 +73,6 @@ cmake --fresh `
     -DGGML_CCACHE=OFF `
     -DGGML_OPENMP=ON `
     -DGGML_NATIVE=OFF `
-    -DLLAMA_BUILD_EXAMPLES=OFF `
     "-DLLAMA_BUILD_TOOLS=$ToolsFlag" `
     "-DLLAMA_BUILD_SERVER=$ServerFlag" `
     -DLLAMA_BUILD_APP=OFF

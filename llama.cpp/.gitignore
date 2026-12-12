@@ -77,20 +77,12 @@
 /zig-out/
 /zig-cache/
 
-# Examples
-
-/examples/jeopardy/results.txt
 /tools/server/*.css.hpp
 /tools/server/*.html.hpp
 /tools/server/*.js.hpp
 /tools/server/*.mjs.hpp
 /tools/server/*.gz.hpp
 !/build_64.sh
-!/examples/*.bat
-!/examples/*/*.kts
-!/examples/*/*/*.kts
-!/examples/sycl/*.bat
-!/examples/sycl/*.sh
 
 # Python
 
