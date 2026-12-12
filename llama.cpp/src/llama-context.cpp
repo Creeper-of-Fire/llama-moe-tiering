@@ -1754,16 +1754,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    // fork: submit the PLE look-ahead of the next ubatch before the compute is launched
-    static const bool late_submit = getenv("LLAMA_PLE_LATE_SUBMIT") != nullptr;
-    if (!late_submit && ple_lookahead && mctx) {
-        const llama_ubatch * next = mctx->peek_ubatch(1);
-        std::vector<llama_token> prev;
-        if (next && ple_lookahead_prev(model.hparams, ubatch, *next, prev)) {
-            ple_lookahead->submit(next, std::move(prev));
-        }
-    }
-
     ggml_status status;
     {
         LLAMA_NVTX_RANGE("compute");
@@ -2323,9 +2313,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
-        // fork: LLAMA_PLE_LATE_SUBMIT=1 submits here instead of inside process_ubatch()
-        static const bool late_submit = getenv("LLAMA_PLE_LATE_SUBMIT") != nullptr;
-        if (late_submit && ple_lookahead) {
+        // fork: start the PLE look-ahead of the next ubatch while this one is still on the GPU
+        if (ple_lookahead) {
             const llama_ubatch * next = mctx->peek_ubatch(1);
             std::vector<llama_token> prev;
             if (next && ple_lookahead_prev(model.hparams, ubatch, *next, prev)) {
@@ -3115,20 +3104,12 @@ void llama_ple_hash(const llama_hparams & hparams, const llama_ubatch * ubatch, 
 }
 
 void llama_ple_gather(const ggml_tensor * table, const int32_t * idx, size_t n_rows, float * dst) {
-    static const bool log_p = getenv("LLAMA_PLE_LOG") != nullptr;
-    const int64_t t0 = log_p ? ggml_time_us() : 0;
-
     const auto * tt  = ggml_get_type_traits(table->type);
     const int64_t ne0 = table->ne[0];
     const char * base = (const char *) table->data;
 
     for (size_t i = 0; i < n_rows; ++i) {
         tt->to_float(base + (size_t) idx[i] * table->nb[1], dst + i*ne0, ne0);
-    }
-
-    if (log_p) {
-        LLAMA_LOG_WARN("%s: gather n_rows=%zu row_bytes=%zu total=%.3f ms\n",
-                __func__, n_rows, (size_t) table->nb[1], (ggml_time_us() - t0)/1000.0);
     }
 }
 
@@ -3171,32 +3152,17 @@ void llama_ple_lookahead::submit(const llama_ubatch * ubatch, std::vector<llama_
 }
 
 const llama_ple_plan * llama_ple_lookahead::take(const llama_ubatch * ubatch) {
-    static const bool log_p = getenv("LLAMA_PLE_LOG") != nullptr;
-    const int64_t t0 = log_p ? ggml_time_us() : 0;
-
     std::unique_lock<std::mutex> lock(mtx);
 
-    const bool was_pending = job_pending && job_ubatch == ubatch;
-    if (was_pending) {
+    if (job_pending && job_ubatch == ubatch) {
         cv_done.wait(lock, [this]() { return !job_pending; });
     }
 
-    const int64_t t1 = log_p ? ggml_time_us() : 0;
-
     if (!plan_ready || plan_ubatch != ubatch) {
-        if (log_p) {
-            LLAMA_LOG_WARN("%s: take n_tokens=%u MISS waited=%.3f ms (worker_was_running=%d)\n",
-                    __func__, ubatch->n_tokens, (t1 - t0)/1000.0, (int) was_pending);
-        }
         return nullptr;
     }
 
     plan_ready = false;
-
-    if (log_p) {
-        LLAMA_LOG_WARN("%s: take n_tokens=%u HIT waited=%.3f ms (worker_was_running=%d)\n",
-                __func__, ubatch->n_tokens, (t1 - t0)/1000.0, (int) was_pending);
-    }
 
     return &plan;
 }
@@ -3213,7 +3179,6 @@ void llama_ple_lookahead::clear() {
 }
 
 void llama_ple_lookahead::run() {
-    static const bool log_p = getenv("LLAMA_PLE_LOG") != nullptr;
     std::unique_lock<std::mutex> lock(mtx);
 
     while (true) {
@@ -3228,8 +3193,6 @@ void llama_ple_lookahead::run() {
 
         lock.unlock();
 
-        const int64_t t0 = log_p ? ggml_time_us() : 0;
-
         const auto & hparams = model.hparams;
         const ggml_tensor * table = model.per_layer_tok_embd;
 
@@ -3238,24 +3201,13 @@ void llama_ple_lookahead::run() {
         plan.idx.resize(hparams.ple_n_heads * ub->n_tokens);
         llama_ple_hash(hparams, ub, prev.data(), plan.idx.data());
 
-        const int64_t t1 = log_p ? ggml_time_us() : 0;
-
         // the page-in of the rows is issued a whole ubatch before they are needed
         if (model.can_prefetch.count(table)) {
             llama_prefetch_rows(table, plan.idx.data(), plan.idx.size());
         }
 
-        const int64_t t2 = log_p ? ggml_time_us() : 0;
-
         plan.embd.resize(hparams.ple_head_dim * hparams.ple_n_heads * ub->n_tokens);
         llama_ple_gather(table, plan.idx.data(), plan.idx.size(), plan.embd.data());
-
-        const int64_t t3 = log_p ? ggml_time_us() : 0;
-
-        if (log_p) {
-            LLAMA_LOG_WARN("%s: worker n_tokens=%u hash=%.3f prefetch=%.3f gather=%.3f total=%.3f ms\n",
-                    __func__, ub->n_tokens, (t1 - t0)/1000.0, (t2 - t1)/1000.0, (t3 - t2)/1000.0, (t3 - t0)/1000.0);
-        }
 
         lock.lock();
 
