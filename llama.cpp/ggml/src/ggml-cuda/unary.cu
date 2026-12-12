@@ -778,3 +778,136 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
     }
 }
+
+/* fused scale + unary / clamp */
+
+// Both nodes are one elementwise pass over a tiny tensor (the low rank hyper-connection
+// injection is a 256 element scale followed by an activation), so the launch, not the bytes,
+// is what they cost. One kernel does the two of them.
+
+template <float (*op)(float), typename T>
+static __global__ void scale_unary_kernel(const T * x, T * dst, const float scale, const float bias, const int k) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    dst[i] = ggml_cuda_cast<T>(op(scale*ggml_cuda_cast<float>(x[i]) + bias));
+}
+
+template <float (*op)(float), typename T>
+static void scale_unary_cuda(const T * x, T * dst, const float scale, const float bias, const int k, cudaStream_t stream) {
+    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(scale_unary_kernel<op, T>, launch_params, x, dst, scale, bias, k);
+}
+
+template <typename T>
+static __global__ void scale_clamp_kernel(const T * x, T * dst, const float scale, const float bias,
+        const float vmin, const float vmax, const int k) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    dst[i] = ggml_cuda_cast<T>(fminf(fmaxf(scale*ggml_cuda_cast<float>(x[i]) + bias, vmin), vmax));
+}
+
+template <typename T>
+static void scale_clamp_cuda(const T * x, T * dst, const float scale, const float bias,
+        const float vmin, const float vmax, const int k, cudaStream_t stream) {
+    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(scale_clamp_kernel<T>, launch_params, x, dst, scale, bias, vmin, vmax, k);
+}
+
+static void ggml_cuda_op_scale_tail_setup(ggml_tensor * scale_node, ggml_tensor * tail_node,
+        const ggml_tensor ** src, float * scale, float * bias) {
+    *src = scale_node->src[0];
+    GGML_ASSERT(ggml_is_contiguous(*src) && ggml_is_contiguous(tail_node));
+    GGML_ASSERT(ggml_are_same_shape(*src, tail_node));
+    GGML_ASSERT((*src)->type == tail_node->type);
+    memcpy(scale, (float *) scale_node->op_params + 0, sizeof(float));
+    memcpy(bias,  (float *) scale_node->op_params + 1, sizeof(float));
+}
+
+template <float (*op)(float)>
+static void ggml_cuda_op_scale_unary_impl(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * tail_node) {
+    const ggml_tensor * src;
+    float scale, bias;
+    ggml_cuda_op_scale_tail_setup(scale_node, tail_node, &src, &scale, &bias);
+
+    cudaStream_t stream = ctx.stream();
+    const int k = ggml_nelements(tail_node);
+
+    if (src->type == GGML_TYPE_F16) {
+        scale_unary_cuda<op>((const half *) src->data, (half *) tail_node->data, scale, bias, k, stream);
+    } else if (src->type == GGML_TYPE_BF16) {
+        scale_unary_cuda<op>((const nv_bfloat16 *) src->data, (nv_bfloat16 *) tail_node->data, scale, bias, k, stream);
+    } else {
+        scale_unary_cuda<op>((const float *) src->data, (float *) tail_node->data, scale, bias, k, stream);
+    }
+}
+
+bool ggml_cuda_scale_unary_supported(const ggml_tensor * tail_node) {
+    if (tail_node->op == GGML_OP_CLAMP) {
+        // the standalone clamp rounds its bounds to the tensor type before comparing
+        return tail_node->type == GGML_TYPE_F32;
+    }
+    if (tail_node->op != GGML_OP_UNARY) {
+        return false;
+    }
+    switch (ggml_get_unary_op(tail_node)) {
+        case GGML_UNARY_OP_SILU:
+        case GGML_UNARY_OP_SIGMOID:
+        case GGML_UNARY_OP_SOFTPLUS:
+        case GGML_UNARY_OP_RELU:
+        case GGML_UNARY_OP_TANH:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * tail_node) {
+    if (tail_node->op == GGML_OP_CLAMP) {
+        const ggml_tensor * src;
+        float scale, bias;
+        ggml_cuda_op_scale_tail_setup(scale_node, tail_node, &src, &scale, &bias);
+        GGML_ASSERT(src->type == GGML_TYPE_F32);
+
+        float vmin, vmax;
+        memcpy(&vmin, (float *) tail_node->op_params + 0, sizeof(float));
+        memcpy(&vmax, (float *) tail_node->op_params + 1, sizeof(float));
+
+        scale_clamp_cuda((const float *) src->data, (float *) tail_node->data, scale, bias, vmin, vmax,
+                         ggml_nelements(tail_node), ctx.stream());
+        return;
+    }
+
+    switch (ggml_get_unary_op(tail_node)) {
+        case GGML_UNARY_OP_SILU:
+            ggml_cuda_op_scale_unary_impl<op_silu>(ctx, scale_node, tail_node);
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            ggml_cuda_op_scale_unary_impl<op_sigmoid>(ctx, scale_node, tail_node);
+            break;
+        case GGML_UNARY_OP_SOFTPLUS:
+            ggml_cuda_op_scale_unary_impl<op_softplus>(ctx, scale_node, tail_node);
+            break;
+        case GGML_UNARY_OP_RELU:
+            ggml_cuda_op_scale_unary_impl<op_relu>(ctx, scale_node, tail_node);
+            break;
+        case GGML_UNARY_OP_TANH:
+            ggml_cuda_op_scale_unary_impl<op_tanh>(ctx, scale_node, tail_node);
+            break;
+        default:
+            GGML_ABORT("Unsupported op for fused scale+unary");
+    }
+}

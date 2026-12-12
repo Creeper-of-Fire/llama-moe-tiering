@@ -571,6 +571,62 @@ void quantize_row_q8_1_cuda(
     GGML_UNUSED(type_src0);
 }
 
+// rms_norm -> quantize_q8_1: see quantize.cuh
+
+static std::vector<ggml_cuda_preq_slot> g_preq_slots;
+static std::vector<void *>              g_preq_bufs;   // never freed while a graph can replay into them
+static char                           * g_preq_buf  = nullptr;
+static size_t                           g_preq_size = 0;
+static size_t                           g_preq_used = 0;
+
+void ggml_cuda_preq_begin() {
+    g_preq_slots.clear();
+    g_preq_used = 0;
+
+    static const size_t want = getenv("GGML_MOE_PREQ_MIB") ?
+        (size_t) 1024*1024*atoi(getenv("GGML_MOE_PREQ_MIB")) : (size_t) 16*1024*1024;
+
+    if (g_preq_size < want) {
+        ggml_cuda_set_device(ggml_cuda_get_device());
+        void * buf = nullptr;
+        CUDA_CHECK(cudaMalloc(&buf, want));
+        g_preq_bufs.push_back(buf);
+        g_preq_buf  = (char *) buf;
+        g_preq_size = want;
+    }
+}
+
+void * ggml_cuda_preq_alloc(size_t nbytes) {
+    if (g_preq_buf == nullptr || g_preq_used + nbytes > g_preq_size) {
+        return nullptr;
+    }
+    void * p = g_preq_buf + g_preq_used;
+    g_preq_used += nbytes;
+    return p;
+}
+
+void ggml_cuda_preq_add(const ggml_tensor * src1, const ggml_tensor * writer, void * q8_1, int64_t ne10) {
+    g_preq_slots.push_back({ src1, writer, q8_1, ne10 });
+}
+
+const ggml_cuda_preq_slot * ggml_cuda_preq_find_src1(const ggml_tensor * src1) {
+    for (const ggml_cuda_preq_slot & s : g_preq_slots) {
+        if (s.src1 == src1) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
+const ggml_cuda_preq_slot * ggml_cuda_preq_find_writer(const ggml_tensor * writer) {
+    for (const ggml_cuda_preq_slot & s : g_preq_slots) {
+        if (s.writer == writer) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,

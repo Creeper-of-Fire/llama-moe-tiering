@@ -2541,9 +2541,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;
-        case GGML_OP_DSV4_HC_PRE:
-            ggml_cuda_op_dsv4_hc_pre(ctx, dst);
-            break;
+        case GGML_OP_DSV4_HC_PRE: {
+            // the Q8_1 copy this node writes for the quantized matmuls that read it (see
+            // ggml_cuda_try_fuse); the lookup is by this node, so a registration made for a graph
+            // where the fused kernel did not run is never consumed here
+            const ggml_cuda_preq_slot * preq = ggml_cuda_preq_find_writer(dst);
+            ggml_cuda_op_dsv4_hc_pre(ctx, dst, preq ? (block_q8_1 *) preq->q8_1 : nullptr);
+        } break;
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
@@ -3910,6 +3914,69 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // scale -> unary / clamp
+    if (node->op == GGML_OP_SCALE && i + 1 < cgraph->n_nodes) {
+        ggml_tensor * tail = cgraph->nodes[i + 1];
+        if ((tail->op == GGML_OP_UNARY || tail->op == GGML_OP_CLAMP) && tail->src[0] == node &&
+                ggml_cuda_scale_unary_supported(tail) &&
+                ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(tail) &&
+                ggml_are_same_shape(node->src[0], tail) && node->src[0]->type == tail->type) {
+            const int    node_idxs[] = { i, i + 1 };
+            const ggml_op ops[]       = { GGML_OP_SCALE, tail->op };
+            const int    out_nodes[]  = { i + 1 };
+            // The fused kernel reads x[i] and writes dst[i], so the input of the scale may be the
+            // very buffer the allocator hands to the output: the input dies at the scale, and that
+            // is what ggml-alloc does here (measured: samebuf=1 on every chain of this model).
+            // ggml_cuda_check_fusion_memory_ranges cannot know the access is elementwise and
+            // rejects it, so it is only consulted when the two buffers differ.
+            const bool in_place = node->src[0]->data == tail->data;
+            if (ggml_can_fuse_subgraph_ext(cgraph, node_idxs, 2, ops, out_nodes, 1) &&
+                    (in_place || ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1))) {
+                ggml_cuda_op_scale_unary(*cuda_ctx, node, tail);
+                return 1;
+            }
+        }
+    }
+
+    // dsv4_hc_pre -> quantize_q8_1: hc_mixed is the src1 of beta_alpha and of the routed gate/up,
+    // so it is quantized once per consumer. The copy is written here and shared by all of them.
+    // Nothing is fused, so this returns 0 and the node is dispatched as usual, with the copy the
+    // registration made for it.
+    if (node->op == GGML_OP_DSV4_HC_PRE) {
+        block_q8_1 * q8_1 = nullptr;
+        if (ggml_is_contiguous(node) && node->ne[0] % QK8_1 == 0) {
+            for (int j = i + 1; j < std::min(i + 64, cgraph->n_nodes); ++j) {
+                const ggml_tensor * mm = cgraph->nodes[j];
+                if ((mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) || !mm->src[0] || !mm->src[1] ||
+                        !ggml_is_quantized(mm->src[0]->type) || mm->src[1]->type != GGML_TYPE_F32 ||
+                        mm->type != GGML_TYPE_F32) {
+                    continue;
+                }
+                const ggml_tensor * src1 = mm->src[1];
+                if (!ggml_is_contiguous(src1) || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+                        src1->ne[0] % MATRIX_ROW_PADDING != 0 || ggml_nelements(node) != src1->ne[0]) {
+                    continue;
+                }
+                const ggml_tensor * v = src1;
+                while (v && (v->op == GGML_OP_RESHAPE || v->op == GGML_OP_VIEW || v->op == GGML_OP_CONT ||
+                             v->op == GGML_OP_PERMUTE || v->op == GGML_OP_TRANSPOSE)) {
+                    v = v->src[0];
+                }
+                if (v != node || ggml_cuda_preq_find_src1(src1) != nullptr) {
+                    continue;
+                }
+                if (q8_1 == nullptr) {
+                    q8_1 = (block_q8_1 *) ggml_cuda_preq_alloc((size_t) (src1->ne[0] / QK8_1) * sizeof(block_q8_1));
+                    if (q8_1 == nullptr) {
+                        break; // the buffer is full: leave this node on the plain path
+                    }
+                }
+                ggml_cuda_preq_add(src1, node, q8_1, src1->ne[0]);
+            }
+        }
+        return 0;
+    }
+
     // multi-(add or mul)
     if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
         int     n_fuse = 0;
@@ -4462,7 +4529,41 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        // rms_norm -> quantize_q8_1: when a quantized matmul a few nodes further on reads the result
+        // of this chain as its src1, the Q8_1 copy is written here instead of by the matmul, which
+        // then skips its own quantization. Both are one pass over a small tensor, so what they cost
+        // is the launch. The look ahead is done in this branch on purpose: the copy is registered
+        // only when the fused kernel that writes it is the one about to run.
+        ggml_tensor * writer = cgraph->nodes[i + 1];
+        block_q8_1 * q8_1    = nullptr;
+        for (int j = i + 2; j < std::min(i + 16, cgraph->n_nodes); ++j) {
+            const ggml_tensor * mm = cgraph->nodes[j];
+            if (mm->op != GGML_OP_MUL_MAT || !ggml_is_quantized(mm->src[0]->type) ||
+                    mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) {
+                continue;
+            }
+            const ggml_tensor * src1 = mm->src[1];
+            if (!ggml_is_contiguous(src1) || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+                    src1->ne[0] % MATRIX_ROW_PADDING != 0 || ggml_nelements(writer) != src1->ne[0]) {
+                continue;
+            }
+            const ggml_tensor * v = src1;
+            while (v && (v->op == GGML_OP_RESHAPE || v->op == GGML_OP_VIEW || v->op == GGML_OP_CONT ||
+                         v->op == GGML_OP_PERMUTE || v->op == GGML_OP_TRANSPOSE)) {
+                v = v->src[0];
+            }
+            if (v != writer || ggml_cuda_preq_find_src1(src1) != nullptr) {
+                continue;
+            }
+            q8_1 = (block_q8_1 *) ggml_cuda_preq_alloc((size_t) (src1->ne[0] / QK8_1) * sizeof(block_q8_1));
+            if (q8_1 == nullptr) {
+                break; // the buffer is full: leave this chain on the plain path
+            }
+            ggml_cuda_preq_add(src1, writer, q8_1, src1->ne[0]);
+            break;
+        }
+
+        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, writer, q8_1);
         return 1;
     }
 
@@ -5018,6 +5119,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
         }
     }
+
+    // the Q8_1 copies of the rms_norm -> quantize_q8_1 fusion live in a buffer that is allocated
+    // here, before a capture starts, and never freed: a captured graph keeps the addresses baked in
+    ggml_cuda_preq_begin();
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture

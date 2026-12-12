@@ -13,6 +13,7 @@
 #define MOE_FETCH_TRANS (1 << 29)
 #define MOE_FETCH_CPU   (1 << 28)
 #define FETCH_COPY_BLOCKS 12
+#define MOE_FETCH_PLAN_PRE 16   // ids whose global loads the plan kernel issues together (0 = off)
 
 static __device__ __forceinline__ uint64_t moe_globaltimer() {
     uint64_t t;
@@ -40,9 +41,14 @@ struct moe_fetch_cpu_args {
 
 static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const int n_ids, int32_t * __restrict__ st,
         int32_t * __restrict__ pool, const int n_expert, const int n_trace, const int tbase, const int n_trans, int32_t * __restrict__ out,
-        const bool fixed, const moe_fetch_cpu_args cpu) {
+        const bool fixed, const int n_pre_max, const moe_fetch_cpu_args cpu) {
     extern __shared__ int32_t shm[];
     __shared__ uint64_t s_t0;
+    __shared__ int32_t s_pre_e[MOE_FETCH_PLAN_PRE]; // thread 0 only: ids[i]
+    __shared__ int32_t s_pre_s[MOE_FETCH_PLAN_PRE]; // thread 0 only: map[ids[i]]
+    __shared__ int32_t s_pre_p[MOE_FETCH_PLAN_PRE]; // thread 0 only: pool[1 + pool0 - 1 - k]
+    int pool0    = 0; // thread 0 only: pool[0] at entry
+    int pool_top = 0; // thread 0 only: running value of pool[0]
     if (threadIdx.x == 0) {
         s_t0 = moe_globaltimer();
     }
@@ -127,12 +133,37 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     }
 
     if (threadIdx.x == 0) {
+        // Every global load the loop below needs is known before it starts: ids[i] for i < n_ids,
+        // map[ids[i]] (an expert is read at most once, because only the smallest id that selects it
+        // owns it) and the free slots, whose indices are pool0-1, pool0-2, ... in the order the
+        // misses take them. The loop writes map[] itself, so the compiler cannot hoist these loads
+        // and each of the n_ids iterations pays for its own round trips; issuing them together
+        // turns that into three. n_pre_max = 0 restores the plain loop.
+        const int n_pre = min(n_ids, n_pre_max);
+        pool0    = pool[0];
+        pool_top = pool0;
+        #pragma unroll
+        for (int k = 0; k < MOE_FETCH_PLAN_PRE; ++k) {
+            if (k < n_pre) {
+                const int e = fixed ? k % 10 : ids[k];
+                s_pre_e[k] = e;
+                s_pre_s[k] = map[e];
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < MOE_FETCH_PLAN_PRE; ++k) {
+            if (k < n_pre && pool0 - 1 - k >= 0) {
+                s_pre_p[k] = pool[1 + (pool0 - 1 - k)];
+            }
+        }
+
+        int n_take = 0;
         for (int i = 0; i < n_ids; ++i) {
-            const int e = fixed ? i % 10 : ids[i];
+            const int e = i < n_pre ? s_pre_e[i] : (fixed ? i % 10 : ids[i]);
             if (owner[e] != i) {
                 continue;
             }
-            int s    = map[e];
+            int s    = i < n_pre ? s_pre_s[i] : map[e];
             int flag = 0;
             if (s < 0) {
                 bool to_cpu = false;
@@ -149,9 +180,10 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
                     s    = cpu.zero_slot;
                     flag = MOE_FETCH_CPU;
                 } else {
-                    if (pool[0] > 0) {
-                        const int f = --pool[0];
-                        s      = pool[1 + f];
+                    if (pool_top > 0) {
+                        const int f = --pool_top;
+                        s      = n_take < n_pre ? s_pre_p[n_take] : pool[1 + f];
+                        n_take++;
                         map[e] = s;
                         flag   = MOE_FETCH_NEW;
                     } else {
@@ -193,6 +225,9 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     if (threadIdx.x == 0) {
         *p_nt = min(s_nt, n_trace);
         *p_nm = min(s_nm, n_trace);
+        if (pool_top != pool0) {
+            pool[0] = pool_top;
+        }
         if (pool[0] < 0) {
             pool[0] = 0;
         }
@@ -362,8 +397,10 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     cudaStream_t stream = ctx.stream();
 
     int32_t * st = (int32_t *) state->data;
+    static const int plan_pre = getenv("GGML_MOE_FETCH_PLAN_PRE") ? atoi(getenv("GGML_MOE_FETCH_PLAN_PRE")) : MOE_FETCH_PLAN_PRE;
     k_moe_fetch_plan<<<1, 256, 2*n_expert*sizeof(int32_t), stream>>>((const int32_t *) ids->data, n_ids, st, (int32_t *) pool->data,
-            n_expert, n_trace, tbase, n_trans, (int32_t *) dst->data, getenv("GGML_MOE_FETCH_FIXED") != nullptr, cpu);
+            n_expert, n_trace, tbase, n_trans, (int32_t *) dst->data, getenv("GGML_MOE_FETCH_FIXED") != nullptr,
+            plan_pre < 0 ? 0 : (plan_pre > MOE_FETCH_PLAN_PRE ? MOE_FETCH_PLAN_PRE : plan_pre), cpu);
     CUDA_CHECK(cudaGetLastError());
 
     static const bool nocopy = getenv("GGML_MOE_FETCH_NOCOPY") != nullptr; // measurement only: wrong outputs

@@ -1528,12 +1528,27 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+
+    // rms_norm -> quantize_q8_1: the rms_norm that produced src1 may already have written the Q8_1
+    // copy, in which case the quantization here is skipped. The copy is only used when it has the
+    // layout this call would have produced itself, otherwise it is a different tensor.
+    const int64_t q_s11 = src1->nb[1] / ts_src1;
+    const int64_t q_s12 = src1->nb[2] / ts_src1;
+    const int64_t q_s13 = src1->nb[3] / ts_src1;
+
+    // a [ne10, 1, 1, 1] contiguous tensor has every stride equal to ne10, and with one row and one
+    // channel only s01 would ever be indexed
+    const ggml_cuda_preq_slot * preq = ggml_cuda_preq_find_src1(src1);
+    const bool prequantized = preq != nullptr && preq->ne10 == ne10 && ne10_padded == ne10 &&
+        ne11 == 1 && ne12 == 1 && ne13 == 1 && q_s11 == ne10 && q_s12 == ne10 && q_s13 == ne10;
+
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
+    const char * src1_q8_1 = nullptr;
+    if (prequantized) {
+        src1_q8_1 = (const char *) preq->q8_1;
+    } else {
+        src1_q8_1 = src1_q8_1_pool.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1_pool.get(), src0->type, ne10, q_s11, q_s12, q_s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1559,7 +1574,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
