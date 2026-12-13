@@ -132,12 +132,16 @@ public:
     // 打开 FILE_FLAG_NO_BUFFERING 句柄。失败返回 false，调用方回退到 mmap 路径。
     bool open(const std::string & path);
 
-    // 并发读完所有请求后返回。线程安全：每次调用自建 slot，不共享 staging buffer。
-    void read_multi(const std::vector<llama_io_req> & reqs);
+    // 两条独立的读路径，策略各自决定（线程数、是否分批），底层提交/收割机制共用。
+    // 调用方按 n_tokens 选（decode 是 n_tokens == 1），不要用行数阈值去猜。
+    //   decode  : 每 token 16 行，一次提交，threads_decode 个线程
+    //   prefill : 上万行，按 batch_cap 分批，每批 threads_prefill 个线程
+    void read_decode(const std::vector<llama_io_req> & reqs);
+    void read_prefill(const std::vector<llama_io_req> & reqs);
 
     // 提交后立即返回，IO 在飞行中，之后用 collect() 收割。
-    // 给"先提交 IO，再让 GPU 算别的"用：MTP verify 要跑 ~9 ms，150 us 的 IO 完全藏得住。
-    void submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out);
+    // 给"先提交 IO，再让 GPU 算别的"用。n_threads 是参与提交的常驻线程数。
+    void submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out, size_t n_threads);
     void collect(llama_io_pending & p);
 
     // 丢弃一批在飞的 IO（MTP 预读猜错时用），等它们真正结束才返回，之后 pending 可安全复用

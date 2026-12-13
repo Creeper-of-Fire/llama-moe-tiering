@@ -653,22 +653,35 @@ struct llama_direct_reader::impl {
     // 句柄数不影响（1 句柄 5.9 vs 4 句柄 5.7），所以内核没有锁多线程提交。
     // 之前实现里 4 线程反而慢 2.6 倍，是因为每个批次都新建 4 个 std::thread 再 join，
     // prefill 53 批就是 212 次线程创建。改成常驻线程池后这个问题消失。
-    static size_t pool_size() {
+    // 两条路径分开给旋钮，默认值各自有实测依据（RTX 4080 SUPER + Predator GM7 NVMe）：
+    //   decode  16 行：4 线程 0.21 ms；2 线程 0.276 ms；池开到 8 仍被 n/4 封在 4
+    //   verify  32 行：8 线程中位 0.255 ms；4 线程 0.30 ms
+    //   prefill 2 万+行：8 线程 90 ms；4 线程 105 ms；2 线程 173 ms
+    static size_t threads_decode() {
         static const size_t n = [] {
-            const char * e = getenv("LLAMA_PLE_DIRECT_THREADS");
+            const char * e = getenv("LLAMA_PLE_DIRECT_THREADS_DECODE");
             const long   v = e ? atol(e) : 0;
             return (size_t) (v > 0 ? v : 4);
         }();
         return n;
     }
 
-    static size_t submit_threads(size_t n) {
-        const size_t base = pool_size();
-        // 小批次不值得唤醒线程：decode 只有 16 行
-        if (base <= 1 || n < 256) {
-            return 1;
-        }
-        return std::max<size_t>(1, std::min(base, n / 64));
+    static size_t threads_prefill() {
+        static const size_t n = [] {
+            const char * e = getenv("LLAMA_PLE_DIRECT_THREADS_PREFILL");
+            const long   v = e ? atol(e) : 0;
+            return (size_t) (v > 0 ? v : 8);
+        }();
+        return n;
+    }
+
+    static size_t pool_size() {
+        return std::max(threads_decode(), threads_prefill());
+    }
+
+    // 线程数按规模封顶：每线程至少 4 行。16 行 -> 最多 4 线程，32 行 -> 最多 8。
+    static size_t cap_threads(size_t want, size_t n) {
+        return std::max<size_t>(1, std::min({ want, pool_size(), n / 4 }));
     }
 
     // 常驻线程池：submit 时只发任务，不建线程
@@ -804,7 +817,7 @@ struct llama_direct_reader::impl {
 
     // 提交后立即返回，IO 在飞行中。staging / event 挂在 out 上，跨调用复用，
     // decode 每 token 调一次也不会反复 CreateEventW。
-    void submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out) {
+    void submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out, size_t n_th) {
         if (reqs.empty()) {
             return;
         }
@@ -851,7 +864,6 @@ struct llama_direct_reader::impl {
         p.err_code = 0;
 
         // 一次性全部提交，IO 在驱动队列里并发；提交本身交给常驻线程池摊开。
-        const size_t n_th = submit_threads(reqs.size());
         if (n_th <= 1 || pool.threads.empty()) {
             submit_range(p, 0, reqs.size());
         } else {
@@ -943,7 +955,20 @@ struct llama_direct_reader::impl {
         p.submitted = false;
     }
 
-    void read_multi(const std::vector<llama_io_req> & reqs) {
+    // ---- 两条独立的读路径 ----
+
+    // decode：每 token 16 行。一次提交不拆批，threads_decode 个线程。
+    // 实测 4 线程 0.21 ms；2 线程 0.276 ms；8 线程被 cap_threads 封回 4。
+    void read_decode(const std::vector<llama_io_req> & reqs) {
+        llama_io_pending pending;
+        const size_t n_th = cap_threads(threads_decode(), reqs.size());
+        submit(reqs, pending, n_th);
+        collect(pending);
+    }
+
+    // prefill / verify：上万行。实测 8 线程 90 ms；4 线程 105 ms；2 线程 173 ms。
+    // 按 batch_cap 分批让 staging 有界，每批 threads_prefill 个线程。
+    void read_prefill(const std::vector<llama_io_req> & reqs) {
         if (reqs.empty()) {
             return;
         }
@@ -961,9 +986,10 @@ struct llama_direct_reader::impl {
         for (size_t base = 0; base < reqs.size(); base += qd) {
             const size_t cnt = std::min(qd, reqs.size() - base);
             std::vector<llama_io_req> part(reqs.begin() + base, reqs.begin() + base + cnt);
+            const size_t n_th = cap_threads(threads_prefill(), part.size());
 
             const int64_t t0 = log_t ? ggml_time_us() : 0;
-            submit(part, pending);
+            submit(part, pending, n_th);
             const int64_t t1 = log_t ? ggml_time_us() : 0;
             collect(pending);
             const int64_t t2 = log_t ? ggml_time_us() : 0;
@@ -978,12 +1004,11 @@ struct llama_direct_reader::impl {
 
         if (log_t) {
             const int64_t t_all = ggml_time_us() - t_beg;
-            LLAMA_LOG_WARN("%s: %zu rows, qd=%zu, %zu batches: total %.2f ms | submit %.2f ms | collect %.2f ms | "
-                           "worst batch %.2f ms | %.1f us/row | %.1f us/batch\n",
+            LLAMA_LOG_WARN("%s: prefill %zu rows, qd=%zu, %zu batches: total %.2f ms | submit %.2f ms | collect %.2f ms | "
+                           "worst batch %.2f ms | %.1f us/row\n",
                     __func__, reqs.size(), qd, n_batches,
                     t_all / 1000.0, t_submit / 1000.0, t_collect / 1000.0, t_worst_batch / 1000.0,
-                    (double) t_all / (double) reqs.size(),
-                    n_batches ? (double) t_all / (double) n_batches : 0.0);
+                    (double) t_all / (double) reqs.size());
         }
     }
 };
@@ -992,8 +1017,9 @@ llama_direct_reader::llama_direct_reader() : pimpl(std::make_unique<impl>()) {}
 llama_direct_reader::~llama_direct_reader() = default;
 
 bool llama_direct_reader::open(const std::string & path) { return pimpl->open(path); }
-void llama_direct_reader::read_multi(const std::vector<llama_io_req> & reqs) { pimpl->read_multi(reqs); }
-void llama_direct_reader::submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out) { pimpl->submit(reqs, out); }
+void llama_direct_reader::read_decode(const std::vector<llama_io_req> & reqs) { pimpl->read_decode(reqs); }
+void llama_direct_reader::read_prefill(const std::vector<llama_io_req> & reqs) { pimpl->read_prefill(reqs); }
+void llama_direct_reader::submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out, size_t n_threads) { pimpl->submit(reqs, out, n_threads); }
 void llama_direct_reader::collect(llama_io_pending & p) { pimpl->collect(p); }
 void llama_direct_reader::cancel(llama_io_pending & p) { pimpl->cancel(p); }
 size_t llama_direct_reader::alignment() const { return pimpl->align; }

@@ -3189,7 +3189,7 @@ void llama_ple_prefetch(const llama_model & model, llama_token tok, const llama_
         reqs[i].len    = row_bytes;
     }
 
-    model.ple_direct->submit(reqs, st.pending);
+    model.ple_direct->submit(reqs, st.pending, 1);
     st.tok   = tok;
     st.valid = true;
 }
@@ -3223,6 +3223,8 @@ void llama_ple_gather(const llama_model & model, const ggml_tensor * table, cons
 
         // fork: 去重。行号是 n-gram hash，自然语言里重复的 2/3-gram 不少，同一个行号只读一次，
         // gather 时多处复用。submit 是当前瓶颈（实测占 prefill IO 的 96%），而它正比于读的行数。
+        const int64_t t_dd0 = ple_log ? ggml_time_us() : 0;
+
         std::vector<int32_t> uniq(idx, idx + n_rows);
         std::sort(uniq.begin(), uniq.end());
         uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
@@ -3233,6 +3235,8 @@ void llama_ple_gather(const llama_model & model, const ggml_tensor * table, cons
             slot_of[i] = (uint32_t) (std::lower_bound(uniq.begin(), uniq.end(), idx[i]) - uniq.begin());
         }
 
+        const int64_t t_dd1 = ple_log ? ggml_time_us() : 0;
+
         std::vector<char>          raw(uniq.size() * row_bytes);
         std::vector<llama_io_req>  reqs(uniq.size());
         for (size_t i = 0; i < uniq.size(); ++i) {
@@ -3242,7 +3246,12 @@ void llama_ple_gather(const llama_model & model, const ggml_tensor * table, cons
         }
 
         const int64_t t_io0 = ple_log ? ggml_time_us() : 0;
-        model.ple_direct->read_multi(reqs);
+        // 两条路径由 n_tokens 决定，不猜行数：decode 恒为 1
+        if (n_tokens <= 1) {
+            model.ple_direct->read_decode(reqs);
+        } else {
+            model.ple_direct->read_prefill(reqs);
+        }
         const int64_t t_io1 = ple_log ? ggml_time_us() : 0;
 
         for (size_t i = 0; i < n_rows; ++i) {
@@ -3251,17 +3260,24 @@ void llama_ple_gather(const llama_model & model, const ggml_tensor * table, cons
 
         if (ple_log) {
             const int64_t t_deq = ggml_time_us() - t_io1;
-            LLAMA_LOG_WARN("%s: direct gather %zu rows (%zu unique, %.1f%% dup): io %.2f ms, dequant %.2f ms\n",
+            LLAMA_LOG_WARN("%s: direct gather %zu rows (%zu unique, %.1f%% dup): dedup %.3f ms, io %.3f ms, dequant %.3f ms\n",
                     __func__, n_rows, uniq.size(), 100.0 * (1.0 - (double) uniq.size() / (double) n_rows),
-                    (t_io1 - t_io0) / 1000.0, t_deq / 1000.0);
+                    (t_dd1 - t_dd0) / 1000.0, (t_io1 - t_io0) / 1000.0, t_deq / 1000.0);
         }
         return;
     }
 
+    // mmap 路径：直接从映射读。计时与 direct 同口径——基线 gather 耗时一直是空白，
+    // 没有它就无法判断 decode 的 125 us/token 差距是驻留页命中带来的，还是 direct 自己的固定开销。
     const char * base = (const char *) table->data;
+    const int64_t t_m0 = ple_log ? ggml_time_us() : 0;
 
     for (size_t i = 0; i < n_rows; ++i) {
         tt->to_float(base + (size_t) idx[i] * table->nb[1], dst + i*ne0, ne0);
+    }
+
+    if (ple_log) {
+        LLAMA_LOG_WARN("%s: mmap gather %zu rows: %.3f ms\n", __func__, n_rows, (ggml_time_us() - t_m0) / 1000.0);
     }
 }
 
