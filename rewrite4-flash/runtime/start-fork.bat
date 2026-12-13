@@ -108,6 +108,9 @@ REM         only wins while speculation is on. 4096 is the better value for the 
 REM         Look-ahead only fires when one decode() holds two or more ubatches, and a real
 REM         prompt never fills even one, so it would not fire anyway. -b stays above -ub only
 REM         so that a long chapter (prompt 4k-8k) can still trigger it.
+REM         NOTE: those spec=draft-mtp numbers predate the draft switches below (they were
+REM         measured with greedy + n_max 3). Re-sweep R4F_UB with speculation on before
+REM         trusting the small-ubatch conclusion.
 REM KV left at f16 : MEASURED. q8_0 costs 2.1% decode (91.96 vs 93.96 t/s, 12-request mean,
 REM         everything else equal) and buys -42% context. At 16k the KV is only about 0.67 GiB,
 REM         so quantising saves 0.29 GiB and costs 2.1% of decode -- a bad trade when decode is
@@ -129,16 +132,21 @@ REM R4F_PLE_DIRECT=1 : MEASURED, and now the default. The PLE table is 10.73 GiB
 REM         Windows keeps about 5.2 GiB of its pages resident in the process working set.
 REM         (Cache Bytes reads ~39 MiB and looks harmless, but it does not count mapped file
 REM         pages -- the working set does.) On a 31 GB box that is 5.2 GiB of RAM you could
-REM         spend on anything else. Direct read drops it to 0:
+REM         spend on anything else. Direct read drops it to 0, at no measurable cost:
 REM           mmap   : decode 118.32 t/s, TTFT 830.2 ms, 5.2 GiB resident
-REM           direct : decode 115.60 t/s, TTFT 827.3 ms, 0 resident
-REM         12 real requests, seed 20261213, paired: decode -2.72 t/s (CI -4.05..-1.39, 11 pairs,
-REM         1 of 11 faster), TTFT -2.87 ms (CI -23.98..18.24, not significant).
-REM         Two things make it work. The file must not be mmapped at all: a single section on
-REM         it serialises every OVERLAPPED read in the process, even reads of an unrelated
-REM         file (measured 47.8 -> 92.4 us/read). And submit runs on a persistent thread pool;
+REM           direct : decode 118.19 t/s, TTFT 814.4 ms, 0 resident
+REM         12 real requests, seed 20261213, paired: decode -0.13 t/s (CI -1.63..1.37, 5 of 11
+REM         faster), TTFT -15.78 ms (CI -39.2..7.65, 5 of 11 faster) -- neither significant.
+REM         Three things make it work. The file must not be mmapped at all: a single section
+REM         on it serialises every OVERLAPPED read in the process, even reads of an unrelated
+REM         file (measured 47.8 -> 92.4 us/read). Submit runs on a persistent thread pool --
 REM         creating 4 threads per batch cost more than the reads (827 vs 87 ms on a 27k-row
-REM         prefill). Set R4F_PLE_DIRECT=0 to go back to mmap.
+REM         prefill). And decode and prefill take separate paths (read_decode / read_prefill),
+REM         picked by n_tokens: 4 threads for a 16-row decode, 8 for verify and prefill.
+REM         On a slower drive the trade gets worse in absolute terms -- the 18 us mmap gather
+REM         of 16 rows becomes ~210 us of real disk reads, i.e. the decode cost scales with
+REM         drive latency -- but submit is CPU-bound and fixed, so the pool saves the same
+REM         255 ms on a slow drive too. Set R4F_PLE_DIRECT=0 to go back to mmap.
 REM -ncmoe 31 : MEASURED optimum. Page-locking caps at 14.60 GiB on a 31 GB box (WDDM to
 REM         CUDA interop, about 47% of RAM), and the MTP draft context takes another 0.25 GiB
 REM         of it when speculation is on. Swept over 12 real requests each, decode mean:
