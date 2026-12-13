@@ -1324,6 +1324,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             return nullptr;
         }
 
+        // fork: the MoE experts are what this runtime exists for, not an exception to its generic
+        // buffer selection. They are resolved here and go no further: nothing below (the op
+        // derivation, the lazy-read buffer type, the tensor overrides, select_weight_buft, the
+        // mmap host-pointer wrapper) is right for them. Their weights live in page-locked host
+        // memory (cudaMallocHost), prefill streams them through the staging ring, decode looks
+        // them up in the gpu-side slot map, and prefill empties the cache banks to make room for
+        // the ubatch. Keeping this as one path means a change to how the experts are handled
+        // (another upload strategy, a different cache granularity, expert-level prefetch) is
+        // made here and nowhere else.
+        // LLAMA_MOE_PRIVATE_EXPERTS caps how many layers stay on the host (it mirrors -ncmoe);
+        // when it is unset every expert layer is pinned.
+        {
+            const int priv_layers = llama_moe_private_expert_layers();
+            if (priv_layers <= 0 || llama_moe_expert_tensor(tn.str(), priv_layers)) {
+                return llama_moe_pinned_host_buffer_type();
+            }
+        }
+
         // tensors with "bias" suffix are always used with GGML_OP_ADD or GGML_OP_ADD_ID;
         // embedded-adapter ".lora_a"/".lora_b" tensors are always used with GGML_OP_MUL_MAT_ID
         ggml_op op;
@@ -1425,13 +1443,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // (cudaMallocHost): it is page-locked by construction, so the dma of the experts runs at
         // the full pcie bandwidth. cudaHostRegister on an existing range does not really lock it
         // (39.97 GiB were "registered" in 0.6 ms) and the uploads then run at 5..16 GB/s.
-        if (llama_moe_private_expert_layers() > 0 && llama_moe_expert_tensor(tn.str(), llama_moe_private_expert_layers())) {
-            buft = llama_moe_pinned_host_buffer_type();
-            if (buft == nullptr) {
-                buft = ggml_backend_cpu_buffer_private_type();
-            }
-        }
-
         if (buft != buft_list->front().second) {
             if (n_tensors_moved == 0) {
                 first_tensor_moved_name = t_meta->name;

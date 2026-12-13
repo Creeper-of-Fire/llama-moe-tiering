@@ -18,6 +18,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 
 #include "llama.h"
 #include "models/models.h"
@@ -1948,7 +1949,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // opt-in: weights of non-CPU devices are copied into backend-owned buffers instead of wrapping the mmap
         const bool own_weights = getenv("LLAMA_GPU_OWN_WEIGHTS") != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && !is_lazy_mapped;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft && !own_weights) {
+        // fork: a context holding the page-locked MoE experts must never take the mmap wrapper
+        // below. Those tensors are read into cudaMallocHost memory by the loader, and wrapping the
+        // file mapping would put them straight back into file-backed memory: the uploads then run
+        // at 5..16 GB/s instead of the full pcie bandwidth and the gpu-side MoE cache lookup stays
+        // switched off.
+        const bool is_pinned_expert_ctx =
+            llama_moe_pinned_host_buffer_type() != nullptr && buft == llama_moe_pinned_host_buffer_type();
+
+        if (!is_pinned_expert_ctx && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft && !own_weights) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
                 // only the mmap region containing the tensors in the model is mapped to the backend buffer

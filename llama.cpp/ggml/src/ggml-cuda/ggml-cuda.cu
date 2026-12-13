@@ -1286,8 +1286,13 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
     void * ptr = ggml_cuda_host_malloc(size);
 
     if (ptr == nullptr) {
-        // fallback to cpu buffer
-        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        // fork: no silent fallback. A plain CPU buffer is not page-locked, so the MoE expert
+        // uploads would run at 5..16 GB/s instead of the full pcie bandwidth and the gpu-side
+        // MoE cache lookup would stay off. Fail here and let the caller lower
+        // LLAMA_MOE_PRIVATE_EXPERTS / -ncmoe instead of running slow without saying why.
+        GGML_ABORT("cudaMallocHost of %.2f GiB failed: the host experts would fall back to "
+                   "non-page-locked memory. Lower LLAMA_MOE_PRIVATE_EXPERTS and -ncmoe.",
+                   size/(1024.0*1024.0*1024.0));
     }
 
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);

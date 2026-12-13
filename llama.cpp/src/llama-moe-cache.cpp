@@ -2403,28 +2403,55 @@ struct llama_moe_cache::impl {
 // at the full pcie bandwidth. nullptr if the backend does not provide it.
 ggml_backend_buffer_type_t llama_moe_pinned_host_buffer_type() {
     static ggml_backend_buffer_type_t buft = nullptr;
-    static bool init = false;
-    if (!init) {
-        init = true;
-        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-        if (dev == nullptr) {
-            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
-        }
-        if (dev != nullptr) {
-            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-            if (reg != nullptr) {
-                typedef ggml_backend_buffer_type_t (*host_buft_fn_t)();
-                auto fn = (host_buft_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_buffer_type");
-                if (fn != nullptr) {
-                    buft = fn();
-                    if (buft != nullptr) {
-                        LLAMA_LOG_INFO("%s: the experts are allocated page-locked (%s)\n", __func__,
-                                ggml_backend_buft_name(buft));
-                    }
-                }
-            }
-        }
+    if (buft != nullptr) {
+        return buft;
     }
+    // fork: do not latch a failure. The first call can happen before the backend registry is
+    // populated, and a latched nullptr disables the page-locked experts for the whole run:
+    // every expert then stays file-backed, the uploads run at 5..16 GB/s instead of the full
+    // pcie bandwidth, and the gpu-side MoE cache lookup is switched off as well.
+    static int attempts = 0;
+    const bool log = attempts++ < 4;
+
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (dev == nullptr) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    }
+    if (dev == nullptr) {
+        if (log) {
+            LLAMA_LOG_INFO("%s: attempt %d, no GPU device in the registry yet\n", __func__, attempts);
+        }
+        return nullptr;
+    }
+
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) {
+        if (log) {
+            LLAMA_LOG_INFO("%s: attempt %d, device has no backend registry\n", __func__, attempts);
+        }
+        return nullptr;
+    }
+
+    typedef ggml_backend_buffer_type_t (*host_buft_fn_t)();
+    auto fn = (host_buft_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_buffer_type");
+    if (fn == nullptr) {
+        if (log) {
+            LLAMA_LOG_INFO("%s: attempt %d, the backend does not export ggml_backend_cuda_host_buffer_type\n",
+                    __func__, attempts);
+        }
+        return nullptr;
+    }
+
+    buft = fn();
+    if (buft == nullptr) {
+        if (log) {
+            LLAMA_LOG_INFO("%s: attempt %d, the exported function returned null\n", __func__, attempts);
+        }
+        return nullptr;
+    }
+
+    LLAMA_LOG_INFO("%s: the experts are allocated page-locked (%s) after %d attempt(s)\n", __func__,
+            ggml_backend_buft_name(buft), attempts);
     return buft;
 }
 
@@ -2502,10 +2529,11 @@ void llama_moe_cache::pin_host_experts_for_model(
                     locked.emplace_back(a, b_end);
                     continue;
                 }
-                if (wt != ggml_backend_cpu_buffer_private_type()) {
-                    skip_bytes += ggml_nbytes(w);
-                    continue;
-                }
+                // fork: the file-backed branch is gone. Every host expert is page-locked by
+                // construction (cudaMallocHost through llama_moe_pinned_host_buffer_type), so a
+                // tensor that is not in the private buffer type here means the selection in the
+                // loader was bypassed.
+                GGML_ASSERT(wt == ggml_backend_cpu_buffer_private_type());
                 const uintptr_t a = (uintptr_t) w->data & ~(uintptr_t) (page - 1);
                 const uintptr_t b_end = ((uintptr_t) w->data + ggml_nbytes(w) + page - 1) & ~(uintptr_t) (page - 1);
                 ranges.emplace_back(a, b_end);
