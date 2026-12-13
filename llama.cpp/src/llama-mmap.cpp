@@ -10,6 +10,10 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <malloc.h>
 
     #define WIN32_LEAN_AND_MEAN
     #ifndef NOMINMAX
@@ -580,3 +584,417 @@ void llama_prefetch(llama_memory_ranges mr) {
 size_t llama_path_max() {
     return PATH_MAX;
 }
+
+const std::string & llama_file::path() const { return pimpl->fname_utf8; }
+
+// ---- fork: 并发无缓冲读 ----
+
+struct llama_io_pending::impl {
+    std::vector<OVERLAPPED>   ov;
+    std::vector<HANDLE>       ev;
+    std::vector<llama_io_req> reqs;
+    std::vector<size_t>       heads;   // 每个请求在对齐 slot 里的起始偏移
+    char *  stage     = nullptr;
+    size_t stage_cap = 0;
+    size_t max_span  = 0;
+    bool   submitted = false;
+
+    // 多线程提交时不能抛异常，失败记在这里由 submit() 统一报
+    std::atomic<bool>   failed{false};
+    std::atomic<DWORD>  err_code{0};
+
+    ~impl() {
+        for (HANDLE e : ev) {
+            if (e) {
+                CloseHandle(e);
+            }
+        }
+        if (stage) {
+            _aligned_free(stage);
+        }
+    }
+};
+
+llama_io_pending::llama_io_pending() : pimpl(std::make_unique<impl>()) {}
+llama_io_pending::~llama_io_pending() = default;
+llama_io_pending::llama_io_pending(llama_io_pending &&) noexcept = default;
+llama_io_pending & llama_io_pending::operator=(llama_io_pending &&) noexcept = default;
+
+struct llama_direct_reader::impl {
+    HANDLE      h     = INVALID_HANDLE_VALUE;
+    size_t      align = 4096;
+    std::string path;
+
+    // staging 预算
+    static size_t stage_budget() {
+        static const size_t mib = [] {
+            const char * e = getenv("LLAMA_PLE_DIRECT_STAGE_MIB");
+            const long   v = e ? atol(e) : 0;
+            return (size_t) (v > 0 ? v : 128);
+        }();
+        return mib * 1024 * 1024;
+    }
+
+    // 单批提交上限。实测两头都不行：
+    //   QD 64    -> prefill 分 350 批，每批之间有同步点，NVMe 队列在批次边界被排空
+    //   QD 22368 -> 一次交给驱动 2 万多个 OVERLAPPED，内核为每个分配 IRP，反而更慢
+    //              （decode 102.84 -> 98.9 t/s，TTFT 2409 -> 2675 ms）
+    // 512 是实测甜点。LLAMA_PLE_DIRECT_QD 可覆盖。
+    static size_t batch_cap() {
+        static const size_t cap = [] {
+            const char * e = getenv("LLAMA_PLE_DIRECT_QD");
+            const long   v = e ? atol(e) : 0;
+            return (size_t) (v > 0 ? v : 512);
+        }();
+        return cap;
+    }
+
+    // 并行提交的线程数。独立 probe 实测：同一句柄 4 线程提交 15.5 -> 5.9 us/read，
+    // 句柄数不影响（1 句柄 5.9 vs 4 句柄 5.7），所以内核没有锁多线程提交。
+    // 之前实现里 4 线程反而慢 2.6 倍，是因为每个批次都新建 4 个 std::thread 再 join，
+    // prefill 53 批就是 212 次线程创建。改成常驻线程池后这个问题消失。
+    static size_t pool_size() {
+        static const size_t n = [] {
+            const char * e = getenv("LLAMA_PLE_DIRECT_THREADS");
+            const long   v = e ? atol(e) : 0;
+            return (size_t) (v > 0 ? v : 4);
+        }();
+        return n;
+    }
+
+    static size_t submit_threads(size_t n) {
+        const size_t base = pool_size();
+        // 小批次不值得唤醒线程：decode 只有 16 行
+        if (base <= 1 || n < 256) {
+            return 1;
+        }
+        return std::max<size_t>(1, std::min(base, n / 64));
+    }
+
+    // 常驻线程池：submit 时只发任务，不建线程
+    struct pool_t {
+        std::vector<std::thread>    threads;
+        std::mutex                  mtx;
+        std::condition_variable     cv_work;
+        std::condition_variable     cv_done;
+
+        llama_io_pending::impl * p        = nullptr;
+        size_t                  n        = 0;   // 本轮请求总数
+        size_t                  n_th     = 0;   // 本轮参与的线程数
+        size_t                  n_active = 0;
+        uint64_t                generation = 0;
+        bool                    stop       = false;
+    } pool;
+
+    impl() {
+        const size_t n = pool_size();
+        if (n <= 1) {
+            return;
+        }
+        pool.threads.reserve(n);
+        for (size_t t = 0; t < n; ++t) {
+            pool.threads.emplace_back([this, t]() { pool_worker(t); });
+        }
+    }
+
+    ~impl() {
+        if (!pool.threads.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(pool.mtx);
+                pool.stop = true;
+            }
+            pool.cv_work.notify_all();
+            for (auto & th : pool.threads) {
+                th.join();
+            }
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    void pool_worker(size_t tid) {
+        uint64_t seen = 0;
+
+        std::unique_lock<std::mutex> lock(pool.mtx);
+        while (true) {
+            pool.cv_work.wait(lock, [&]() { return pool.stop || pool.generation != seen; });
+            if (pool.stop) {
+                return;
+            }
+            seen = pool.generation;
+
+            const size_t n    = pool.n;
+            const size_t n_th = pool.n_th;
+            if (tid >= n_th) {
+                continue;   // 本轮用不到这个线程，n_active 也不该由它递减
+            }
+
+            llama_io_pending::impl * p = pool.p;
+            const size_t beg = n * tid / n_th;
+            const size_t end = n * (tid + 1) / n_th;
+
+            lock.unlock();
+            submit_range(*p, beg, end);
+            lock.lock();
+
+            if (--pool.n_active == 0) {
+                pool.cv_done.notify_all();
+            }
+        }
+    }
+
+    // 这批请求对齐后的 span 上界。PLE 的一行只有 72 bytes，但 NO_BUFFERING 要求 offset 和
+    // size 都落在扇区边界上，所以每行至少读一个扇区，行跨扇区时读两个。
+    static size_t span_of(const std::vector<llama_io_req> & reqs, size_t align) {
+        size_t max_span = 0;
+        for (const auto & r : reqs) {
+            const size_t head = r.offset - (r.offset & ~(align - 1));
+            max_span = std::max(max_span, (head + r.len + align - 1) & ~(align - 1));
+        }
+        return max_span;
+    }
+
+    bool open(const std::string & p) {
+        path = p;
+        if (p.empty()) {
+            return false;
+        }
+
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
+        if (wlen <= 0) {
+            return false;
+        }
+        std::wstring wpath((size_t) wlen, L'\0');
+        if (MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, wpath.data(), wlen) <= 0) {
+            return false;
+        }
+
+        // 与 llama_file 的同步无缓冲读不同，这里是随机读：不带 FILE_FLAG_SEQUENTIAL_SCAN，
+        // 否则系统会按顺序访问的假设做预读，而行号是 XOR hash，段内完全随机。
+        HANDLE handle = CreateFileW(wpath.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            LLAMA_LOG_WARN("%s: CreateFileW(FILE_FLAG_NO_BUFFERING) failed for '%s': %s\n",
+                    __func__, p.c_str(), llama_format_win_err(GetLastError()).c_str());
+            return false;
+        }
+
+        size_t a = 4096;
+        FILE_STORAGE_INFO sinfo{};
+        if (GetFileInformationByHandleEx(handle, FileStorageInfo, &sinfo, sizeof(sinfo))) {
+            a = std::max<size_t>(a, sinfo.PhysicalBytesPerSectorForPerformance);
+            a = std::max<size_t>(a, sinfo.LogicalBytesPerSector);
+        }
+        size_t pow2 = 4096;
+        while (pow2 < a) {
+            pow2 <<= 1;
+        }
+        align = pow2;
+        h     = handle;
+
+        // loader 路径只有 WARN 级输出，INFO 会看不见
+        LLAMA_LOG_WARN("%s: opened direct reader for '%s' (align=%zu, stage budget=%zu MiB)\n",
+                __func__, p.c_str(), align, stage_budget() / (1024*1024));
+        return true;
+    }
+
+    // 提交后立即返回，IO 在飞行中。staging / event 挂在 out 上，跨调用复用，
+    // decode 每 token 调一次也不会反复 CreateEventW。
+    void submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out) {
+        if (reqs.empty()) {
+            return;
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error("direct reader: submit on a closed reader");
+        }
+
+        const size_t A = align;
+        auto & p = *out.pimpl;
+
+        p.reqs     = reqs;
+        p.max_span = span_of(reqs, A);
+        p.heads.assign(reqs.size(), 0);
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            p.heads[i] = reqs[i].offset - (reqs[i].offset & ~(A - 1));
+        }
+
+        const size_t stage_bytes = reqs.size() * p.max_span;
+        if (p.stage_cap < stage_bytes) {
+            if (p.stage) {
+                _aligned_free(p.stage);
+                p.stage = nullptr;
+            }
+            p.stage = (char *) _aligned_malloc(stage_bytes, A);
+            if (p.stage == nullptr) {
+                throw std::runtime_error("direct reader: staging alloc failed");
+            }
+            p.stage_cap = stage_bytes;
+        }
+
+        if (p.ev.size() < reqs.size()) {
+            const size_t old = p.ev.size();
+            p.ev.resize(reqs.size(), nullptr);
+            for (size_t i = old; i < reqs.size(); ++i) {
+                p.ev[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (p.ev[i] == nullptr) {
+                    throw std::runtime_error(format("direct reader: CreateEventW failed: %s",
+                            llama_format_win_err(GetLastError()).c_str()));
+                }
+            }
+        }
+        p.ov.resize(reqs.size());
+        p.failed   = false;
+        p.err_code = 0;
+
+        // 一次性全部提交，IO 在驱动队列里并发；提交本身交给常驻线程池摊开。
+        const size_t n_th = submit_threads(reqs.size());
+        if (n_th <= 1 || pool.threads.empty()) {
+            submit_range(p, 0, reqs.size());
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(pool.mtx);
+                pool.p        = &p;
+                pool.n        = reqs.size();
+                pool.n_th     = n_th;
+                pool.n_active = n_th;
+                pool.generation++;
+            }
+            pool.cv_work.notify_all();
+
+            std::unique_lock<std::mutex> lock(pool.mtx);
+            pool.cv_done.wait(lock, [&]() { return pool.n_active == 0; });
+        }
+
+        if (p.failed) {
+            p.submitted = false;
+            throw std::runtime_error(format("direct read submit failed: %s",
+                    llama_format_win_err(p.err_code).c_str()));
+        }
+        p.submitted = true;
+    }
+
+    // 提交 [beg, end) 这一段。线程里不能抛异常，失败记在 p 上由调用方统一报。
+    void submit_range(llama_io_pending::impl & p, size_t beg, size_t end) {
+        const size_t A = align;
+        for (size_t i = beg; i < end; ++i) {
+            const size_t aligned = p.reqs[i].offset & ~(A - 1);
+            OVERLAPPED & o = p.ov[i];
+
+            std::memset(&o, 0, sizeof(o));
+            o.Offset     = (DWORD) (aligned & 0xFFFFFFFFull);
+            o.OffsetHigh = (DWORD) (aligned >> 32);
+            o.hEvent     = p.ev[i];
+            // 不需要 ResetEvent：ReadFile 在开始操作时会自己把 event 置成 nonsignaled。
+
+            DWORD got = 0;
+            if (!ReadFile(h, p.stage + i*p.max_span, (DWORD) p.max_span, &got, &o)) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    p.failed   = true;
+                    p.err_code = err;
+                    return;
+                }
+            }
+        }
+    }
+
+    // 等这一批全部落盘并拷到各自 dst
+    void collect(llama_io_pending & out) {
+        auto & p = *out.pimpl;
+        if (!p.submitted) {
+            return;
+        }
+
+        for (size_t i = 0; i < p.reqs.size(); ++i) {
+            DWORD got = 0;
+            if (!GetOverlappedResult(h, &p.ov[i], &got, TRUE)) {
+                p.submitted = false;
+                throw std::runtime_error(format("direct read failed: %s",
+                        llama_format_win_err(GetLastError()).c_str()));
+            }
+            if (got < p.heads[i] + p.reqs[i].len) {
+                p.submitted = false;
+                throw std::runtime_error("direct read returned a short span");
+            }
+            std::memcpy(p.reqs[i].dst, p.stage + i*p.max_span + p.heads[i], p.reqs[i].len);
+        }
+        p.submitted = false;
+    }
+
+    void cancel(llama_io_pending & out) {
+        auto & p = *out.pimpl;
+        if (!p.submitted) {
+            return;
+        }
+
+        // 逐个取消而不是 CancelIoEx(h, NULL)：同一个句柄上可能有别的 pending 在飞
+        for (size_t i = 0; i < p.reqs.size(); ++i) {
+            CancelIoEx(h, &p.ov[i]);
+        }
+        // 取消也要等内核收尾，否则 OVERLAPPED 提前复用会和仍在完成的 IO 打架
+        for (size_t i = 0; i < p.reqs.size(); ++i) {
+            DWORD got = 0;
+            GetOverlappedResult(h, &p.ov[i], &got, TRUE);
+        }
+        p.submitted = false;
+    }
+
+    void read_multi(const std::vector<llama_io_req> & reqs) {
+        if (reqs.empty()) {
+            return;
+        }
+
+        const size_t max_span = span_of(reqs, align);
+        const size_t qd       = std::max<size_t>(1,
+                std::min({ reqs.size(), stage_budget() / max_span, batch_cap() }));
+
+        static const bool log_t = getenv("LLAMA_PLE_DIRECT_LOG") != nullptr;
+        const int64_t t_beg = log_t ? ggml_time_us() : 0;
+        int64_t t_submit = 0, t_collect = 0, t_worst_batch = 0;
+        size_t  n_batches = 0;
+
+        llama_io_pending pending;
+        for (size_t base = 0; base < reqs.size(); base += qd) {
+            const size_t cnt = std::min(qd, reqs.size() - base);
+            std::vector<llama_io_req> part(reqs.begin() + base, reqs.begin() + base + cnt);
+
+            const int64_t t0 = log_t ? ggml_time_us() : 0;
+            submit(part, pending);
+            const int64_t t1 = log_t ? ggml_time_us() : 0;
+            collect(pending);
+            const int64_t t2 = log_t ? ggml_time_us() : 0;
+
+            if (log_t) {
+                t_submit      += t1 - t0;
+                t_collect     += t2 - t1;
+                t_worst_batch  = std::max(t_worst_batch, t2 - t0);
+                n_batches++;
+            }
+        }
+
+        if (log_t) {
+            const int64_t t_all = ggml_time_us() - t_beg;
+            LLAMA_LOG_WARN("%s: %zu rows, qd=%zu, %zu batches: total %.2f ms | submit %.2f ms | collect %.2f ms | "
+                           "worst batch %.2f ms | %.1f us/row | %.1f us/batch\n",
+                    __func__, reqs.size(), qd, n_batches,
+                    t_all / 1000.0, t_submit / 1000.0, t_collect / 1000.0, t_worst_batch / 1000.0,
+                    (double) t_all / (double) reqs.size(),
+                    n_batches ? (double) t_all / (double) n_batches : 0.0);
+        }
+    }
+};
+
+llama_direct_reader::llama_direct_reader() : pimpl(std::make_unique<impl>()) {}
+llama_direct_reader::~llama_direct_reader() = default;
+
+bool llama_direct_reader::open(const std::string & path) { return pimpl->open(path); }
+void llama_direct_reader::read_multi(const std::vector<llama_io_req> & reqs) { pimpl->read_multi(reqs); }
+void llama_direct_reader::submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out) { pimpl->submit(reqs, out); }
+void llama_direct_reader::collect(llama_io_pending & p) { pimpl->collect(p); }
+void llama_direct_reader::cancel(llama_io_pending & p) { pimpl->cancel(p); }
+size_t llama_direct_reader::alignment() const { return pimpl->align; }
+const std::string & llama_direct_reader::path() const { return pimpl->path; }

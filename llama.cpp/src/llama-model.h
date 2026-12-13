@@ -5,6 +5,7 @@
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-mmap.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -753,6 +754,37 @@ struct llama_model {
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
+
+    // fork: PLE 表的并发无缓冲直读。LLAMA_PLE_DIRECT_IO=1 时建立，见 llama_direct_reader。
+    // 非空时 llama_ple_gather 不再碰 mmap 的页，也不再提交 PrefetchVirtualMemory。
+    std::unique_ptr<llama_direct_reader> ple_direct;
+    size_t                               ple_direct_offs = 0;
+    // 0 关；1 只 prefill；2 只 decode；3 全开
+    int                                  ple_direct_mode = 0;
+
+    // fork: MTP 预读。draft 结束后为候选 token 提前提交 PLE 行，verify 的 ~9 ms GPU 时间把它藏住。
+    // 按 token 匹配：猜中就收割，猜错丢弃重读（白读 4 KB，带宽上可忽略）。
+    struct ple_prefetch_state {
+        llama_token           tok   = LLAMA_TOKEN_NULL;
+        bool                  valid = false;
+        std::vector<int32_t>  idx;
+        std::vector<char>     raw;
+        llama_io_pending      pending;
+    };
+    mutable ple_prefetch_state ple_pre;
+
+    // 实测 prefill 直读快 15%、decode 慢 8%，两者取舍不同，所以分开控制：
+    // 默认只给 prefill 开，decode 要显式打开
+    bool ple_use_direct(int64_t n_tokens) const {
+        if (!ple_direct || ple_direct_mode == 0) {
+            return false;
+        }
+        if (ple_direct_mode == 3) {
+            return true;
+        }
+        const bool is_decode = n_tokens <= 1;
+        return ple_direct_mode == 1 ? !is_decode : is_decode;
+    }
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;

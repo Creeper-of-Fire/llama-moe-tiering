@@ -8,6 +8,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -15,6 +17,7 @@
 #include "llama-sampler.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -261,6 +264,24 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // fork: 可选地把 prefill 的 ubatch 拆小，让 IO(k+1) 与 GPU(k) 流水线。
+    // 默认关闭（LLAMA_PLE_DIRECT_UBATCH 未设或为 0）：实测拆成 512 后 TTFT 从 1147 ms 恶化到
+    // 3100-4000 ms，prefill 从 1168 掉到 384-568 t/s。每个 ubatch 都要重走 sched/alloc/kernel launch，
+    // 而且 MTP 的 catch-up 按 ubatch 触发，3 个 ubatch 就是 3 次串行 catch-up，代价远超 overlap 收益。
+    // 留着这个开关是为了在没开 MTP、或 GPU prefill 时间远长于 IO 的机器上再试。
+    {
+        static const uint32_t cap = [] {
+            const char * e = getenv("LLAMA_PLE_DIRECT_UBATCH");
+            const long   v = e ? atol(e) : 0;
+            return (uint32_t) (v > 0 ? v : 0);
+        }();
+        if (cap > 0 && cparams.n_ubatch > cap) {
+            LLAMA_LOG_WARN("%s: n_ubatch %u -> %u for PLE direct read (LLAMA_PLE_DIRECT_UBATCH)\n",
+                    __func__, cparams.n_ubatch, cap);
+            cparams.n_ubatch = cap;
+        }
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -1680,6 +1701,34 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     llama_host_mark("applied", (int) ubatch.n_tokens);
+
+    // fork: PLE 的行号只依赖 token 和它的 n-gram 前驱，KV 刚 apply 完就能算出来。
+    // 这里把当前 ubatch 交给 look-ahead worker（hash + IO），主线程继续 build graph，
+    // set_inputs() 时 take() 收割——IO 和 graph build 就重叠上了。
+    //
+    // 没有这段的话 prefill 一直是裸的同步 IO：decode() 里现有的提交只给"下一个 ubatch"，
+    // 而 prefill 只有一个 ubatch，永远轮不到它自己，于是 22368 行（87 MB 随机读）全部
+    // 挂在 set_inputs 里，GPU 空转。prefill 恰好走 graph rebuild 分支，窗口最宽。
+    //
+    // 单 token 的 decode 也提交：set_inputs 之前有 ggml_backend_sched_synchronize()，
+    // 它等的是上一步 GPU 计算，IO 在 apply() 之后就已经在飞，正好和这段等待重叠。
+    if (ple_lookahead && model.per_layer_tok_embd != nullptr) {
+        const auto * hyb = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx);
+        const llama_kv_cache_context * kv = hyb ? hyb->get_attn()
+                                                : dynamic_cast<const llama_kv_cache_context *>(mctx);
+        if (kv) {
+            std::vector<llama_token> prev;
+            const uint32_t n_prev = (uint32_t) (model.hparams.ple_ngram_size - 1);
+            kv->get_prev_tokens(ubatch, n_prev, prev);
+            if (getenv("LLAMA_PLE_DIRECT_LOG")) {
+                LLAMA_LOG_WARN("%s: early submit %u tokens (n_prev=%u)\n", __func__, ubatch.n_tokens, n_prev);
+            }
+            ple_lookahead->submit(&ubatch, std::move(prev));
+        } else if (getenv("LLAMA_PLE_DIRECT_LOG")) {
+            LLAMA_LOG_WARN("%s: early submit skipped, no kv context for %u tokens\n", __func__, ubatch.n_tokens);
+        }
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -3053,6 +3102,38 @@ ggml_cgraph * llama_context::graph_reserve(
 // PLE n-gram look-ahead
 //
 
+void llama_ple_hash_one(const llama_hparams & hparams, llama_token tok, const llama_token * prev, int64_t * ctx, int32_t * idx) {
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t n_heads  = hparams.ple_n_heads;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    const int64_t eos      = hparams.ple_eos_token_id;
+    const int64_t n_prev   = n_gram - 1;
+
+    // an EOS in the window resets everything at or before it
+    // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+    // the EOS of the token itself does not cut its own context, as in the reference
+    ctx[0] = tok;
+    bool cut = false;
+    for (int64_t s = 1; s < n_gram; ++s) {
+        // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
+        const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[n_prev - s];
+        cut = cut || t < 0 || t == eos;
+        ctx[s] = cut ? eos : t;
+    }
+
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            idx[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+        }
+    }
+}
+
 void llama_ple_hash(const llama_hparams & hparams, const llama_ubatch * ubatch, const llama_token * prev, int32_t * idx) {
     // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row for ggml_get_rows
     // stand in the image token id that the reference hashes, or EOS if the file has no such key
@@ -3068,44 +3149,115 @@ void llama_ple_hash(const llama_hparams & hparams, const llama_ubatch * ubatch, 
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
-    const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
     // the window of the current token, reused across the tokens instead of allocated per token
     std::vector<int64_t> ctx(n_gram);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        llama_ple_hash_one(hparams, tok_of(i), prev + i*n_prev, ctx.data(), idx + i*n_heads);
     }
 }
 
-void llama_ple_gather(const ggml_tensor * table, const int32_t * idx, size_t n_rows, float * dst) {
+void llama_ple_prefetch(const llama_model & model, llama_token tok, const llama_token * prev) {
+    // 只在 decode 直读档有意义：prefill 一次提交整批，用不着预测
+    if (!model.ple_direct || !model.ple_use_direct(1)) {
+        return;
+    }
+
+    const auto & hparams = model.hparams;
+    const ggml_tensor * table = model.per_layer_tok_embd;
+    if (table == nullptr) {
+        return;
+    }
+
+    auto & st = model.ple_pre;
+    const int64_t n_heads = hparams.ple_n_heads;
+
+    st.idx.resize(n_heads);
+    std::vector<int64_t> ctx(hparams.ple_ngram_size);
+    llama_ple_hash_one(hparams, tok, prev, ctx.data(), st.idx.data());
+
+    const size_t row_bytes = ggml_row_size(table->type, table->ne[0]);
+    st.raw.resize(n_heads * row_bytes);
+
+    std::vector<llama_io_req> reqs(n_heads);
+    for (int64_t i = 0; i < n_heads; ++i) {
+        GGML_ASSERT(st.idx[i] >= 0 && st.idx[i] < table->ne[1]);
+        reqs[i].offset = model.ple_direct_offs + (size_t) st.idx[i] * table->nb[1];
+        reqs[i].dst    = st.raw.data() + i*row_bytes;
+        reqs[i].len    = row_bytes;
+    }
+
+    model.ple_direct->submit(reqs, st.pending);
+    st.tok   = tok;
+    st.valid = true;
+}
+
+void llama_ple_gather(const llama_model & model, const ggml_tensor * table, const int32_t * idx, size_t n_rows, float * dst, int64_t n_tokens, const llama_token * tokens) {
     const auto * tt  = ggml_get_type_traits(table->type);
     const int64_t ne0 = table->ne[0];
+
+    static const bool ple_log = getenv("LLAMA_PLE_DIRECT_LOG") != nullptr;
+
+    if (model.ple_use_direct(n_tokens)) {
+        // fork: 并发直读。先把所有行读到一块连续 buffer，全部到齐后再反量化。
+        // 一行只有 72 bytes，但 NO_BUFFERING 要求按扇区读，所以 reader 内部每次读 4 KB。
+        const size_t row_bytes = ggml_row_size(table->type, table->ne[0]);
+
+        // MTP 预读命中：token 对上了，IO 已经在 verify 的 GPU 时间里做完
+        auto & pre = model.ple_pre;
+        if (pre.valid) {
+            if (n_tokens == 1 && tokens && pre.tok == tokens[0]) {
+                model.ple_direct->collect(pre.pending);
+                for (size_t i = 0; i < n_rows; ++i) {
+                    tt->to_float(pre.raw.data() + i*row_bytes, dst + i*ne0, ne0);
+                }
+                pre.valid = false;
+                return;
+            }
+            // 猜错了：取消在飞的那批，下面重新读正确的行
+            model.ple_direct->cancel(pre.pending);
+            pre.valid = false;
+        }
+
+        // fork: 去重。行号是 n-gram hash，自然语言里重复的 2/3-gram 不少，同一个行号只读一次，
+        // gather 时多处复用。submit 是当前瓶颈（实测占 prefill IO 的 96%），而它正比于读的行数。
+        std::vector<int32_t> uniq(idx, idx + n_rows);
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+
+        std::vector<uint32_t> slot_of(n_rows);
+        for (size_t i = 0; i < n_rows; ++i) {
+            GGML_ASSERT(idx[i] >= 0 && idx[i] < table->ne[1]);
+            slot_of[i] = (uint32_t) (std::lower_bound(uniq.begin(), uniq.end(), idx[i]) - uniq.begin());
+        }
+
+        std::vector<char>          raw(uniq.size() * row_bytes);
+        std::vector<llama_io_req>  reqs(uniq.size());
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            reqs[i].offset = model.ple_direct_offs + (size_t) uniq[i] * table->nb[1];
+            reqs[i].dst    = raw.data() + i*row_bytes;
+            reqs[i].len    = row_bytes;
+        }
+
+        const int64_t t_io0 = ple_log ? ggml_time_us() : 0;
+        model.ple_direct->read_multi(reqs);
+        const int64_t t_io1 = ple_log ? ggml_time_us() : 0;
+
+        for (size_t i = 0; i < n_rows; ++i) {
+            tt->to_float(raw.data() + (size_t) slot_of[i] * row_bytes, dst + i*ne0, ne0);
+        }
+
+        if (ple_log) {
+            const int64_t t_deq = ggml_time_us() - t_io1;
+            LLAMA_LOG_WARN("%s: direct gather %zu rows (%zu unique, %.1f%% dup): io %.2f ms, dequant %.2f ms\n",
+                    __func__, n_rows, uniq.size(), 100.0 * (1.0 - (double) uniq.size() / (double) n_rows),
+                    (t_io1 - t_io0) / 1000.0, t_deq / 1000.0);
+        }
+        return;
+    }
+
     const char * base = (const char *) table->data;
 
     for (size_t i = 0; i < n_rows; ++i) {
@@ -3202,12 +3354,12 @@ void llama_ple_lookahead::run() {
         llama_ple_hash(hparams, ub, prev.data(), plan.idx.data());
 
         // the page-in of the rows is issued a whole ubatch before they are needed
-        if (model.can_prefetch.count(table)) {
+        if (!model.ple_use_direct(ub->n_tokens) && model.can_prefetch.count(table)) {
             llama_prefetch_rows(table, plan.idx.data(), plan.idx.size());
         }
 
         plan.embd.resize(hparams.ple_head_dim * hparams.ple_n_heads * ub->n_tokens);
-        llama_ple_gather(table, plan.idx.data(), plan.idx.size(), plan.embd.data());
+        llama_ple_gather(model, table, plan.idx.data(), plan.idx.size(), plan.embd.data(), ub->n_tokens, ub->token);
 
         lock.lock();
 

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -41,6 +42,7 @@ struct llama_file {
 
     size_t read_alignment() const;
     bool has_direct_io() const;
+    const std::string & path() const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
@@ -92,3 +94,59 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 void llama_prefetch(llama_memory_ranges mr);
 
 size_t llama_path_max();
+
+// fork: 一次并发无缓冲读里的一项。offset/len 不要求对齐，reader 内部按扇区对齐后读再拷贝。
+struct llama_io_req {
+    size_t offset;
+    void * dst;
+    size_t len;
+};
+
+// fork: 一次异步提交的句柄。不透明：OVERLAPPED / event / staging 都藏在 .cpp 里，
+// 免得把 windows.h 带进 llama-mmap.h 的每个包含者。
+struct llama_io_pending {
+    llama_io_pending();
+    ~llama_io_pending();
+    llama_io_pending(llama_io_pending &&) noexcept;
+    llama_io_pending & operator=(llama_io_pending &&) noexcept;
+
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
+
+// fork: 并发无缓冲读。PLE 表的 gather 每次要 16 行（decode）到 21840 行（prefill），散落在整个
+// 10 GiB 表里，行号是 XOR hash，段内完全随机。走 mmap + PrefetchVirtualMemory 时，只要系统
+// 内存见底，OS 就把预取的页回收掉，gather 退化成逐行 page fault：实测 1869 page reads/sec、
+// 磁盘队列长度 0.43-0.58（QD≈1 串行），每 token 16 次串行 4K 读挂在关键路径上。
+//
+// 这里把同一批行用 OVERLAPPED 一次性提交给 NVMe 队列，句柄与扇区对齐逻辑与
+// llama_file::read_at_unbuffered 相同，区别只在并发：read_at_unbuffered 一次读一个。
+class llama_direct_reader {
+public:
+    llama_direct_reader();
+    ~llama_direct_reader();
+
+    llama_direct_reader(const llama_direct_reader &) = delete;
+    llama_direct_reader & operator=(const llama_direct_reader &) = delete;
+
+    // 打开 FILE_FLAG_NO_BUFFERING 句柄。失败返回 false，调用方回退到 mmap 路径。
+    bool open(const std::string & path);
+
+    // 并发读完所有请求后返回。线程安全：每次调用自建 slot，不共享 staging buffer。
+    void read_multi(const std::vector<llama_io_req> & reqs);
+
+    // 提交后立即返回，IO 在飞行中，之后用 collect() 收割。
+    // 给"先提交 IO，再让 GPU 算别的"用：MTP verify 要跑 ~9 ms，150 us 的 IO 完全藏得住。
+    void submit(const std::vector<llama_io_req> & reqs, llama_io_pending & out);
+    void collect(llama_io_pending & p);
+
+    // 丢弃一批在飞的 IO（MTP 预读猜错时用），等它们真正结束才返回，之后 pending 可安全复用
+    void cancel(llama_io_pending & p);
+
+    size_t alignment() const;
+    const std::string & path() const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};

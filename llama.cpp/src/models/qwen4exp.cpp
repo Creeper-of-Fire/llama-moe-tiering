@@ -1458,13 +1458,13 @@ void llm_graph_input_qwen4exp_ple::gather_sync(const llama_ubatch * ubatch, std:
 
     ggml_tensor * ple = model.per_layer_tok_embd;
 
-    if (model.can_prefetch.count(ple)) {
+    if (!model.ple_use_direct(n_tokens) && model.can_prefetch.count(ple)) {
         llama_prefetch_rows(ple, idx.data(), idx.size());
     }
 
     // fork: the graph holds the gathered rows, not a get_rows of the 20 GiB table
     rows.resize(hparams.ple_head_dim * n_heads * n_tokens);
-    llama_ple_gather(ple, idx.data(), idx.size(), rows.data());
+    llama_ple_gather(model, ple, idx.data(), idx.size(), rows.data(), n_tokens, ubatch->token);
 }
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {

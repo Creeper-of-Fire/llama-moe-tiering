@@ -112,9 +112,24 @@ struct llama_model_loader {
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
+        // fork: 某个 lazy tensor 落在哪个文件的哪个偏移。直读要靠它把行号换算成文件偏移
+        bool locate(const ggml_tensor * t, uint32_t & idx, size_t & offs) const;
+
+        // fork: 这些 tensor 走并发直读——既不 mmap 也不 load_all_data，gather 时按行从文件读。
+        // 只有全开档（LLAMA_PLE_DIRECT_IO=1）会进来：prefill/decode 分档还需要 mmap 给另一档用。
+        bool is_direct(const ggml_tensor * t) const {
+            return direct_tensors.count(ggml_get_name(t)) > 0;
+        }
+
+        bool any_direct() const {
+            return !direct_tensors.empty();
+        }
+
     private:
-        std::map<uint32_t, llama_mmap::ranges> ranges;
-        std::set<std::string>                  tensors;
+        std::map<uint32_t, llama_mmap::ranges>             ranges;
+        std::set<std::string>                              tensors;
+        std::set<std::string>                              direct_tensors;
+        std::map<std::string, std::pair<uint32_t, size_t>> where;
     } lazy;
 
     llama_files files;

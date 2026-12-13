@@ -30,8 +30,18 @@ struct llama_ple_plan {
 // prev holds the ple_ngram_size - 1 predecessors of every token, oldest first
 void llama_ple_hash(const llama_hparams & hparams, const llama_ubatch * ubatch, const llama_token * prev, int32_t * idx);
 
-// gather and dequantize the rows of a host table into f32, one row after the other
-void llama_ple_gather(const ggml_tensor * table, const int32_t * idx, size_t n_rows, float * dst);
+// fork: 单个 token 的行号。批量版与 MTP 预读版共用这一份，保证两边算出来的行号一定一致。
+// ctx 是 n_gram 长的工作区，idx 写 n_heads 项；prev 是 oldest-first 的前驱
+void llama_ple_hash_one(const llama_hparams & hparams, llama_token tok, const llama_token * prev, int64_t * ctx, int32_t * idx);
+
+// fork: MTP 预读——为候选 token 提前提交 PLE 行的 IO，提交后立即返回。
+// 只在 decode 直读档有意义：prefill 一次提交整批，不需要预测
+void llama_ple_prefetch(const llama_model & model, llama_token tok, const llama_token * prev);
+
+// gather and dequantize the rows of a host table into f32, one row after the other.
+// when model.ple_direct is set the rows are read straight from the file with concurrent unbuffered
+// I/O instead of being gathered from the mmap'd pages
+void llama_ple_gather(const llama_model & model, const ggml_tensor * table, const int32_t * idx, size_t n_rows, float * dst, int64_t n_tokens, const llama_token * tokens);
 
 class llama_ple_lookahead {
 public:

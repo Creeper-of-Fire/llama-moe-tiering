@@ -1886,6 +1886,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
         can_prefetch.insert(per_layer_tok_embd);
+
+        // fork: LLAMA_PLE_DIRECT_IO 走并发无缓冲直读，绕开 mmap + page cache。
+        // 取值：prefill（只多 token 的 batch）/ decode / 1（=all）/ 0（关）。
+        // 解析与 loader 共用 llama_ple_direct_mode()，两边判定必须一致。
+        ple_direct_mode = llama_ple_direct_mode();
+        if (ple_direct_mode != 0) {
+            uint32_t file_idx = 0;
+            size_t   offs     = 0;
+            if (ml.lazy.locate(per_layer_tok_embd, file_idx, offs) && file_idx < ml.files.size()) {
+                auto reader = std::make_unique<llama_direct_reader>();
+                if (reader->open(ml.files[file_idx]->path())) {
+                    ple_direct      = std::move(reader);
+                    ple_direct_offs = offs;
+                }
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_PLE_DIRECT_IO is set but '%s' has no recorded file offset, staying on mmap\n",
+                        __func__, per_layer_tok_embd->name);
+            }
+        }
     }
 
     // Tied NVFP4 output is valid when no separate LM-head scale tensors are present.
@@ -1944,7 +1963,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         std::vector<ggml_backend_buffer_ptr> bufs;
 
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
-        const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+        // fork: 直读档下 lazy ctx 里全是直读 tensor，没有任何映射可走，
+        // 不能再进 mmap buffer 分支（那边会 get_mapping_range，而 mappings 是空的）
+        const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc && !ml.lazy.any_direct();
 
         // opt-in: weights of non-CPU devices are copied into backend-owned buffers instead of wrapping the mmap
         const bool own_weights = getenv("LLAMA_GPU_OWN_WEIGHTS") != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && !is_lazy_mapped;

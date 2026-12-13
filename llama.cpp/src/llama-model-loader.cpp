@@ -610,7 +610,8 @@ llama_model_loader::llama_model_loader(
 
     tensor_buft_overrides = param_tensor_buft_overrides_p;
 
-    this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
+    this->use_mmap      = (load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO)
+                          && llama_ple_direct_mode() != 3;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
 
     if (!fname.empty()) {
@@ -1242,13 +1243,32 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     }
 
     if (w) {
-        ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
         tensors.insert(name);
+        where[name] = { w->idx, w->offs };
+
+        if (llama_ple_direct_mode() == 3) {
+            // fork: 全开档下整个文件都不能有 mmap section。实测进程里只要存在 section，
+            // OVERLAPPED 并发 unbuffered 读就被串行化（同一文件 QD 1 的 115 us vs QD 512 的 101 us；
+            // 换成读另一个文件也一样 92 us vs 47 us）。所以 PLE 既不映射也不加载。
+            direct_tensors.insert(name);
+        } else {
+            ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+        }
 
         LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
                 __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
     }
 
+    return true;
+}
+
+bool llama_model_loader::lazy_read::locate(const ggml_tensor * t, uint32_t & idx, size_t & offs) const {
+    const auto it = where.find(ggml_get_name(t));
+    if (it == where.end()) {
+        return false;
+    }
+    idx  = it->second.first;
+    offs = it->second.second;
     return true;
 }
 
@@ -1809,6 +1829,12 @@ bool llama_model_loader::load_all_data(
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
+            continue;
+        }
+
+        // fork: 直读的 PLE tensor 不加载。gather 时按行号直接从文件读，
+        // 这里既没有 mmap 可取，也没有必要把 10.73 GiB 读进内存。
+        if (lazy.is_direct(cur)) {
             continue;
         }
 

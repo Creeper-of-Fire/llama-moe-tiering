@@ -20,6 +20,23 @@ struct llama_logger_state {
 
 static llama_logger_state g_logger_state;
 
+int llama_ple_direct_mode() {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_PLE_DIRECT_IO");
+        if (e == nullptr) {
+            return 0;
+        }
+        if (strcmp(e, "prefill") == 0) {
+            return 1;
+        }
+        if (strcmp(e, "decode") == 0) {
+            return 2;
+        }
+        return atoi(e) != 0 ? 3 : 0;
+    }();
+    return mode;
+}
+
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
         return;
