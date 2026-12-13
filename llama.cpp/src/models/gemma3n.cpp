@@ -37,6 +37,10 @@ void llama_model_gemma3n::load_arch_tensors(llama_model_loader &) {
     altup_unembd_proj = create_tensor(tn(LLM_TENSOR_ALTUP_UNEMBD_PROJ, "weight"), {n_embd, n_embd, n_altup - 1}, 0);
 
     per_layer_tok_embd   = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), {n_embd_altup * n_layer, n_vocab}, 0);
+    if (per_layer_tok_embd) {
+        // 本 fork 的 PLE n-gram 直读路径只适配了 qwen4exp；gemma 的 PLE 表走 ggml_get_rows，尚未适配且已知是错的，加载期直接失败
+        throw std::runtime_error("this fork does not support the gemma3n PLE path: per_layer_tok_embd is gathered with ggml_get_rows and has not been adapted to the fork's PLE n-gram direct-read path; use a model with the qwen4exp architecture instead");
+    }
     per_layer_model_proj = create_tensor(tn(LLM_TENSOR_PER_LAYER_MODEL_PROJ, "weight", 0), {n_embd, n_embd_altup * n_layer}, 0);
     per_layer_proj_norm  = create_tensor(tn(LLM_TENSOR_PER_LAYER_PROJ_NORM,  "weight", 0), {n_embd_altup}, 0);
 
