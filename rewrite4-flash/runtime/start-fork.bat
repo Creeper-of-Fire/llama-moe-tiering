@@ -47,7 +47,9 @@ REM R4F_UB      : physical batch (ubatch).
 REM R4F_SPEC    : speculative decoding type, none / draft-mtp.
 REM R4F_SPEC_ARGS : extra speculative switches, empty means the llama.cpp defaults.
 REM R4F_KV_ARGS : extra KV quantisation switches, empty means f16.
-REM R4F_PLE_DIRECT : 1 = read the PLE n-gram table straight from the file, 0 = mmap.
+REM R4F_PLE_DIRECT : legacy knob, kept only so old scripts still run. The PLE table has one
+REM                 path now (concurrent unbuffered direct read); =0 has no effect, it only logs a
+REM                 WARN and the table is still read directly.
 REM
 REM NOTE: keep this file ASCII-only. cmd reads it with the OEM code page (936 here), and a
 REM UTF-8 three-byte Chinese character splits into two bytes plus a stray trailing byte that
@@ -74,13 +76,18 @@ if defined R4F_CUDA_DIR set "PATH=%R4F_CUDA_DIR%\bin;%R4F_CUDA_DIR%\bin\x64;%PAT
 REM MoE cache hit-rate logging, every 240 lookups.
 set LLAMA_MOE_CACHE_LOG=240
 
-REM LLAMA_MOE_PRIVATE_EXPERTS >= 1000000 = all layers. Without it the loader keeps the experts
-REM mmap'd from the GGUF file (llama-model-loader.cpp:1343), so they are never really page-locked
-REM and the uploads run at 5..16 GB/s instead of the full PCIe bandwidth. It also disables the
-REM GPU-side MoE cache lookup (init_fetch) and with it the "mismatched hits" detector.
+REM LLAMA_MOE_PRIVATE_EXPERTS = N keeps the experts of the first N layers page-locked in host
+REM RAM (cudaMallocHost); >= 1000000 = all layers, and it mirrors -ncmoe. NOTE: the mmap era is
+REM over -- the loader has no file-backed branch any more, so leaving this unset (or 0) no longer
+REM keeps the experts mapped from the GGUF: they go to the pinned host buffer type as well. The
+REM old "never really page-locked, uploads at 5..16 GB/s, GPU-side MoE cache lookup (init_fetch)
+REM and mismatched hits detector off" outcome belonged to the removed mmap path, not to this
+REM variable, and llama-model-loader.cpp:1343 no longer points at that code.
 set LLAMA_MOE_PRIVATE_EXPERTS=%R4F_PRIVATE%
 
-REM PLE n-gram table: 1 = concurrent unbuffered read straight from the GGUF, 0 = mmap.
+REM PLE n-gram table: always read with the concurrent unbuffered reader straight from the
+REM GGUF -- the mmap fallback was removed, so there is nothing left to select. LLAMA_PLE_DIRECT_IO
+REM is still exported for old scripts, but its value switches nothing: =0 only logs a WARN.
 REM See the measured rationale further down. LLAMA_PLE_DIRECT_LOG=1 prints the per-gather
 REM micro-timings (submit / collect split, unique row count, early-submit coverage).
 set LLAMA_PLE_DIRECT_IO=%R4F_PLE_DIRECT%
@@ -128,8 +135,10 @@ REM         forward streams experts over PCIe. Drafting 1 token instead of 3, an
 REM         probabilistically, is what makes the accepted tokens pay for that forward.
 REM         MTP needs 0.25 GiB of page-locked memory for its draft context, which is what
 REM         pushes ncmoe 32 over the 14.60 GiB wall.
-REM R4F_PLE_DIRECT=1 : MEASURED, and now the default. The PLE table is 10.73 GiB; over mmap
-REM         Windows keeps about 5.2 GiB of its pages resident in the process working set.
+REM R4F_PLE_DIRECT=1 : MEASURED, and since the mmap loading path was removed it is the only
+REM         path left -- the mmap arm below is historical reference data measured BEFORE that
+REM         removal, it can no longer be selected. The PLE table is 10.73 GiB; over mmap Windows
+REM         kept about 5.2 GiB of its pages resident in the process working set.
 REM         (Cache Bytes reads ~39 MiB and looks harmless, but it does not count mapped file
 REM         pages -- the working set does.) On a 31 GB box that is 5.2 GiB of RAM you could
 REM         spend on anything else. Direct read drops it to 0, at no measurable cost:
@@ -146,7 +155,18 @@ REM         picked by n_tokens: 4 threads for a 16-row decode, 8 for verify and 
 REM         On a slower drive the trade gets worse in absolute terms -- the 18 us mmap gather
 REM         of 16 rows becomes ~210 us of real disk reads, i.e. the decode cost scales with
 REM         drive latency -- but submit is CPU-bound and fixed, so the pool saves the same
-REM         255 ms on a slow drive too. Set R4F_PLE_DIRECT=0 to go back to mmap.
+REM         255 ms on a slow drive too. No way back: R4F_PLE_DIRECT / LLAMA_PLE_DIRECT_IO=0
+REM         only logs a WARN, the table is still read directly.
+REM LLAMA_PLE_CACHE_MIB : page-level cache in front of that direct reader, default 0 = OFF (the
+REM         table is then gathered row by row with the concurrent direct reader). MEASURED on this
+REM         box (RTX 4080 SUPER + Predator GM7 NVMe) as a net loss: decode -0.99%, CI95
+REM         [-1.49, -0.89], 12 of 12 samples slower; prefill and TTFT not significant. Decode is
+REM         8.4 ms per token and PLE IO is only 0.21 ms of it, so the hit-rate upside is capped at
+REM         2.5% and never pays for the bookkeeping (page lookup, slot allocation, clock eviction,
+REM         mutex, 4032 B page copies instead of 72 B rows). On a slow disk (HDD / slow SATA /
+REM         entry-level NVMe) that IO grows to milliseconds and the trade flips, so the knob stays:
+REM         set LLAMA_PLE_CACHE_MIB=4096. Hit rate is roughly budget / table size (2 GiB -> 17%,
+REM         4 GiB -> 35%, 8 GiB -> 70%). Prefill (n_tokens > 1) never uses the cache, by design.
 REM -ncmoe 31 : MEASURED optimum. Page-locking caps at 14.60 GiB on a 31 GB box (WDDM to
 REM         CUDA interop, about 47% of RAM), and the MTP draft context takes another 0.25 GiB
 REM         of it when speculation is on. Swept over 12 real requests each, decode mean:
