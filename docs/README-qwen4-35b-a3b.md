@@ -73,7 +73,7 @@ qwen4-35b-a3b\runtime\start-fork.bat
 | `--moe-cache-mib` | 8192 | banks 预算。实测 3.5 → 4.1 GiB 对 decode 提速为 **0**，说明当前命中率下已饱和 |
 | `--ctx-checkpoints` | 0 | 不加会为每个 prompt 建 32×63 MiB 的 KV 拷贝（约 2 GB）。16k prompt 实测 2733.1 → 3188.4 t/s（**+16.7%**） |
 | `-ctk/-ctv` | q8_0 | 量化 KV，−1.3% 速度换 −42% 上下文占用 |
-| `--spec-type` | none | ngram ×5 与 draft-mtp 全部实测净负收益 |
+| `--spec-type` | **draft-mtp** | 必须配 `--spec-draft-sampling probabilistic --spec-draft-p-min 0 --spec-draft-n-max 1`。12 条真实改写请求 decode 均值：默认的 greedy + n_max 3 是 93.96，spec=none 是 109.43，配齐这三个参数是 **118.48**。draft head 每草一个 token 就要一次 forward，而这里每次 forward 都要跨 PCIe 搬专家，所以草 1 个 token + 概率采样才能让接受的 token 挣回这次 forward 的成本 |
 | `--parallel` | 1 | 单 slot。多 slot 会把 KV cache 切成多份，挤掉专家 |
 
 #### 关于 `-ncmoe` 的设置方式
@@ -139,7 +139,37 @@ decode 74.0 → 73.3 t/s 完全不受影响（decode 阶段不碰视觉编码器
 | `--no-kv-offload` / `-nkvo 1` | 触发 `llama-moe-cache.cpp:2229` 断言 |
 | `-b 1` | `get_sub_batch: failed to add token 0 at index 1` |
 | ubatch ≥ 32768 | `mmid.cu:145` 共享内存断言 |
-| `--load-mode dio` | 实测 PLE 工作集仅 1.15 KB/token，direct I/O 无收益 |
+| `--load-mode dio` | 旧结论「direct I/O 无收益」已被推翻：PLE 直读（`LLAMA_PLE_DIRECT_IO=1`）实测省 5.2 GiB 驻留，代价 decode −2.3%、TTFT 持平，见下节 |
+
+### PLE 直读（`LLAMA_PLE_DIRECT_IO=1`，推荐）
+
+PLE 表 10.73 GiB。走 mmap 时 Windows 会把约 **5.2 GiB** 的页留在进程工作集里
+（`Cache Bytes` 计数器显示只有 ~39 MiB，那是错的——它不统计 mapped file pages，工作集才对）。
+31 GB 的机器上，这 5.2 GiB 可以拿去做任何别的事。
+
+直读（并发 unbuffered read，完全不建 mmap）把它降到 0：
+
+| | decode 均值 | decode 中位 | prefill | TTFT | PLE 驻留 |
+|---|---|---|---|---|---|
+| mmap | 118.32 | 118.16 | 1616.7 | 830.2 ms | 5.2 GiB |
+| **直读** | 115.60 | 116.54 | 1625.2 | 827.3 ms | **0** |
+
+12 条真实改写请求，seed 20261213，逐条配对：decode −2.72 t/s（CI −4.05..−1.39，11 对里 1 对更快），
+TTFT −2.87 ms（CI −23.98..18.24，不显著）。
+
+**两个必要条件**，都是实测踩出来的：
+
+1. **整个文件不能有 mmap section**。进程里只要存在 section，所有 OVERLAPPED 并发读都被串行化，
+   连读另一个不相干的文件也一样（47.8 → 92.4 μs/read）。所以全开档下 PLE 既不映射也不加载。
+2. **submit 走常驻线程池**。每批新建 4 个线程反而更慢（27k 行 prefill：827 ms vs 常驻池 87 ms）。
+
+可调项：`LLAMA_PLE_DIRECT_QD`（默认 512）、`LLAMA_PLE_DIRECT_THREADS`（默认 4）、
+`LLAMA_PLE_DIRECT_STAGE_MIB`（默认 128）、`LLAMA_PLE_DIRECT_UBATCH`（默认 0 = 不拆 ubatch；
+实测拆成 512 会让 TTFT 从 1147 ms 恶化到 3100–4000 ms，因为 MTP 的 catch-up 按 ubatch 触发）。
+`LLAMA_PLE_DIRECT_LOG=1` 打印每次 gather 的微时序（submit/collect 拆分、unique 行数、提前提交覆盖）。
+
+> mmap 这条路之后大概率会砍掉，换成我们自己的缓存机制——能控制驻留量，而不是交给 OS 决定。
+> 在那之前 `R4F_PLE_DIRECT=0` 仍可回退到 mmap。
 
 ## 实测 bench
 

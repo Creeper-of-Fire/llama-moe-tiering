@@ -326,8 +326,24 @@ Qwen3.8-Flash-Next 在第 1 层有一个 n-gram embedding 表（51.2 B 元素）
 | 把 PLE 表清零 | 贡献恰好为 0（emb=0 -> key=0 -> s=0 -> gate=0.5 -> value=0） |
 | PLE 是 mmap | **只被 gather 到的 n-gram 行会缺页**，不是 26.82 GiB 常驻 |
 
-实测：PLE + 其他非专家部分合计只占 **~4.8 GB** 工作集。
-所以**不要动 PLE**——它不是内存瓶颈，也不是性能瓶颈。
+实测：PLE + 其他非专家部分合计只占 **~4.8 GB** 工作集（Qwen4-35B 上 PLE 单独约 5.2 GiB 常驻）。
+
+早期结论是「**不要动 PLE**——它不是内存瓶颈，也不是性能瓶颈」，**这条已被推翻**：
+直读（`LLAMA_PLE_DIRECT_IO=1`，并发 unbuffered read，完全不建 mmap）把 PLE 驻留降到 0，
+代价是 decode −2.3%、TTFT 持平（12 条真实改写请求，逐条配对：decode −2.72 t/s，
+CI −4.05..−1.39；TTFT −2.87 ms，CI −23.98..18.24，不显著）。
+
+实现要点（`src/llama-mmap.cpp` 的 `llama_direct_reader`）：
+
+| 机制 | 作用 |
+|---|---|
+| 整个文件不建 mmap | 进程里只要有 section，所有 OVERLAPPED 并发读都被串行化，连读另一个文件也一样（47.8 → 92.4 μs/read） |
+| 常驻线程池并行 submit | 每批新建线程反而更慢（27k 行 prefill：827 ms vs 常驻池 87 ms） |
+| 按行号去重 | prefill 31616 行里 14.7% 重复，submit 是瓶颈时直接省这部分 |
+| `apply()` 之后提前提交 | IO 与 graph build、以及 `set_inputs` 前那次 `sched_synchronize` 重叠 |
+| `LLAMA_PLE_DIRECT_IO` 分档 | `prefill` / `decode` / `1`(=全开) / `0`(=mmap)；全开档才不建 mmap |
+
+> mmap 这条路之后大概率会砍掉，换成我们自己的缓存机制——能控制驻留量，而不是交给 OS 决定。
 
 PLE 的一个细节：它按 n-gram 前缀做随机行访问，
 所以 `src/llama-mmap.cpp` 加了预取（`LLAMA_PREFETCH_TOUCH`），

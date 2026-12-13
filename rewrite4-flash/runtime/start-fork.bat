@@ -45,7 +45,9 @@ REM R4F_CTX     : context size. Real rewrite traffic peaks near 10k tokens.
 REM R4F_BATCH   : logical batch.
 REM R4F_UB      : physical batch (ubatch).
 REM R4F_SPEC    : speculative decoding type, none / draft-mtp.
+REM R4F_SPEC_ARGS : extra speculative switches, empty means the llama.cpp defaults.
 REM R4F_KV_ARGS : extra KV quantisation switches, empty means f16.
+REM R4F_PLE_DIRECT : 1 = read the PLE n-gram table straight from the file, 0 = mmap.
 REM
 REM NOTE: keep this file ASCII-only. cmd reads it with the OEM code page (936 here), and a
 REM UTF-8 three-byte Chinese character splits into two bytes plus a stray trailing byte that
@@ -55,8 +57,10 @@ if not defined R4F_PRIVATE set "R4F_PRIVATE=31"
 if not defined R4F_CTX     set "R4F_CTX=16384"
 if not defined R4F_BATCH   set "R4F_BATCH=8192"
 if not defined R4F_UB      set "R4F_UB=4096"
-if not defined R4F_SPEC    set "R4F_SPEC=none"
+if not defined R4F_SPEC    set "R4F_SPEC=draft-mtp"
+if not defined R4F_SPEC_ARGS set "R4F_SPEC_ARGS=--spec-draft-sampling probabilistic --spec-draft-p-min 0 --spec-draft-n-max 1"
 if not defined R4F_KV_ARGS set "R4F_KV_ARGS="
+if not defined R4F_PLE_DIRECT set "R4F_PLE_DIRECT=1"
 
 set http_proxy=
 set https_proxy=
@@ -75,6 +79,11 @@ REM mmap'd from the GGUF file (llama-model-loader.cpp:1343), so they are never r
 REM and the uploads run at 5..16 GB/s instead of the full PCIe bandwidth. It also disables the
 REM GPU-side MoE cache lookup (init_fetch) and with it the "mismatched hits" detector.
 set LLAMA_MOE_PRIVATE_EXPERTS=%R4F_PRIVATE%
+
+REM PLE n-gram table: 1 = concurrent unbuffered read straight from the GGUF, 0 = mmap.
+REM See the measured rationale further down. LLAMA_PLE_DIRECT_LOG=1 prints the per-gather
+REM micro-timings (submit / collect split, unique row count, early-submit coverage).
+set LLAMA_PLE_DIRECT_IO=%R4F_PLE_DIRECT%
 
 REM Sampling lives in the client, not here. The model card is emphatic that top_p / top_k are
 REM what trigger the occasional grammar faults on this base: send temperature 0.90, min_p 0.08,
@@ -103,14 +112,33 @@ REM KV left at f16 : MEASURED. q8_0 costs 2.1% decode (91.96 vs 93.96 t/s, 12-re
 REM         everything else equal) and buys -42% context. At 16k the KV is only about 0.67 GiB,
 REM         so quantising saves 0.29 GiB and costs 2.1% of decode -- a bad trade when decode is
 REM         99% of the load. Set R4F_KV_ARGS="-ctk q8_0 -ctv q8_0" to compare.
-REM --spec-type none : MEASURED, not assumed. The model card advertises a native MTP k=2 head
-REM         with an acceptance of about 2.0, and that number holds here (mean len 1.99-2.14 over
-REM         12 real rewrite requests). It is still a net loss on this runtime: with 31 expert
-REM         layers pinned and the rest streaming over PCIe, the draft head's own forward costs
-REM         more than the speculation saves. 12-request decode mean, everything else equal:
-REM         draft-mtp 93.96 t/s vs none 109.29 t/s, i.e. +16.3% for turning it OFF.
-REM         MTP also needs 0.25 GiB of page-locked memory for its draft context, which is what
+REM --spec-type draft-mtp : MEASURED, not assumed. The model card advertises a native MTP
+REM         k=2 head with an acceptance of about 2.0, and that number holds here (mean len
+REM         1.99-2.14 over 12 real rewrite requests). It is a net loss only with llama.cpp's
+REM         default draft settings, which are greedy sampling with n_max 3. 12-request decode
+REM         mean, everything else equal:
+REM           spec=none                                             109.43
+REM           spec=draft-mtp, defaults (greedy, n_max 3)            93.96
+REM           spec=draft-mtp, probabilistic + p-min 0 + n-max 1     118.48   <- shipped
+REM         The draft head costs one forward per drafted token, and on this runtime every
+REM         forward streams experts over PCIe. Drafting 1 token instead of 3, and sampling it
+REM         probabilistically, is what makes the accepted tokens pay for that forward.
+REM         MTP needs 0.25 GiB of page-locked memory for its draft context, which is what
 REM         pushes ncmoe 32 over the 14.60 GiB wall.
+REM R4F_PLE_DIRECT=1 : MEASURED, and now the default. The PLE table is 10.73 GiB; over mmap
+REM         Windows keeps about 5.2 GiB of its pages resident in the process working set.
+REM         (Cache Bytes reads ~39 MiB and looks harmless, but it does not count mapped file
+REM         pages -- the working set does.) On a 31 GB box that is 5.2 GiB of RAM you could
+REM         spend on anything else. Direct read drops it to 0:
+REM           mmap   : decode 118.32 t/s, TTFT 830.2 ms, 5.2 GiB resident
+REM           direct : decode 115.60 t/s, TTFT 827.3 ms, 0 resident
+REM         12 real requests, seed 20261213, paired: decode -2.72 t/s (CI -4.05..-1.39, 11 pairs,
+REM         1 of 11 faster), TTFT -2.87 ms (CI -23.98..18.24, not significant).
+REM         Two things make it work. The file must not be mmapped at all: a single section on
+REM         it serialises every OVERLAPPED read in the process, even reads of an unrelated
+REM         file (measured 47.8 -> 92.4 us/read). And submit runs on a persistent thread pool;
+REM         creating 4 threads per batch cost more than the reads (827 vs 87 ms on a 27k-row
+REM         prefill). Set R4F_PLE_DIRECT=0 to go back to mmap.
 REM -ncmoe 31 : MEASURED optimum. Page-locking caps at 14.60 GiB on a 31 GB box (WDDM to
 REM         CUDA interop, about 47% of RAM), and the MTP draft context takes another 0.25 GiB
 REM         of it when speculation is on. Swept over 12 real requests each, decode mean:
@@ -131,7 +159,7 @@ REM R4F_PRIVATE / R4F_KV_ARGS with bench/scripts/run_bench_realload.py before tr
   -c %R4F_CTX% %R4F_KV_ARGS% ^
   -b %R4F_BATCH% -ub %R4F_UB% ^
   --moe-cache-mib 8192 ^
-  --spec-type %R4F_SPEC% ^
+  --spec-type %R4F_SPEC% %R4F_SPEC_ARGS% ^
   --ctx-checkpoints 0 ^
   --parallel 1 ^
   --jinja ^
