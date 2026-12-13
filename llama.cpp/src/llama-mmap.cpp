@@ -25,9 +25,6 @@
     #endif
     #include <io.h>
 
-#    define llama_mmap_ftell _ftelli64
-#    define llama_mmap_fseek _fseeki64
-
 // TODO: consider moving to llama-impl.h if needed in more places
 static std::string llama_format_win_err(DWORD err) {
     LPSTR buf;
@@ -335,112 +332,6 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
 
-// llama_mmap
-
-// merge `ranges` and return their complement within [0, limit)
-static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t limit) {
-    llama_mmap::ranges res;
-    std::sort(ranges.begin(), ranges.end());
-
-    size_t pos = 0;
-    for (const auto & range : ranges) {
-        const size_t beg = std::min(range.first,  limit);
-        const size_t end = std::min(range.second, limit);
-        if (beg > pos) {
-            res.emplace_back(pos, beg);
-        }
-        pos = std::max(pos, end);
-    }
-    if (pos < limit) {
-        res.emplace_back(pos, limit);
-    }
-
-    return res;
-}
-
-struct llama_mmap::impl {
-    HANDLE hMapping = nullptr;
-
-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
-        GGML_UNUSED(numa);
-
-        size = file->size();
-
-        HANDLE hFile = (HANDLE) _get_osfhandle(file->file_id());
-
-        hMapping = CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
-
-        if (hMapping == NULL) {
-            DWORD error = GetLastError();
-            throw std::runtime_error(format("CreateFileMappingA failed: %s", llama_format_win_err(error).c_str()));
-        }
-
-        addr = MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0);
-        DWORD error = GetLastError();
-
-        if (addr == NULL) {
-            CloseHandle(hMapping);
-            throw std::runtime_error(format("MapViewOfFile failed: %s", llama_format_win_err(error).c_str()));
-        }
-
-        if (prefetch > 0) {
-            BOOL (WINAPI *pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-            HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-
-            pPrefetchVirtualMemory = (decltype(pPrefetchVirtualMemory))(void *) GetProcAddress(hKernel32, "PrefetchVirtualMemory");
-
-            if (pPrefetchVirtualMemory) {
-                std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
-                for (const auto & range : ranges_complement(lazy_ranges, std::min(size, prefetch))) {
-                    WIN32_MEMORY_RANGE_ENTRY entry;
-                    entry.VirtualAddress = (char *) addr + range.first;
-                    entry.NumberOfBytes  = (SIZE_T) (range.second - range.first);
-                    entries.push_back(entry);
-                }
-                if (!entries.empty() &&
-                        !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
-                    LLAMA_LOG_WARN("warning: PrefetchVirtualMemory failed: %s\n",
-                            llama_format_win_err(GetLastError()).c_str());
-                }
-            }
-        }
-    }
-
-    void unmap_fragment(size_t first, size_t last) {
-        GGML_UNUSED(first);
-        GGML_UNUSED(last);
-    }
-
-    ~impl() {
-        if (hMapping) {
-            if (addr) {
-                if (!UnmapViewOfFile(addr)) {
-                    LLAMA_LOG_WARN("warning: UnmapViewOfFile failed: %s\n",
-                            llama_format_win_err(GetLastError()).c_str());
-                }
-            }
-            if (!CloseHandle(hMapping)) {
-                LLAMA_LOG_WARN("warning: CloseHandle failed: %s\n",
-                        llama_format_win_err(GetLastError()).c_str());
-            }
-        }
-    }
-
-    void * addr;
-    size_t size;
-};
-
-llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
-        const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
-llama_mmap::~llama_mmap() = default;
-
-size_t llama_mmap::size() const { return pimpl->size; }
-void * llama_mmap::addr() const { return pimpl->addr; }
-
-void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
-
-const bool llama_mmap::SUPPORTED  = true;
-
 // llama_mlock
 
 struct llama_mlock::impl {
@@ -521,65 +412,6 @@ void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
 
 const bool llama_mlock::SUPPORTED = true;
-
-void llama_prefetch(llama_memory_ranges mr) {
-    if (mr.empty()) {
-        return;
-    }
-
-    using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-    static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
-    if (!pPrefetchVirtualMemory) {
-        return;
-    }
-
-    static const long page_size = [] {
-        SYSTEM_INFO info;
-        GetSystemInfo(&info);
-        return (long) info.dwPageSize;
-    }();
-    if (page_size <= 0) {
-        return;
-    }
-
-    const size_t page = (size_t) page_size;
-    std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
-        return (uintptr_t) a.addr < (uintptr_t) b.addr;
-    });
-
-    uintptr_t begin = 0, end = 0;
-    // collect the mr and prefetch them in one call, so the reads can be issued concurrently
-    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
-    auto prefetch = [&]() {
-        entries.push_back({ (PVOID) begin, (SIZE_T) (end - begin) });
-        return true;
-    };
-    for (const auto & range : mr) {
-        if (!range.addr || range.size == 0) {
-            continue;
-        }
-        const uintptr_t pointer = (uintptr_t) range.addr;
-        const uintptr_t first = pointer / page * page;
-        const uintptr_t last = (pointer + range.size + page - 1) / page * page;
-        if (end && first > end) {
-            if (!prefetch()) {
-                return;
-            }
-            end = 0;
-        }
-        if (!end) {
-            begin = first;
-        }
-        end = std::max(end, last);
-    }
-    if (end) {
-        prefetch();
-    }
-    if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
-        LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
-                llama_format_win_err(GetLastError()).c_str());
-    }
-}
 
 size_t llama_path_max() {
     return PATH_MAX;

@@ -11,11 +11,9 @@
 #define LLAMA_DIRECT_IO_BUFFER_SIZE (64 * 1024 * 1024)
 
 struct llama_file;
-struct llama_mmap;
 struct llama_mlock;
 
 using llama_files  = std::vector<std::unique_ptr<llama_file>>;
-using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
 using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 
 struct llama_file {
@@ -48,27 +46,6 @@ private:
     std::unique_ptr<impl> pimpl;
 };
 
-struct llama_mmap {
-    // list of [first, last) byte ranges within a file
-    using ranges = std::vector<std::pair<size_t, size_t>>;
-
-    llama_mmap(const llama_mmap &) = delete;
-    llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
-               const ranges & lazy_ranges = {});
-    ~llama_mmap();
-
-    size_t size() const;
-    void * addr() const;
-
-    void unmap_fragment(size_t first, size_t last);
-
-    static const bool SUPPORTED;
-
-private:
-    struct impl;
-    std::unique_ptr<impl> pimpl;
-};
-
 struct llama_mlock {
     llama_mlock();
     ~llama_mlock();
@@ -82,16 +59,6 @@ private:
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
-
-struct llama_memory_range {
-    const void * addr;
-    size_t size;
-};
-
-using llama_memory_ranges = std::vector<llama_memory_range>;
-
-// Prefetch the host pages covering these memory ranges.
-void llama_prefetch(llama_memory_ranges mr);
 
 size_t llama_path_max();
 

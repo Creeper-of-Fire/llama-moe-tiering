@@ -90,7 +90,8 @@ size_t llama_max_tensor_buft_overrides() {
 }
 
 bool llama_supports_mmap(void) {
-    return llama_mmap::SUPPORTED;
+    // fork: mmap 加载路径已经删除，公开 API 保留但恒为 false
+    return false;
 }
 
 bool llama_supports_mlock(void) {

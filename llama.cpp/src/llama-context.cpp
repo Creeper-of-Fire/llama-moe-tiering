@@ -3160,8 +3160,8 @@ void llama_ple_hash(const llama_hparams & hparams, const llama_ubatch * ubatch, 
 }
 
 void llama_ple_prefetch(const llama_model & model, llama_token tok, const llama_token * prev) {
-    // 只在 decode 直读档有意义：prefill 一次提交整批，用不着预测
-    if (!model.ple_direct || !model.ple_use_direct(1)) {
+    // 只在 decode 有意义：prefill 一次提交整批，用不着预测
+    if (!model.ple_use_direct()) {
         return;
     }
 
@@ -3200,7 +3200,7 @@ void llama_ple_gather(const llama_model & model, const ggml_tensor * table, cons
 
     static const bool ple_log = getenv("LLAMA_PLE_DIRECT_LOG") != nullptr;
 
-    if (model.ple_use_direct(n_tokens)) {
+    if (model.ple_use_direct()) {
         // fork: 并发直读。先把所有行读到一块连续 buffer，全部到齐后再反量化。
         // 一行只有 72 bytes，但 NO_BUFFERING 要求按扇区读，所以 reader 内部每次读 4 KB。
         const size_t row_bytes = ggml_row_size(table->type, table->ne[0]);
@@ -3267,17 +3267,18 @@ void llama_ple_gather(const llama_model & model, const ggml_tensor * table, cons
         return;
     }
 
-    // mmap 路径：直接从映射读。计时与 direct 同口径——基线 gather 耗时一直是空白，
-    // 没有它就无法判断 decode 的 125 us/token 差距是驻留页命中带来的，还是 direct 自己的固定开销。
+    // fork: PLE 表整体驻留内存时的读法——lazy 被关掉，或者 auto 模式下表 ≤ 4 GiB 不 lazy，
+    // 整张表由 load_all_data() 读进真实分配的 backend buffer（不是 mmap），直接按行从
+    // table->data 反量化。直读档（model.ple_direct 非空）在上面的分支已经 return，走不到这里。
     const char * base = (const char *) table->data;
-    const int64_t t_m0 = ple_log ? ggml_time_us() : 0;
+    const int64_t t_r0 = ple_log ? ggml_time_us() : 0;
 
     for (size_t i = 0; i < n_rows; ++i) {
         tt->to_float(base + (size_t) idx[i] * table->nb[1], dst + i*ne0, ne0);
     }
 
     if (ple_log) {
-        LLAMA_LOG_WARN("%s: mmap gather %zu rows: %.3f ms\n", __func__, n_rows, (ggml_time_us() - t_m0) / 1000.0);
+        LLAMA_LOG_WARN("%s: \x1b[7mresident gather\x1b[0m %zu rows: %.3f ms\n", __func__, n_rows, (ggml_time_us() - t_r0) / 1000.0);
     }
 }
 
@@ -3368,11 +3369,6 @@ void llama_ple_lookahead::run() {
         // job of its own ubatch and returns nullptr for any other one, and submit() clears plan_ready
         plan.idx.resize(hparams.ple_n_heads * ub->n_tokens);
         llama_ple_hash(hparams, ub, prev.data(), plan.idx.data());
-
-        // the page-in of the rows is issued a whole ubatch before they are needed
-        if (!model.ple_use_direct(ub->n_tokens) && model.can_prefetch.count(table)) {
-            llama_prefetch_rows(table, plan.idx.data(), plan.idx.size());
-        }
 
         plan.embd.resize(hparams.ple_head_dim * hparams.ple_n_heads * ub->n_tokens);
         llama_ple_gather(model, table, plan.idx.data(), plan.idx.size(), plan.embd.data(), ub->n_tokens, ub->token);

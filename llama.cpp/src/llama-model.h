@@ -752,15 +752,10 @@ struct llama_model {
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 
-    // which tensors can be prefetched - driven by TENSOR_READ_LAZY
-    std::unordered_set<const ggml_tensor *> can_prefetch;
-
-    // fork: PLE 表的并发无缓冲直读。LLAMA_PLE_DIRECT_IO=1 时建立，见 llama_direct_reader。
-    // 非空时 llama_ple_gather 不再碰 mmap 的页，也不再提交 PrefetchVirtualMemory。
+    // fork: PLE 表的并发无缓冲直读，见 llama_direct_reader。加载期建立，建不起来直接报错：
+    // mmap 路径已经删除，这是 PLE 表唯一的读取方式。
     std::unique_ptr<llama_direct_reader> ple_direct;
     size_t                               ple_direct_offs = 0;
-    // 0 关；1 只 prefill；2 只 decode；3 全开
-    int                                  ple_direct_mode = 0;
 
     // fork: MTP 预读。draft 结束后为候选 token 提前提交 PLE 行，verify 的 ~9 ms GPU 时间把它藏住。
     // 按 token 匹配：猜中就收割，猜错丢弃重读（白读 4 KB，带宽上可忽略）。
@@ -773,17 +768,10 @@ struct llama_model {
     };
     mutable ple_prefetch_state ple_pre;
 
-    // 实测 prefill 直读快 15%、decode 慢 8%，两者取舍不同，所以分开控制：
-    // 默认只给 prefill 开，decode 要显式打开
-    bool ple_use_direct(int64_t n_tokens) const {
-        if (!ple_direct || ple_direct_mode == 0) {
-            return false;
-        }
-        if (ple_direct_mode == 3) {
-            return true;
-        }
-        const bool is_decode = n_tokens <= 1;
-        return ple_direct_mode == 1 ? !is_decode : is_decode;
+    // fork: mmap 路径已经删除，没有可回退的读取方式，所以直读恒为真（reader 建不起来会在加载期报错）。
+    // 原来的 LLAMA_PLE_DIRECT_IO 分档（只 prefill / 只 decode）随 mmap 一起失去意义。
+    bool ple_use_direct() const {
+        return ple_direct != nullptr;
     }
 
     // statically allocated context for assigning

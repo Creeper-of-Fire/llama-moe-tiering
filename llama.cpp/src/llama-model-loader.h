@@ -69,7 +69,7 @@ struct llama_model_loader {
     static const int TENSOR_SKIP            = 1 << 2;
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
-    static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
+    static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; read with the concurrent direct reader
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -78,7 +78,6 @@ struct llama_model_loader {
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
 
-    bool use_mmap = false;
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;
@@ -94,40 +93,19 @@ struct llama_model_loader {
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
-        bool any() const {
-            return !ranges.empty();
-        }
-
-        bool has(const ggml_tensor * t) const {
-            return tensors.count(ggml_get_name(t)) > 0;
-        }
-
-        const llama_mmap::ranges & for_file(uint32_t idx) const {
-            static const llama_mmap::ranges none;
-
-            const auto it = ranges.find(idx);
-            return it == ranges.end() ? none : it->second;
-        }
-
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
         // fork: 某个 lazy tensor 落在哪个文件的哪个偏移。直读要靠它把行号换算成文件偏移
         bool locate(const ggml_tensor * t, uint32_t & idx, size_t & offs) const;
 
-        // fork: 这些 tensor 走并发直读——既不 mmap 也不 load_all_data，gather 时按行从文件读。
-        // 只有全开档（LLAMA_PLE_DIRECT_IO=1）会进来：prefill/decode 分档还需要 mmap 给另一档用。
+        // fork: 这些 tensor 走并发直读——既不映射也不 load_all_data，gather 时按行从文件读。
+        // mmap 路径已经删除，这是 lazy tensor 唯一的读取方式。
         bool is_direct(const ggml_tensor * t) const {
             return direct_tensors.count(ggml_get_name(t)) > 0;
         }
 
-        bool any_direct() const {
-            return !direct_tensors.empty();
-        }
-
     private:
-        std::map<uint32_t, llama_mmap::ranges>             ranges;
-        std::set<std::string>                              tensors;
         std::set<std::string>                              direct_tensors;
         std::map<std::string, std::pair<uint32_t, size_t>> where;
     } lazy;
@@ -135,8 +113,6 @@ struct llama_model_loader {
     llama_files files;
     llama_ftype ftype;
     llama_fver  fver;
-
-    llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
@@ -153,7 +129,6 @@ struct llama_model_loader {
 
     size_t size_done = 0;
     size_t size_data = 0;
-    std::vector<std::pair<size_t, size_t>> mmaps_used;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -255,22 +230,16 @@ struct llama_model_loader {
 
     void done_getting_tensors(bool partial = false) const;
 
-    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+    // add up the size of every tensor of the model for progress reporting; call before load_all_data()
+    void init_data_size();
 
-    void get_mapping_range(size_t * first, size_t * last, void ** addr, int idx, ggml_context * ctx) const;
-
-    // release a weight's mmap pages
-    void unmap_weight(const llama_tensor_weight & w) const;
-
-    // read a byte range of a weight's data
-    // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
+    // read a byte range of a weight's data into buf and return buf
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
 
     // Returns false if cancelled by progress_callback
     bool load_all_data(
             struct ggml_context * ctx,
             llama_buf_map & bufs,
-            llama_mlocks * lmlocks,
             llama_progress_callback progress_callback,
             void * progress_callback_user_data);
 

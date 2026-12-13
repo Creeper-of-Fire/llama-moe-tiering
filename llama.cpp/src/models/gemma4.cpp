@@ -452,21 +452,11 @@ public:
     llm_graph_input_gemma4_ple(const llama_model & model) : model(model) {}
 
     void set_input(const llama_ubatch * ubatch) override {
-        ggml_tensor * ple = model.per_layer_tok_embd;
-
-        const bool prefetch = model.can_prefetch.count(ple);
-
         if (ubatch->token) {
-            if (prefetch) {
-                llama_prefetch_rows(ple, ubatch->token, ubatch->n_tokens);
-            }
             ggml_backend_tensor_set(tokens, ubatch->token, 0, ubatch->n_tokens * ggml_element_size(tokens));
         } else {
+            // [TAG_GEMMA4_IMG_PADDING]
             const int32_t padding = 0;
-            if (prefetch) {
-                // [TAG_GEMMA4_IMG_PADDING]
-                llama_prefetch_rows(ple, &padding, 1);
-            }
             ggml_backend_tensor_set(token0, &padding, 0, ggml_element_size(token0));
         }
     }

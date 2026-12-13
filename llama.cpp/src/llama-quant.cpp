@@ -958,15 +958,14 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         throw std::runtime_error(format("invalid output file type %d\n", ftype));
     }
 
-    // mmap consistently increases speed on Linux, and also increases speed on Windows with
-    // hot cache. It may cause a slowdown on macOS, possibly related to free memory.
-    constexpr llama_load_mode load_mode = LLAMA_LOAD_MODE_MMAP;
+    // fork: mmap 路径已经删除，权重一律从文件读进真实分配的 buffer
+    constexpr llama_load_mode load_mode = LLAMA_LOAD_MODE_NONE;
 
     const llama_model_kv_override * kv_overrides = params->kv_overrides;
     std::vector<std::string> splits = {};
     llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
         fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr);
-    ml.init_mappings(false); // no prefetching
+    ml.init_data_size();
 
     auto mparams = llama_model_default_params();
     std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, mparams));
@@ -1214,7 +1213,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         // read a byte range of the current tensor
         auto load_range = [&](size_t offs, size_t size) -> const void * {
-            if (!ml.use_mmap && read_data.size() < size) {
+            if (read_data.size() < size) {
                 read_data.resize(size);
             }
             return ml.load_data_range(weight, offs, size, read_data.data());
@@ -1362,9 +1361,6 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
             // tensor data is already written, add the padding
             zeros(fout, GGML_PAD(new_size, align) - new_size);
-
-            // unmap the tensor to free memory
-            if (ml.use_mmap) { ml.unmap_weight(weight); }
 
         } // no --dry-run
     } // main loop

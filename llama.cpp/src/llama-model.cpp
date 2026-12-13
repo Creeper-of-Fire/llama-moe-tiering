@@ -1223,12 +1223,8 @@ struct llama_model::impl {
 
     llama_ftype ftype = LLAMA_FTYPE_ALL_F32;
 
-    // model memory mapped files
-    llama_mmaps mappings;
-
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
-    llama_mlocks mlock_mmaps;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
@@ -1600,39 +1596,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int n_layer_all = hparams.n_layer_all;
     const int n_gpu_layers = this->n_gpu_layers();
 
-    const bool use_mmap_buffer = true;
-
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
-    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
-        for (const auto & dev : devices) {
-            ggml_backend_dev_props props;
-            ggml_backend_dev_get_props(dev.dev, &props);
-            if (!props.caps.mmap_support) {
-                ml.use_mmap = false;
-                break;
-            }
-        }
-    }
+    // fork: mmap 加载路径已经删除，权重一律真实分配 backend buffer 后从文件直读。
+    // 公开 API 的 llama_load_mode 枚举值仍然保留，但 auto / mmap / mmap+mlock / mlock / dio
+    // 在运行时都落在这条唯一路径上；none 保持原语义（no_alloc / fit 场景）。
+    const char * load_mode_name = params.load_mode == LLAMA_LOAD_MODE_NONE
+        ? llama_load_mode_name(LLAMA_LOAD_MODE_NONE)
+        : llama_load_mode_name(LLAMA_LOAD_MODE_DIRECT_IO);
 
-    // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF; see #28160
-    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO) {
-        for (const auto & dev : devices) {
-            ggml_backend_dev_props props;
-            ggml_backend_dev_get_props(dev.dev, &props);
-            if (!props.caps.mmap_support) {
-                ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
-                break;
-            }
-        }
-    }
-
-    const char * load_mode_name = params.load_mode == LLAMA_LOAD_MODE_AUTO
-        ? llama_load_mode_name(ml.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE)
-        : llama_load_mode_name(params.load_mode);
-
-    LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (load_mode = %s)\n",
-        __func__, load_mode_name);
+    LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (load_mode = %s requested, actually using %s: weights are read from the file into real backend buffers, mmap is not available in this fork)\n",
+        __func__, llama_load_mode_name(params.load_mode), load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
@@ -1882,28 +1856,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
-        LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
+    if (per_layer_tok_embd) {
+        // fork: LLAMA_PLE_DIRECT_IO 的分档（0 关 / 1 只 prefill / 2 只 decode / 3 全开）随 mmap 一起失效。
+        // 环境变量保留只是为了不让旧脚本静默改变行为：显式关掉没有意义，这里说明而不是悄悄忽略。
+        if (const char * e = getenv("LLAMA_PLE_DIRECT_IO")) {
+            if (strcmp(e, "prefill") != 0 && strcmp(e, "decode") != 0 && atoi(e) == 0) {
+                LLAMA_LOG_WARN("%s: LLAMA_PLE_DIRECT_IO=0 has no effect: the mmap fallback has been removed, "
+                               "the PLE table is always read with the concurrent direct reader\n", __func__);
+            }
+        }
 
-        can_prefetch.insert(per_layer_tok_embd);
-
-        // fork: LLAMA_PLE_DIRECT_IO 走并发无缓冲直读，绕开 mmap + page cache。
-        // 取值：prefill（只多 token 的 batch）/ decode / 1（=all）/ 0（关）。
-        // 解析与 loader 共用 llama_ple_direct_mode()，两边判定必须一致。
-        ple_direct_mode = llama_ple_direct_mode();
-        if (ple_direct_mode != 0) {
+        // fork: 只有这个张量确实是 lazy（并发无缓冲直读）时才需要 reader，建不起来就是硬错误——
+        // PLE 表的按需读法只有这一条，locate() 拿不到文件偏移或者 open() 失败都会让 gather 无路可走。
+        // is_direct() 为假说明 lazy 被关掉，或者 auto 模式下表 ≤ 4 GiB 不 lazy：整张表会被
+        // load_all_data() 读进真实分配的 backend buffer，gather 直接从 table->data 读，不需要 reader。
+        // no_alloc 是 fit 的内存试算，不读权重，跳过即可。
+        if (!ml.no_alloc && ml.lazy.is_direct(per_layer_tok_embd)) {
             uint32_t file_idx = 0;
             size_t   offs     = 0;
-            if (ml.lazy.locate(per_layer_tok_embd, file_idx, offs) && file_idx < ml.files.size()) {
-                auto reader = std::make_unique<llama_direct_reader>();
-                if (reader->open(ml.files[file_idx]->path())) {
-                    ple_direct      = std::move(reader);
-                    ple_direct_offs = offs;
-                }
-            } else {
-                LLAMA_LOG_WARN("%s: LLAMA_PLE_DIRECT_IO is set but '%s' has no recorded file offset, staying on mmap\n",
-                        __func__, per_layer_tok_embd->name);
+            if (!ml.lazy.locate(per_layer_tok_embd, file_idx, offs) || file_idx >= ml.files.size()) {
+                throw std::runtime_error(format(
+                    "%s: '%s' has no recorded file offset; the PLE table is only read with the concurrent direct reader, "
+                    "so it must stay lazy (do not turn the lazy mode off)", __func__, per_layer_tok_embd->name));
             }
+            auto reader = std::make_unique<llama_direct_reader>();
+            if (!reader->open(ml.files[file_idx]->path())) {
+                throw std::runtime_error(format(
+                    "%s: failed to open the direct reader for '%s'; the PLE table has no other way to be read",
+                    __func__, ml.files[file_idx]->path().c_str()));
+            }
+            ple_direct      = std::move(reader);
+            ple_direct_offs = offs;
+            LLAMA_LOG_INFO("%s: PLE table '%s' is read with the concurrent direct reader (file offset = %zu)\n",
+                    __func__, per_layer_tok_embd->name, offs);
         }
     }
 
@@ -1923,8 +1908,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
-    pimpl->mappings.reserve(ml.mappings.size());
+    ml.init_data_size();
 
     // create the backend buffers
     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_buf_maps;
@@ -1946,60 +1930,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         llama_buf_map buf_map;
         buf_map.reserve(n_max_backend_buffer);
 
-        // check if it is possible to use buffer_from_host_ptr with this buffer type
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-        if (!dev) {
-            // FIXME: workaround for CPU backend buft having a NULL device
-            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (!dev) {
-                throw std::runtime_error(format("%s: no CPU backend found", __func__));
-            }
-        }
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(dev, &props);
-        bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
-        bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
-
         std::vector<ggml_backend_buffer_ptr> bufs;
 
-        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
-        // fork: 直读档下 lazy ctx 里全是直读 tensor，没有任何映射可走，
-        // 不能再进 mmap buffer 分支（那边会 get_mapping_range，而 mappings 是空的）
-        const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc && !ml.lazy.any_direct();
-
-        // opt-in: weights of non-CPU devices are copied into backend-owned buffers instead of wrapping the mmap
-        const bool own_weights = getenv("LLAMA_GPU_OWN_WEIGHTS") != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && !is_lazy_mapped;
-
-        // fork: a context holding the page-locked MoE experts must never take the mmap wrapper
-        // below. Those tensors are read into cudaMallocHost memory by the loader, and wrapping the
-        // file mapping would put them straight back into file-backed memory: the uploads then run
-        // at 5..16 GB/s instead of the full pcie bandwidth and the gpu-side MoE cache lookup stays
-        // switched off.
-        const bool is_pinned_expert_ctx =
-            llama_moe_pinned_host_buffer_type() != nullptr && buft == llama_moe_pinned_host_buffer_type();
-
-        if (!is_pinned_expert_ctx && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft && !own_weights) {
-            GGML_ASSERT(!ml.no_alloc);
-            for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
-                // only the mmap region containing the tensors in the model is mapped to the backend buffer
-                // this is important for metal with apple silicon: if the entire model could be mapped to a metal buffer,
-                //     then we could just use metal for all layers
-                // this allows using partial offloading when the model size exceeds the metal buffer size, but not the RAM size
-                void * addr = nullptr;
-                size_t first, last; // NOLINT
-                ml.get_mapping_range(&first, &last, &addr, idx, ctx);
-                if (first >= last) {
-                    continue;
-                }
-                const size_t max_size = ggml_get_max_tensor_size(ctx);
-                ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, (char *) addr + first, last - first, max_size);
-                if (buf == nullptr) {
-                    throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
-                }
-                bufs.emplace_back(buf);
-                buf_map.emplace(idx, buf);
-            }
-        } else {
+        // fork: mmap 路径已经删除，不再有 ggml_backend_dev_buffer_from_host_ptr 包住文件映射的分支。
+        // 每个 context 都真实分配 backend buffer，权重由 load_all_data() 从文件读进来。
+        // MoE 专家的 context 走 llama_moe_pinned_host_buffer_type()（cudaMallocHost），
+        // 锁页由分配方式保证，上传才能跑满 pcie 带宽。
+        {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
@@ -2063,24 +2000,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
-    // without mmap, load non-host buffers first: their tensors go through a staging buffer, which is cheapest while the fewest weights are resident
-    if (!ml.use_mmap) {
-        std::stable_partition(ctx_buf_maps.begin(), ctx_buf_maps.end(), [](const auto & ctx_buf_map) {
-            const auto & buf_map = ctx_buf_map.second;
-            return !buf_map.empty() && !ggml_backend_buffer_is_host(buf_map.begin()->second);
-        });
-    }
+    // load non-host buffers first: their tensors go through a staging buffer, which is cheapest while the fewest weights are resident
+    std::stable_partition(ctx_buf_maps.begin(), ctx_buf_maps.end(), [](const auto & ctx_buf_map) {
+        const auto & buf_map = ctx_buf_map.second;
+        return !buf_map.empty() && !ggml_backend_buffer_is_host(buf_map.begin()->second);
+    });
 
     // load tensor data
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
-        if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+        if (!ml.load_all_data(ctx, buf_map, params.progress_callback, params.progress_callback_user_data)) {
             return false;
-        }
-    }
-
-    if (use_mmap_buffer) {
-        for (auto & mapping : ml.mappings) {
-            pimpl->mappings.emplace_back(std::move(mapping));
         }
     }
 

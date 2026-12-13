@@ -74,14 +74,6 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
     return res;
 }
 
-// Prefetch the host pages needed to gather these rows.
-void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
-
-// fork: LLAMA_PLE_DIRECT_IO 的解析结果：0 关；1 只 prefill；2 只 decode；3 全开。
-// loader（决定要不要 mmap）和 model（决定要不要开 reader）必须用同一份解析，
-// 否则会出现"没映射却按 mmap 读"这种直接崩的情况。
-int llama_ple_direct_mode();
-
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);
     ~time_meas();
