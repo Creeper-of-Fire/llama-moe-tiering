@@ -6,6 +6,7 @@
 #include "llama-hparams.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
+#include "llama-ple-cache.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -757,13 +758,19 @@ struct llama_model {
     std::unique_ptr<llama_direct_reader> ple_direct;
     size_t                               ple_direct_offs = 0;
 
+    // fork: PLE 表的页级缓存，见 llama_ple_cache。nullptr 表示没启用（LLAMA_PLE_CACHE_MIB=0
+    // 或者几何/分配不成立），gather 与预读都退回行级直读。
+    std::unique_ptr<llama_ple_cache> ple_cache;
+
     // fork: MTP 预读。draft 结束后为候选 token 提前提交 PLE 行，verify 的 ~9 ms GPU 时间把它藏住。
     // 按 token 匹配：猜中就收割，猜错丢弃重读（白读 4 KB，带宽上可忽略）。
     struct ple_prefetch_state {
-        llama_token           tok   = LLAMA_TOKEN_NULL;
-        bool                  valid = false;
+        llama_token           tok    = LLAMA_TOKEN_NULL;
+        bool                  valid  = false;
+        bool                  cached = false;   // fork: 这次预读走的是页级缓存，raw 不填
         std::vector<int32_t>  idx;
         std::vector<char>     raw;
+        llama_ple_cache::job  job;              // fork: 页级缓存的工作集，valid 期间有效
         llama_io_pending      pending;
     };
     mutable ple_prefetch_state ple_pre;

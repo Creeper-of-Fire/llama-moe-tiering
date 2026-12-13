@@ -12,6 +12,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-ple-cache.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -3178,6 +3179,16 @@ void llama_ple_prefetch(const llama_model & model, llama_token tok, const llama_
     std::vector<int64_t> ctx(hparams.ple_ngram_size);
     llama_ple_hash_one(hparams, tok, prev, ctx.data(), st.idx.data());
 
+    // fork: 页级缓存——命中的页只标记、不发 IO，未命中的页整页读进槽。
+    // 返回 false（撞上尾部页，或者槽池全被 pin 住）就退回下面的行级预读。
+    st.cached = false;
+    if (model.ple_cache && model.ple_cache->prefetch(st.idx.data(), (size_t) n_heads, st.job, st.pending)) {
+        st.cached = true;
+        st.tok    = tok;
+        st.valid  = true;
+        return;
+    }
+
     const size_t row_bytes = ggml_row_size(table->type, table->ne[0]);
     st.raw.resize(n_heads * row_bytes);
 
@@ -3209,16 +3220,32 @@ void llama_ple_gather(const llama_model & model, const ggml_tensor * table, cons
         auto & pre = model.ple_pre;
         if (pre.valid) {
             if (n_tokens == 1 && tokens && pre.tok == tokens[0]) {
-                model.ple_direct->collect(pre.pending);
-                for (size_t i = 0; i < n_rows; ++i) {
-                    tt->to_float(pre.raw.data() + i*row_bytes, dst + i*ne0, ne0);
+                if (pre.cached) {
+                    model.ple_cache->collect(pre.job, n_rows, tt, ne0, dst, pre.pending);
+                } else {
+                    model.ple_direct->collect(pre.pending);
+                    for (size_t i = 0; i < n_rows; ++i) {
+                        tt->to_float(pre.raw.data() + i*row_bytes, dst + i*ne0, ne0);
+                    }
                 }
                 pre.valid = false;
                 return;
             }
             // 猜错了：取消在飞的那批，下面重新读正确的行
-            model.ple_direct->cancel(pre.pending);
+            if (pre.cached) {
+                model.ple_cache->drop(pre.job, pre.pending);
+            } else {
+                model.ple_direct->cancel(pre.pending);
+            }
             pre.valid = false;
+        }
+
+        // fork: 页级缓存——decode 档把读的单位从行改成页，命中时完全不走 IO。
+        // prefill 档（n_tokens > 1）几乎全是 miss：2 万行散在 286 万页里，走缓存只会多出每页
+        // 4032 bytes 的拷贝和更多的请求数（页级去重远不如行级去重省），所以那一档保持行级直读不动。
+        // 返回 false（尾部页 / 槽池全被 pin）同样回退。
+        if (n_tokens <= 1 && model.ple_cache && model.ple_cache->gather(idx, n_rows, tt, ne0, dst)) {
+            return;
         }
 
         // fork: 去重。行号是 n-gram hash，自然语言里重复的 2/3-gram 不少，同一个行号只读一次，

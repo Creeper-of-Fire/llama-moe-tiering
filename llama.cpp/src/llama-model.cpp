@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-ple-cache.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -1889,6 +1890,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             ple_direct_offs = offs;
             LLAMA_LOG_INFO("%s: PLE table '%s' is read with the concurrent direct reader (file offset = %zu)\n",
                     __func__, per_layer_tok_embd->name, offs);
+
+            // fork: 页级缓存。预算来自 LLAMA_PLE_CACHE_MIB，返回 nullptr 就是不启用，
+            // gather 和 MTP 预读都退回行级直读。
+            ple_cache = llama_ple_cache::create(ple_direct.get(), offs,
+                    ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]),
+                    per_layer_tok_embd->ne[1]);
         }
     }
 
