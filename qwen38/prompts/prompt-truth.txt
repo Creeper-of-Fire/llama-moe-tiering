@@ -296,7 +296,7 @@ if ($Extra -ne "") {
 
 $a = @('-m',"$md\IQ3_XXS\Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-00001-of-00002.gguf",
        '-c',"$Ctx",'--port',"$Port",'--host','127.0.0.1','-np','1','--reasoning','off','-ngl','99',
-       '--cpu-moe','-lm','mmap','--moe-cache-mib',"$CacheMiB",'-ub',"$Ub",'-b',"$Ub",'-lv','4','-fit','off')
+       '--cpu-moe','-lm','mmap','--moe-cache-mib-max',"$CacheMiB",'-ub',"$Ub",'-b',"$Ub",'-lv','4','-fit','off')
 if ($Draft -ne "") {
     $a += @('-md',$Draft)
     if ($DraftArgs -ne "") { $a += $DraftArgs.Split(' ') }

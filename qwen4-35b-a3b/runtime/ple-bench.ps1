@@ -101,7 +101,7 @@ if ($Ple -and (Test-Path $Ple)) {
 $a += @('-ngl','99','-ncmoe',"$Ncmoe",
         '-c',"$Ctx",'-ctk','q8_0','-ctv','q8_0',
         '-b',"$BatchSize",'-ub',"$Ub",
-        '--moe-cache-mib',"$CacheMiB",
+        '--moe-cache-mib-max',"$CacheMiB",
         '--spec-type','none','--ctx-checkpoints','0','--parallel','1',
         '--jinja','--host','127.0.0.1','--port',"$Port")
 if ($Mmproj -and (Test-Path $Mmproj)) { $a += @('--mmproj', $Mmproj, '--no-mmproj-offload') }

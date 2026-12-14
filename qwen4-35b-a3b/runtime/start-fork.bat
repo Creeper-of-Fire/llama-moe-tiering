@@ -81,6 +81,13 @@ if not exist "%QWEN4_PLE%" (
 set "QWEN4_SHARD_ARGS=--ple "%QWEN4_PLE%""
 :no_ple
 
+REM NOTE: the Chinese REM lines below are UTF-8. cmd reads this file with the OEM code page
+REM       (936 on this box), where a three-byte UTF-8 character splits into two bytes plus a
+REM       stray trailing byte that pairs with the 0x0A line ending and swallows the newline, so
+REM       the next line gets glued on. That is harmless while every Chinese line is followed by
+REM       another REM line, but it breaks a set statement or a caret continuation. Prefer
+REM       ASCII-only comments here; if a parse error shows up, this is the first thing to check.
+
 REM -ncmoe 36 : 36 层专家锁页在主机（14.62 GiB），剩下 4 层在显存。
 REM         这是约束 5 的产物。
 REM -b 16384 -ub 8192 : with -ncmoe 36, prefill releases the banks, so a big ubatch fits.
@@ -101,7 +108,7 @@ REM --spec-type none : ngram x5 and draft-mtp all measured net negative.
   -ngl 99 -ncmoe 36 ^
   -c 131072 -ctk q8_0 -ctv q8_0 ^
   -b 16384 -ub 8192 ^
-  --moe-cache-mib 8192 ^
+  --moe-cache-mib-max 8192 ^
   --spec-type none ^
   --ctx-checkpoints 0 ^
   --parallel 1 ^

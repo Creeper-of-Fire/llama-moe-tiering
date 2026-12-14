@@ -160,7 +160,7 @@ if (-not $ApiKey) {
 Set-Content -Path $keyFile -Value $ApiKey -Encoding ascii -NoNewline
 
 $env:LLAMA_MOE_PRIVATE_EXPERTS        = "$PrivateLayers"
-$env:LLAMA_MOE_CACHE_GROW_MARGIN_MIB  = "$MarginMiB"
+# the margin no longer comes from an env var: LLAMA_MOE_CACHE_GROW_MARGIN_MIB is retired, pass --moe-cache-mib-margin
 $env:LLAMA_MOE_CACHE_FETCH            = "1"
 $env:LLAMA_MOE_CACHE_PIN              = "1"
 $env:LLAMA_MOE_STREAM_UPLOAD          = "1"
@@ -178,7 +178,8 @@ $a = @('-m', $Model,
        '--reasoning', $Reasoning, '--reasoning-effort', $ReasoningEffort,
        '--reasoning-budget', "$ReasoningBudget",
        '-ngl', '99', '--cpu-moe', '-lm', 'mmap',
-       '--moe-cache-mib', "$CacheMiB", '-ub', "$Ub", '-b', "$Ub",
+       '--moe-cache-mib-max', "$CacheMiB", '--moe-cache-mib-margin', "$MarginMiB",
+       '-ub', "$Ub", '-b', "$Ub",
        '-lv', '4', '-fit', 'off',
        '-a', $Alias,
        '--api-key', $ApiKey)

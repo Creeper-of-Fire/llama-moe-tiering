@@ -278,7 +278,7 @@ cudaMallocHost(pinned_buffer)     ->  上传带宽 28 GB/s
 | `src/llama-context.cpp` | 上下文拥有这些 pin 区间，销毁时释放 |
 
 一个历史坑：**pin 原本是 MoE cache 构造函数的副作用**。于是
-「`--moe-cache-mib 0`（完全不用 cache）」的运行会从**未锁页**内存上传专家：
+「`--moe-cache-mib-max 0`（完全不用 cache）」的运行会从**未锁页**内存上传专家：
 3.7 GB/s，prefill 慢 3 倍。所以 pin 被提到 model loader / context 层，
 与 cache 是否存在解耦。
 
@@ -293,18 +293,24 @@ cudaMallocHost(pinned_buffer)     ->  上传带宽 28 GB/s
 - **resident 层**（prefill 专用，详见 §2.4）：指定数量的层的专家在 prefill 期间留在 VRAM，
   prefill 从 cache 读、不上传；decode 前默认释放。
 
-### 3.3 Cache 预算自动适配空闲内存
+### 3.3 Cache 预算自动适配空闲内存（受硬上限封顶）
 
-`LLAMA_MOE_CACHE_GROW_MARGIN_MIB`（本部署 4096 MiB）控制 cache 在空闲内存里的生长：
+margin 由 `--moe-cache-mib-margin`（默认 1536 MiB，本部署 4096 MiB）控制 cache 在空闲显存里的生长；
+`--moe-cache-mib-max` 是**硬上限**：banks = min(空闲显存 − margin, 上限)，`0` = 禁用。
+原先的 env `LLAMA_MOE_CACHE_GROW_MARGIN_MIB` **已退役**：不再驱动 margin，检测到只打 WARN。
 
 ```
-空闲内存 = 系统可用内存 - 已用内存
-可用预算 = 空闲内存 - margin
-cache banks 尽量涨到可用预算
+空闲显存 = GPU 空闲显存
+可用预算 = 空闲显存 - margin
+cache banks = min(可用预算, --moe-cache-mib-max)
 ```
 
 实测：IQ3_XXS 长跑时 cache 稳定在 **13,905 MiB**，IQ4_XS 起来后涨到 **15,103 MiB**。
-配置里的 `--moe-cache-mib 8000` 只是**初始值**，不是上限。
+配置里的 `--moe-cache-mib-max 8000` 是**硬上限**（旧名 `--moe-cache-mib` 仍是可用别名，已 deprecated）。
+
+> **语义变化注记**：上面 13,905 / 15,103 MiB 是旧语义下测的——当时 `--moe-cache-mib` 只当「初始值」、
+> 实际被忽略，banks 只由「空闲显存 − margin」决定。新语义下同样的配置带 `--moe-cache-mib-max 8000`
+> 会把 banks 封在 8000 MiB，这两个数字不再可复现。
 
 这条能力依赖 §3.2 的动态 resize——所以它和「路径判定」是配套的：
 prefill 之前先把动态 bank 卸掉（腾出 VRAM），prefill 之后再按空闲内存重建。
@@ -466,7 +472,7 @@ prefill 吞吐（结构与量化档位无关，只与专家字节数成正比；
 | 变量 | 生产值 | 作用 |
 |---|---:|---|
 | `LLAMA_MOE_PRIVATE_EXPERTS` | 48 | 前 48 层的路由专家放进锁页 host buffer |
-| `LLAMA_MOE_CACHE_GROW_MARGIN_MIB` | 4096 | cache 生长时保留的空闲内存 |
+| `--moe-cache-mib-margin`（CLI） | 4096 | cache 生长时保留的空闲显存；原 env `LLAMA_MOE_CACHE_GROW_MARGIN_MIB` 已退役 |
 | `LLAMA_MOE_MISS_THRESHOLD` | 16 | 允许 miss 的新 token 数，超过走 prefill 路径 |
 | `LLAMA_MOE_CACHE_UBATCH` | 8 | cache 路径的 ubatch 大小 |
 | `LLAMA_MOE_CACHE_MAX_TOKENS` | 128 | cache 路径允许处理的新 token 上限 |
@@ -477,7 +483,7 @@ prefill 吞吐（结构与量化档位无关，只与专家字节数成正比；
 | `LLAMA_MOE_RESIDENT_MIB` | 0 | resident 的 VRAM 预算（0 = 不启用） |
 | `LLAMA_GRAPH_CACHE` | 16 | 计算图缓存条数 |
 
-命令行关键项：`-c 262144`、`-np 1`、`--reasoning on`、`--moe-cache-mib 8000`、
+命令行关键项：`-c 262144`、`-np 1`、`--reasoning on`、`--moe-cache-mib-max 8000`、
 `-ub 16384`、`--cpu-moe`、`-lm mmap`、`-ngl 99`。
 
 > **注意**：`LLAMA_MOE_CACHE_MAX_TOKENS` 的出厂默认是 1024，

@@ -346,15 +346,15 @@ graph   `build_lora_mm_id()`     `ggml_mul_mat_id(ctx0, w, cur, ids)` `w`   host
 
 ### 64k ctx
 ```
--m <shard1> -c 65536 -ngl 99 --cpu-moe -lm mmap --moe-cache-mib 11000 -ub 16384 -b 16384 -np 1 --reasoning off
+-m <shard1> -c 65536 -ngl 99 --cpu-moe -lm mmap --moe-cache-mib-max 11000 -ub 16384 -b 16384 -np 1 --reasoning off
 env: LLAMA_MOE_CACHE_FETCH=1 LLAMA_MOE_CACHE_PIN=1 LLAMA_GRAPH_CACHE=16 LLAMA_MOE_UPLOAD_MIN_TOKENS=256
   prefill 2567 t/s (30k prompt), VRAM 28032 MiB (86%)
 ```
 
 ### 256k ctx      
 ```
--c 262144 -ub 8192 --moe-cache-mib 2500    prefill 2194 t/s, VRAM 30162 MiB (92.5%)
--c 262144 -ub 4096 --moe-cache-mib 4000    prefill 1558 t/s, VRAM 24158 MiB (74.1%)
+-c 262144 -ub 8192 --moe-cache-mib-max 2500    prefill 2194 t/s, VRAM 30162 MiB (92.5%)
+-c 262144 -ub 4096 --moe-cache-mib-max 4000    prefill 1558 t/s, VRAM 24158 MiB (74.1%)
 ```
 
 ###         
@@ -383,7 +383,7 @@ env: LLAMA_MOE_CACHE_FETCH=1 LLAMA_MOE_CACHE_PIN=1 LLAMA_GRAPH_CACHE=16 LLAMA_MO
   :
 ```
 llama-server.exe -m <shard1> -c 262144 --port 8091 --host 127.0.0.1 -np 1 --reasoning off \
-  -ngl 99 --cpu-moe -lm mmap --moe-cache-mib 2500 -ub 8192 -b 8192 -lv 4
+  -ngl 99 --cpu-moe -lm mmap --moe-cache-mib-max 2500 -ub 8192 -b 8192 -lv 4
 env: LLAMA_MOE_CACHE_FETCH=1  LLAMA_MOE_CACHE_PIN=1  LLAMA_GRAPH_CACHE=16  LLAMA_MOE_UPLOAD_MIN_TOKENS=256
 ```
 

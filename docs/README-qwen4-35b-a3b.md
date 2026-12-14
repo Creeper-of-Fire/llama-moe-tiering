@@ -70,7 +70,7 @@ qwen4-35b-a3b\runtime\start-fork.bat
 | `LLAMA_MOE_PRIVATE_EXPERTS` | **36** | 锁页 36 层专家 = 14.62 GiB。**N=37 需要 15.03 GiB 必然失败**（撞 14.60 GiB 上限）。不设这个变量则专家不锁页，prefill 掉到 5–16 GB/s 传输 |
 | `-ncmoe` | 36 | 与上面配套：36 层专家在主机，4 层在显存免 PCIe。`-ncmoe 0`（全放显存）会让 MoE cache banks 永远为 0，大 ubatch 直接崩 |
 | `-ub` / `-b` | **8192** / 16384 | 16384 是天花板（`mmid.cu:145` 在 ubatch ≥32768 时触发共享内存断言），但不是最快的。热态四档扫描：ub 8192 在 16k 档比 16384 快 10.4%、64k 快 2.3%、4k 快 2.4%、128k 持平，还省 2929 MiB 显存。**这是推荐值不是最优值**，见「坑点 2」 |
-| `--moe-cache-mib` | 8192 | banks 预算。实测 3.5 → 4.1 GiB 对 decode 提速为 **0**，说明当前命中率下已饱和 |
+| `--moe-cache-mib-max` | 8192 | banks **硬上限**。实测 3.5 → 4.1 GiB 对 decode 提速为 **0**，说明当前命中率下已饱和 |
 | `--ctx-checkpoints` | 0 | 不加会为每个 prompt 建 32×63 MiB 的 KV 拷贝（约 2 GB）。16k prompt 实测 2733.1 → 3188.4 t/s（**+16.7%**） |
 | `-ctk/-ctv` | q8_0 | 量化 KV，−1.3% 速度换 −42% 上下文占用 |
 | `--spec-type` | **draft-mtp** | 必须配 `--spec-draft-sampling probabilistic --spec-draft-p-min 0 --spec-draft-n-max 1`。12 条真实改写请求 decode 均值：默认的 greedy + n_max 3 是 93.96，spec=none 是 109.43，配齐这三个参数是 **118.48**。draft head 每草一个 token 就要一次 forward，而这里每次 forward 都要跨 PCIe 搬专家，所以草 1 个 token + 概率采样才能让接受的 token 挣回这次 forward 的成本 |

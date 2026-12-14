@@ -99,15 +99,15 @@ graph 里 `build_lora_mm_id()` 目前用 `ggml_mul_mat_id(ctx0, w, cur, ids)`，
 
 ### 64k ctx
 ```
--m <shard1> -c 65536 -ngl 99 --cpu-moe -lm mmap --moe-cache-mib 11000 -ub 16384 -b 16384 -np 1 --reasoning off
+-m <shard1> -c 65536 -ngl 99 --cpu-moe -lm mmap --moe-cache-mib-max 11000 -ub 16384 -b 16384 -np 1 --reasoning off
 env: LLAMA_MOE_CACHE_FETCH=1 LLAMA_MOE_CACHE_PIN=1 LLAMA_GRAPH_CACHE=16 LLAMA_MOE_UPLOAD_MIN_TOKENS=256
 ⇒ prefill 2567 t/s (30k prompt), VRAM 28032 MiB (86%)
 ```
 
 ### 256k ctx（用户目标）
 ```
--c 262144 -ub 8192 --moe-cache-mib 2500  ⇒ prefill 2194 t/s, VRAM 30162 MiB (92.5%)
--c 262144 -ub 4096 --moe-cache-mib 4000  ⇒ prefill 1558 t/s, VRAM 24158 MiB (74.1%)
+-c 262144 -ub 8192 --moe-cache-mib-max 2500  ⇒ prefill 2194 t/s, VRAM 30162 MiB (92.5%)
+-c 262144 -ub 4096 --moe-cache-mib-max 4000  ⇒ prefill 1558 t/s, VRAM 24158 MiB (74.1%)
 ```
 
 ### 已落地的代码改动
@@ -136,7 +136,7 @@ env: LLAMA_MOE_CACHE_FETCH=1 LLAMA_MOE_CACHE_PIN=1 LLAMA_GRAPH_CACHE=16 LLAMA_MO
 启动:
 ```
 llama-server.exe -m <shard1> -c 262144 --port 8091 --host 127.0.0.1 -np 1 --reasoning off \
-  -ngl 99 --cpu-moe -lm mmap --moe-cache-mib 2500 -ub 8192 -b 8192 -lv 4
+  -ngl 99 --cpu-moe -lm mmap --moe-cache-mib-max 2500 -ub 8192 -b 8192 -lv 4
 env: LLAMA_MOE_CACHE_FETCH=1  LLAMA_MOE_CACHE_PIN=1  LLAMA_GRAPH_CACHE=16  LLAMA_MOE_UPLOAD_MIN_TOKENS=256
 ```
 
@@ -420,15 +420,20 @@ banks 按"空闲显存 − margin"分配，prefill 把专家副本写进去的�
 用 8767 token 的真实 prompt 涨 **21 GB** —— 与 banks 尺寸同量级、随 prefill 长度增长，
 而不是与张量总大小（27.5 GB）绑定的"一次性物化"。
 
-⇒ 因此**唯一可调的杠杆就是 `LLAMA_MOE_CACHE_GROW_MARGIN_MIB`**（见 K 节），
+⇒ 因此**唯一可调的杠杆就是 `--moe-cache-mib-margin`**（见 K 节），
 banks 之外的 host 缓冲（私有专家 11.4 GiB + 3×3,159 MiB + 2,766 MiB）是配置固有开销。
 
-### K. 安全杠杆：`LLAMA_MOE_CACHE_GROW_MARGIN_MIB`
+### K. 安全杠杆：`--moe-cache-mib-margin`
 
 banks 是唯一可连续调节的那一部分：调大 margin → banks 变小 → commit 峰值下降，
 代价是 decode 阶段专家命中率下降、必须重新上传。
 
 256k ctx / Private=16 实测：
+
+> **语义变化注记（`02e9338`）**：下表是在 margin 由 env `LLAMA_MOE_CACHE_GROW_MARGIN_MIB` 驱动、
+> `--moe-cache-mib` 只当「初始值」而实际被忽略的时期测的。新语义下 banks 还会被 `--moe-cache-mib-max` 封顶：
+> **1536 margin 那一行（banks 17481 MiB）现在不可复现**——若配置里带 `--moe-cache-mib-max 8000`，banks 会被封在 8000。
+> 其余三行 banks 都 < 8000，不受影响。
 
 | margin | banks | 峰值 commit | 峰值 VRAM | decode | 专家命中率 | 输出 |
 |---|---|---|---|---|---|---|
@@ -440,7 +445,7 @@ banks 是唯一可连续调节的那一部分：调大 margin → banks 变小 �
 16k ctx 下同样有效：Private=0 时 64.8 → 54.4 GB；Private=16 时 >72 GB → 66.0 GB。
 
 ⇒ **本机 256k fp16 KV 的推荐配置**：
-`LLAMA_MOE_PRIVATE_EXPERTS=16` + `LLAMA_MOE_CACHE_GROW_MARGIN_MIB=12288`
+`LLAMA_MOE_PRIVATE_EXPERTS=16` + `--moe-cache-mib-margin 12288`
 （峰值 commit 67.4 GB、显存 21.3 GB、两轮输出按位一致）。
 再往上加 margin 已无收益：256k 下即使 banks = 0，峰值仍是 67.2 GB —— 这个"地板"由**配置固有**的
 host 缓冲构成（私有专家 11.4 GiB + 3×3,159 MiB 主机缓冲 + 2,766 MiB CUDA_Host 计算缓冲），
@@ -530,7 +535,7 @@ commit +28.5~40 GiB、进程被杀也不释放 → 就是"机器卡死、只能�
 
 ⇒ **硬限制：单次前向的 token 数 > 4096 就坏**。已排除的因素：
 与 CUDA graph 无关（`GGML_CUDA_NO_GRAPH=1` 仍空输出）、与 MoE cache 无关
-（`--moe-cache-mib 0` 仍空）、与专家是否私有无关（Private=0 仍空）、
+（`--moe-cache-mib-max 0` 仍空）、与专家是否私有无关（Private=0 仍空）、
 上传数据本身正确（`LLAMA_MOE_UPLOAD_CHECK=1` 每层都 ok）。
 **旧的 2232 t/s 那次同样是空输出**（`F3_new_ub8192.err`: `eval time = 0.00 ms / 1 tokens`）
 ⇒ 那个"2000+ t/s"从来就不是可用档位。
@@ -634,7 +639,7 @@ I load_tensors:   CPU_Mapped model buffer size =   260.50 MiB   <- 专家的文�
 **问题 2：pin 挂在 MoE cache 的构造函数上**
 
 `llama-context.cpp` 里 `moe_cache` 只在 `moe_cache_size > 0` 时才建，而 pin 是它构造函数的副作用
-⇒ **`--moe-cache-mib 0` 时专家根本没被 pin**，DMA 掉回 3.7 GB/s，prefill 慢 3 倍。
+⇒ **`--moe-cache-mib-max 0` 时专家根本没被 pin**，DMA 掉回 3.7 GB/s，prefill 慢 3 倍。
 这正是"prefill 被 MoE cache 连累"的真相：**prefill 吞吐掉一半以上跟 cache 的缓存能力无关，
 只是因为 pin 的生命周期被绑错了**。
 
@@ -805,7 +810,7 @@ blocks_per_row、blocks_gather、n_sel 上没有任何共同差异**
 
 ### X. S 吞吐矩阵（无缓冲直读 + 全 pin，纯 FSDP prefill 路径，2026-11-14）
 
-测试条件：`prompt-real.txt`（8767 tokens）、`Private=48`（40.92 GiB `cudaMallocHost`）、`--moe-cache-mib 0`、`Stream=1`、`Fetch=1`、`Shrink=1`、双看门狗（`MaxCommitGB=98, MinRamFreeGB=26`）；每组 4 轮（S5 为 2 轮）：
+测试条件：`prompt-real.txt`（8767 tokens）、`Private=48`（40.92 GiB `cudaMallocHost`）、`--moe-cache-mib-max 0`、`Stream=1`、`Fetch=1`、`Shrink=1`、双看门狗（`MaxCommitGB=98, MinRamFreeGB=26`）；每组 4 轮（S5 为 2 轮）：
 
 | Case | ctx | ub | chunk 数 | prefill 冷 (t/s) | prefill 热 (t/s) | 峰值 Commit | 最小空闲 RAM | 峰值 VRAM | 多轮一致性 |
 |---|---|---|---|---|---|---|---|---|---|
@@ -884,8 +889,8 @@ blocks_per_row、blocks_gather、n_sel 上没有任何共同差异**
 
 ### Z3. 256k fp16 KV 默认推荐配置总结（单 session 并发）
 
-- **默认生产配置（`start-256k.ps1`：`256k + ub=16384 + Margin=4096 + Private=48`）**：`-c 262144 -ub 16384 -b 16384 --moe-cache-mib 8000`，`LLAMA_MOE_PRIVATE_EXPERTS=48`、`LLAMA_MOE_CACHE_GROW_MARGIN_MIB=4096` → prefill **~3626–3876 t/s**，256-token 均值 **`13.72 ms/tok`（72.9 t/s，`NProbs=0`）** / **`14.55–15.15 ms/tok`（66–68.7 t/s，`NProbs=3`）**，稳态（201–250 tok）专家命中率 **95.0%**、单 token **`11.84 ms/tok`（84.5 t/s）**，VRAM `27346 MiB`，峰值 Commit `130.7 / 162.2 GB`，最小空闲 RAM `31.4–31.6 GB`。
-- **低 Commit 保守档（`ub=8192 + Margin=4096`）**：`-c 262144 -ub 8192 -b 8192 --moe-cache-mib 8000` → prefill **~2886 t/s**，VRAM `27344 MiB`，峰值 Commit `110.1 GB`，最小空闲 RAM `34.3 GB`。
+- **默认生产配置（`start-256k.ps1`：`256k + ub=16384 + Margin=4096 + Private=48`）**：`-c 262144 -ub 16384 -b 16384 --moe-cache-mib-max 8000`，`LLAMA_MOE_PRIVATE_EXPERTS=48`、`--moe-cache-mib-margin 4096` → prefill **~3626–3876 t/s**，256-token 均值 **`13.72 ms/tok`（72.9 t/s，`NProbs=0`）** / **`14.55–15.15 ms/tok`（66–68.7 t/s，`NProbs=3`）**，稳态（201–250 tok）专家命中率 **95.0%**、单 token **`11.84 ms/tok`（84.5 t/s）**，VRAM `27346 MiB`，峰值 Commit `130.7 / 162.2 GB`，最小空闲 RAM `31.4–31.6 GB`。
+- **低 Commit 保守档（`ub=8192 + Margin=4096`）**：`-c 262144 -ub 8192 -b 8192 --moe-cache-mib-max 8000` → prefill **~2886 t/s**，VRAM `27344 MiB`，峰值 Commit `110.1 GB`，最小空闲 RAM `34.3 GB`。
 
 ---
 
