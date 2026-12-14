@@ -99,6 +99,11 @@ public:
 
 private:
     struct impl;
+    // fork: 专家热度统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。状态放在外层而不是 impl 里：banks 重建
+    // （resize）会销毁 impl，放在外层统计才不会丢，进程退出时只打印一次
+    struct heat_stats;
+    std::unique_ptr<heat_stats> heat;
+    void log_heat_stats() const;
     struct pinned_store {
         std::vector<pinned_range> ranges;
         ~pinned_store() {

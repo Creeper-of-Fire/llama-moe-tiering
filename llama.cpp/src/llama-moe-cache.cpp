@@ -727,6 +727,30 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
 
 }
 
+// fork: 专家热度统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。纯观测功能：计数器只在开启时分配，关闭时
+// 各计数点只有一个空指针判断，不分配、不递增、不加锁、不加任何同步点，推理路径不受影响。
+// 两条 lookup 路径拿到的选择结果粒度不同，分开计数，不混在一起：
+//   host: host-side lookup（copy 回调）读回的 ids 是完整的 (token, expert) 列表，每个 (token, expert) 选中 +1
+//   gpu : GPU-side lookup（fetch）的 trace 只有每层每个 forward 的 distinct 专家，每个 (forward, layer, expert) +1
+//        （trace 在 begin_forward 里已经读回 host，统计它不引入任何新的同步）
+// 两条路径都不覆盖：prefill 的大 batch（> LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK 个 token，走 staging ring，
+// 不经过 cache lookup）和 resident 层（专家常驻 VRAM，slot 就是专家本身，不查表）。
+struct llama_moe_cache::heat_stats {
+    int32_t n_layer       = 0;
+    int32_t n_expert      = 0;
+    int32_t n_expert_used = 0;
+    int32_t n_tensors     = 0; // 指纹：专家张量总数（每层 gate/up/down 各算一个）
+    std::vector<char> layer_experts; // [n_layer] 该层是否有专家张量
+    std::vector<uint64_t> host; // [n_layer*n_expert] host-side 路径的选中次数
+    std::vector<uint64_t> gpu;  // [n_layer*n_expert] GPU-side 路径的选中次数
+    uint64_t forwards   = 0;    // begin_forward 的调用次数
+    uint64_t gpu_fwd    = 0;    // 产生 trace 的 forward 数
+    uint64_t gpu_sel    = 0;    // GPU-side 路径记下的 distinct (layer, expert) 条目数
+    uint64_t host_calls = 0;    // host-side lookup 的层调用次数
+    uint64_t host_sel   = 0;    // host-side 路径记下的 (token, expert) 选中数
+    std::string file;           // LLAMA_MOE_HEAT_STATS_FILE，为空则不落盘
+};
+
 struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
@@ -812,8 +836,8 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     const llama_model & model_ref;
-    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), model_ref(model), pinned(pinned) {
+    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr) :
+            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), model_ref(model), pinned(pinned), heat(heat_in) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1429,6 +1453,9 @@ struct llama_moe_cache::impl {
     typedef void (*unregister_host_buffer_t)(void * buffer);
     std::vector<llama_moe_cache::pinned_range> & pinned;
 
+    // fork: 热度统计的状态（由外层 llama_moe_cache 持有，banks 重建时不变），nullptr 表示统计关闭
+    llama_moe_cache::heat_stats * heat = nullptr;
+
     // GPU-side lookup (LLAMA_MOE_CACHE_FETCH=1): see ggml_moe_fetch
     bool    fetch   = false;
     int32_t f_pool  = 256; // free slots per group, shared by its layers, refilled between forwards
@@ -1746,6 +1773,9 @@ struct llama_moe_cache::impl {
     }
 
     void begin_forward() {
+        if (heat) {
+            heat->forwards++;
+        }
         if (worker) {
             worker->wake();
         }
@@ -1765,6 +1795,9 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_get(f_pools, f_pool_host.data(), 0, ggml_nbytes(f_pools));
             f_forwards++;
             f_trace_fwd++;
+            if (heat) {
+                heat->gpu_fwd++;
+            }
         }
         f_calls++;
 
@@ -1811,6 +1844,12 @@ struct llama_moe_cache::impl {
             for (int32_t t = 0; t < nt; ++t) {
                 const int32_t e = row[o_tr + 2*t];
                 const int32_t v = row[o_tr + 2*t + 1];
+                // fork: 热度统计。trace 是这条路径已经读回 host 的数据，这里只是计数，不引入同步；
+                // 一个条目是该层该 forward 的一个 distinct 专家（被 CPU 接手的 miss 也算被选中）
+                if (heat && e >= 0 && e < heat->n_expert) {
+                    heat->gpu[(size_t) il*heat->n_expert + e]++;
+                    heat->gpu_sel++;
+                }
                 if (v & (1 << 28)) {
                     f_cpu++;
                     if (adm_max > 0 && (int32_t) adm_want.size() < adm_cap && e >= 0 && e < NE) {
@@ -2277,6 +2316,19 @@ struct llama_moe_cache::impl {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
 
+        // fork: 热度统计。ids 是这条路径已经读回 host 的完整 (token, expert) 选择列表，每个
+        // (token, expert) 选中 +1（不管命中还是 miss）；这里只是计数，不引入同步
+        if (heat) {
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const int32_t e = ids[i];
+                if (e >= 0 && e < heat->n_expert) {
+                    heat->host[(size_t) il*heat->n_expert + e]++;
+                }
+            }
+            heat->host_calls++;
+            heat->host_sel += ids.size();
+        }
+
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         // fork: into the banks of the partition of this layer
         const group::part & part = g.parts[l.ip];
@@ -2605,6 +2657,30 @@ static bool llama_moe_cache_resident_released() {
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<pinned_range> * pinned_in, bool resident) :
     model(&model), backends(backends), bufts(bufts), size_bytes(size) {
+    // fork: 专家热度统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。关闭时 heat 是空指针，计数器不分配、
+    // 各计数点只有一个空指针判断；开启时也只读已经回到 host 的选择结果，不加同步、不加锁
+    const char * heat_env = getenv("LLAMA_MOE_HEAT_STATS");
+    if (heat_env && atoi(heat_env) != 0 && !model.hparams.no_alloc) {
+        heat = std::make_unique<heat_stats>();
+        heat->n_layer       = (int32_t) model.layers.size();
+        heat->n_expert      = (int32_t) model.hparams.n_expert;
+        heat->n_expert_used = (int32_t) model.hparams.n_expert_used_max();
+        heat->host.assign((size_t) heat->n_layer*heat->n_expert, 0);
+        heat->gpu .assign((size_t) heat->n_layer*heat->n_expert, 0);
+        heat->layer_experts.assign(model.layers.size(), 0);
+        for (size_t il = 0; il < model.layers.size(); ++il) {
+            const size_t n = llama_moe_cache_layer_experts(model.layers[il]).size();
+            heat->n_tensors          += (int32_t) n;
+            heat->layer_experts[il]   = n > 0 ? 1 : 0;
+        }
+        if (const char * f = getenv("LLAMA_MOE_HEAT_STATS_FILE")) {
+            heat->file = f;
+        }
+        // fork: 用 WARN 而不是 INFO：server 默认 verbosity = 3（WARN），INFO 会被过滤掉
+        LLAMA_LOG_WARN("%s: expert heat statistics on: %d layers x %d experts, %d expert tensors\n", __func__,
+                heat->n_layer, heat->n_expert, heat->n_tensors);
+    }
+
     const char * fetch_env = getenv("LLAMA_MOE_CACHE_FETCH");
     const bool fetch_want = fetch_env == nullptr || atoi(fetch_env) != 0;
     const bool pin_want   = getenv("LLAMA_MOE_CACHE_PIN") && atoi(getenv("LLAMA_MOE_CACHE_PIN")) != 0;
@@ -2622,7 +2698,7 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
     }
     const bool want_res = resident && llama_moe_cache_resident_configured();
     if (size > 0 || want_res) {
-        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res));
+        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -2651,7 +2727,112 @@ void llama_moe_cache::unpin_host_experts(std::vector<pinned_range> & pinned) {
     pinned.clear();
 }
 
-llama_moe_cache::~llama_moe_cache() = default;
+llama_moe_cache::~llama_moe_cache() {
+    log_heat_stats();
+}
+
+// fork: 进程退出时打印专家热度统计（LLAMA_MOE_HEAT_STATS=1）。纯观测：只读计数器，不影响推理
+void llama_moe_cache::log_heat_stats() const {
+    if (!heat) {
+        return;
+    }
+    const size_t NL = (size_t) heat->n_layer;
+    const size_t NE = (size_t) heat->n_expert;
+    const size_t N  = NL*NE;
+    if (N == 0) {
+        return;
+    }
+
+    // 两条路径的计数合并（粒度不同，见 heat_stats 的说明；哪条路径有数据看下面的汇总）
+    std::vector<uint64_t> all(N);
+    uint64_t total = 0;
+    for (size_t i = 0; i < N; ++i) {
+        all[i] = heat->host[i] + heat->gpu[i];
+        total  += all[i];
+    }
+
+    // (a) 覆盖率 -> 累计访问占比：锁住最热的 X% 专家能覆盖多少访问
+    std::vector<uint64_t> sorted(all);
+    std::sort(sorted.begin(), sorted.end(), std::greater<uint64_t>());
+    LLAMA_LOG_WARN("LLAMA_MOE_HEAT_STATS: coverage -> access share\n");
+    static const int pcts[] = { 1, 5, 10, 20, 30, 50, 70, 100 };
+    size_t   idx = 0;
+    uint64_t acc = 0;
+    for (int pct : pcts) {
+        size_t k = (size_t) std::ceil((double) pct/100.0*(double) N);
+        k = std::min(std::max<size_t>(k, 1), N);
+        while (idx < k) {
+            acc += sorted[idx++];
+        }
+        LLAMA_LOG_WARN("  top %3d%% of experts -> %5.1f%% of accesses\n", pct,
+                total > 0 ? 100.0*(double) acc/(double) total : 0.0);
+    }
+    size_t never = 0;
+    for (size_t i = 0; i < N; ++i) {
+        never += sorted[i] == 0 ? 1 : 0;
+    }
+    LLAMA_LOG_WARN("  never accessed: %zu experts (%.1f%%)\n", never, 100.0*(double) never/(double) N);
+
+    // (b) 层间热度分布：每层的访问占比 + 该层内部 top-10% 专家覆盖该层多少访问
+    LLAMA_LOG_WARN("LLAMA_MOE_HEAT_STATS: per-layer\n");
+    std::vector<uint64_t> row(NE);
+    size_t n_layer_experts = 0, n_layer_counted = 0;
+    for (size_t il = 0; il < NL; ++il) {
+        const bool has_experts = il < heat->layer_experts.size() && heat->layer_experts[il];
+        n_layer_experts += has_experts ? 1 : 0;
+        uint64_t lt = 0;
+        for (size_t e = 0; e < NE; ++e) {
+            row[e] = all[il*NE + e];
+            lt    += row[e];
+        }
+        if (lt == 0) {
+            LLAMA_LOG_WARN("  layer %2zu:   0.0%% of accesses, top-10%% experts ->   0.0%% of its accesses%s\n", il,
+                    has_experts ? "  (never went through a cache lookup)" : "  (no expert tensors)");
+            continue;
+        }
+        n_layer_counted++;
+        std::sort(row.begin(), row.end(), std::greater<uint64_t>());
+        const size_t k = std::min(std::max<size_t>((size_t) std::ceil(0.1*(double) NE), 1), NE);
+        uint64_t top = 0;
+        for (size_t i = 0; i < k; ++i) {
+            top += row[i];
+        }
+        LLAMA_LOG_WARN("  layer %2zu: %5.1f%% of accesses, top-10%% experts -> %5.1f%% of its accesses\n", il,
+                100.0*(double) lt/(double) total, 100.0*(double) top/(double) lt);
+    }
+
+    // (c) 汇总
+    LLAMA_LOG_WARN("LLAMA_MOE_HEAT_STATS: summary\n");
+    LLAMA_LOG_WARN("  forwards: %llu (%llu produced a GPU-side trace)\n",
+            (unsigned long long) heat->forwards, (unsigned long long) heat->gpu_fwd);
+    LLAMA_LOG_WARN("  accesses: %llu (host-side %llu in %llu layer lookups, gpu-side %llu distinct entries)\n",
+            (unsigned long long) total, (unsigned long long) heat->host_sel,
+            (unsigned long long) heat->host_calls, (unsigned long long) heat->gpu_sel);
+    LLAMA_LOG_WARN("  never accessed: %zu of %zu experts (%.1f%%)\n", never, N, 100.0*(double) never/(double) N);
+    LLAMA_LOG_WARN("  layers: %zu with experts, %zu counted\n", n_layer_experts, n_layer_counted);
+
+    // (d) 可选：把原始频次落盘（magic + 指纹 + n_layer*n_expert 个 uint32）
+    if (!heat->file.empty()) {
+        FILE * f = fopen(heat->file.c_str(), "wb");
+        if (!f) {
+            LLAMA_LOG_WARN("LLAMA_MOE_HEAT_STATS: cannot write %s\n", heat->file.c_str());
+            return;
+        }
+        const char     magic[8] = { 'M', 'O', 'E', 'H', 'E', 'A', 'T', '1' };
+        const uint32_t hdr[4]   = { (uint32_t) heat->n_expert, (uint32_t) heat->n_expert_used,
+                                    (uint32_t) heat->n_layer,  (uint32_t) heat->n_tensors };
+        std::vector<uint32_t> raw(N);
+        for (size_t i = 0; i < N; ++i) {
+            raw[i] = (uint32_t) std::min<uint64_t>(all[i], 0xFFFFFFFFull);
+        }
+        fwrite(magic, 1, sizeof(magic), f);
+        fwrite(hdr, sizeof(uint32_t), 4, f);
+        fwrite(raw.data(), sizeof(uint32_t), N, f);
+        fclose(f);
+        LLAMA_LOG_WARN("LLAMA_MOE_HEAT_STATS: wrote %s (magic MOEHEAT1, n_expert %u, n_expert_used %u, n_layer %u, n_tensors %u, %zu x uint32)\n",
+                heat->file.c_str(), hdr[0], hdr[1], hdr[2], hdr[3], N);
+    }
+}
 
 void llama_moe_cache::release_banks() {
     if (pimpl) {
@@ -2686,7 +2867,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     resident_active = false;
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res));
+        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -2707,7 +2888,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     }
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res));
+        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
