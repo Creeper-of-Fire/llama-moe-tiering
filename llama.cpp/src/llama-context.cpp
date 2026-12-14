@@ -2484,6 +2484,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                // fork: the read back of the logits is asynchronous and the caller reads logits.data as
+                // soon as decode() returns. a staged upload of the expert weights can still be in flight
+                // at that point: the pageable segment of a slot-ized layer goes through the staging
+                // buffer of the driver, which is far slower than a page-locked copy, so the compute of
+                // the last split is not finished when the host asks for the logits. wait for the copy.
+                ggml_backend_synchronize(backend_res);
             }
         }
 
@@ -3594,6 +3600,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
+
     static const bool upload_dbg = getenv("LLAMA_MOE_UPLOAD_DEBUG") != nullptr;
     static int upload_dbg_calls = 0;
     if (upload_dbg) {
@@ -3664,6 +3671,36 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return h ? h : (const uint8_t *) src->data + e*expert_size;
     };
 
+    // fork: 上传 [a, b) 这段专家。slot 化之后一层的专家在 host 内存里最多两段（锁页 arena 段 +
+    // pageable 段），必须按段切分，否则会越过段的边界读到别的专家。decoy_src 非空时保持从零缓冲算起。
+    // 返回上传的字节数。fast path 与 slow path 共用，所以定义在两者的分叉之前。
+    auto upload_range = [&](ggml_backend_t be, int64_t a, int64_t b, size_t padding, const uint8_t * decoy_src) -> size_t {
+        if (a >= b) {
+            return 0;
+        }
+        llama_moe_cache::host_segment segs[4];
+        int32_t n_seg = (decoy_src == nullptr && lctx->moe_cache && h_w >= 0) ?
+            lctx->moe_cache->host_segments(h_il, h_w, a, b, segs, 4) : 0;
+        if (n_seg <= 0) {
+            const uint8_t * src = decoy_src ? decoy_src + (size_t) a*expert_size : host_at(a);
+            const size_t len = (size_t) (b - a)*expert_size + padding;
+            ggml_backend_tensor_set_async(be, dst, src, (size_t) a*expert_size, len);
+            return len;
+        }
+        size_t bytes = 0;
+        for (int32_t s = 0; s < n_seg; ++s) {
+            ggml_backend_tensor_set_async(be, dst, segs[s].ptr, (size_t) segs[s].first*expert_size, (size_t) segs[s].n*expert_size);
+            bytes += (size_t) segs[s].n*expert_size;
+        }
+        if (padding > 0) {
+            // fork: padding 不能从最后一个专家的末尾越界读（那可能是 arena / pageable 段的末尾），
+            // 改为从最后一个专家的开头再读一次：真实权重，同样没有 NaN（MMQ 的要求）。
+            ggml_backend_tensor_set_async(be, dst, host_at(b - 1), (size_t) b*expert_size, padding);
+            bytes += padding;
+        }
+        return bytes;
+    };
+
     // number of tokens above which the ids of the experts are not read back and the layer is uploaded
     // as a whole. in a batch of that size practically every expert of the layer is selected, so the
     // readback is pure overhead: it forces a full device synchronization on every single layer, which
@@ -3708,7 +3745,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         static const bool stage_simple = getenv("GGML_SCHED_STAGE_SIMPLE") != nullptr;
         if (stage_simple) {
             ggml_backend_synchronize(backend);
-            ggml_backend_tensor_set(dst, host_at(0), 0, nbytes);
+            // fork: slot 化之后一层的专家在 host 内存里最多两段（锁页 arena 段 + pageable 段），
+            // 整层上传必须按段切分。查不到分段信息时退回原来的单段算术。
+            llama_moe_cache::host_segment segs[4];
+            const int32_t n_seg = (lctx->moe_cache && h_w >= 0) ?
+                lctx->moe_cache->host_segments(h_il, h_w, 0, n_expert, segs, 4) : 0;
+            if (n_seg > 0) {
+                for (int32_t s = 0; s < n_seg; ++s) {
+                    ggml_backend_tensor_set(dst, segs[s].ptr, (size_t) segs[s].first*expert_size, (size_t) segs[s].n*expert_size);
+                }
+            } else {
+                ggml_backend_tensor_set(dst, host_at(0), 0, nbytes);
+            }
             return true;
         }
 
@@ -3839,24 +3887,16 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                const size_t off = next*expert_size;
-                const size_t len = (e - next)*expert_size;
-                // fork: 段的起始地址查 host 指针表（decoy 时保持从零缓冲算起）
-                ggml_backend_tensor_set_async(up, dst, decoy ? payload + off : host_at(next), off, len);
-                h2d += len;
+                // fork: 按 slot 段切分上传（decoy 时保持从零缓冲算起）
+                h2d += upload_range(up, next, e, 0, decoy ? payload : nullptr);
             }
             e   += n;
             next = e;
             n_dev += n;
         }
         if (next < n_expert) {
-            const size_t off = next*expert_size;
-            const size_t len = nbytes > off ? nbytes - off : 0;
-            if (len > 0) {
-                // fork: 段的起始地址查 host 指针表（decoy 时保持从零缓冲算起）
-                ggml_backend_tensor_set_async(up, dst, decoy ? payload + off : host_at(next), off, len);
-                h2d += len;
-            }
+            // fork: 按 slot 段切分上传（decoy 时保持从零缓冲算起）
+            h2d += upload_range(up, next, n_expert, 0, decoy ? payload : nullptr);
         }
 
         // fork: GGML_SCHED_STAGE_HOSTPROBE=1 writes a pattern over the WHOLE staging buffer and checks
@@ -3915,7 +3955,17 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                     continue;
                 }
                 dst->data = p;
-                ggml_backend_tensor_set_async(up, dst, payload, 0, nbytes);
+                // fork: slot 化之后整层上传必须按段切分
+                llama_moe_cache::host_segment segs[4];
+                const int32_t n_seg = (lctx->moe_cache && h_w >= 0) ?
+                    lctx->moe_cache->host_segments(h_il, h_w, 0, n_expert, segs, 4) : 0;
+                if (n_seg > 0) {
+                    for (int32_t k = 0; k < n_seg; ++k) {
+                        ggml_backend_tensor_set_async(up, dst, segs[k].ptr, (size_t) segs[k].first*expert_size, (size_t) segs[k].n*expert_size);
+                    }
+                } else {
+                    ggml_backend_tensor_set_async(up, dst, payload, 0, nbytes);
+                }
             }
             dst->data = saved;
         }
@@ -4013,10 +4063,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 const size_t len_c = std::min((size_t) (nbytes - off_c), n_check);
                 ggml_backend_tensor_get_async(up, dst, check_buf.data(), off_c, len_c);
                 ggml_backend_synchronize(up);
+                // fork: slot 化之后 src->data 只指向第 0 个 slot，采样点要按专家查 host 指针表
+                // （采样偏移是 nbytes/4 的倍数，正好落在专家边界上）。
+                const int64_t  e_c  = off_c / (int64_t) expert_size;
+                const size_t   in_e = (size_t) (off_c % (int64_t) expert_size);
+                const uint8_t * h_c = host_at(e_c);
                 size_t bad_i = 0;
                 bool bad = false;
                 for (size_t i = 0; i < len_c; i++) {
-                    if (check_buf[i] != ((const uint8_t *) src->data)[off_c + i]) {
+                    if (check_buf[i] != h_c[in_e + i]) {
                         bad_i = i;
                         bad = true;
                         break;
@@ -4026,13 +4081,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                     // only report the first byte of the sample, but show a few bytes of both sides
                     fprintf(stderr, "moe-check: MISMATCH %s at offset %lld (dst %p src %p, byte %zu: %02x != %02x) [dst:",
                             src->name, (long long) off_c, (void *) dst->data, (void *) src->data,
-                            bad_i, check_buf[bad_i], ((const uint8_t *) src->data)[off_c + bad_i]);
+                            bad_i, check_buf[bad_i], h_c[in_e + bad_i]);
                     for (size_t i = 0; i < 8 && i < len_c; i++) {
                         fprintf(stderr, " %02x", check_buf[i]);
                     }
                     fprintf(stderr, "] [src:");
                     for (size_t i = 0; i < 8 && i < len_c; i++) {
-                        fprintf(stderr, " %02x", ((const uint8_t *) src->data)[off_c + i]);
+                        fprintf(stderr, " %02x", h_c[in_e + i]);
                     }
                     fprintf(stderr, "]\n");
                     n_bad++;
@@ -4102,21 +4157,17 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                // fork: 段的起始地址查 host 指针表
-                ggml_backend_tensor_set_async(backend, dst, host_at(next), next*expert_size, (e - next)*expert_size);
+                // fork: 按 slot 段切分上传
+                upload_range(backend, next, e, 0, nullptr);
             }
             e   += n;
             next = e;
         }
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
-        const size_t offset  = next*expert_size;
+        // fork: 按 slot 段切分上传；padding 由 upload_range 从最后一个专家的开头再读一次，不越过段的末尾
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
-        const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0) {
-            // fork: 段的起始地址查 host 指针表
-            ggml_backend_tensor_set_async(backend, dst, host_at(next), offset, size);
-        }
+        upload_range(backend, next, last + 1, padding, nullptr);
 
         first = last + 1;
     }

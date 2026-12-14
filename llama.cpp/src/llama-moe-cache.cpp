@@ -877,9 +877,9 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     const llama_model & model_ref;
-    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr, const std::vector<const uint8_t *> * host_ptr_in = nullptr, int32_t host_ptr_stride_in = 0, int32_t host_n_expert_in = 0) :
+    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr, const std::vector<const uint8_t *> * host_ptr_in = nullptr, int32_t host_ptr_stride_in = 0, int32_t host_n_expert_in = 0, const std::vector<uint8_t> * host_arena_in = nullptr) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), model_ref(model), pinned(pinned), heat(heat_in),
-            host_ptr(host_ptr_in), host_ptr_stride(host_ptr_stride_in), host_n_expert(host_n_expert_in) {
+            host_ptr(host_ptr_in), host_ptr_stride(host_ptr_stride_in), host_n_expert(host_n_expert_in), host_arena(host_arena_in) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -898,8 +898,15 @@ struct llama_moe_cache::impl {
         // experts back and synchronizes the stream once per layer, which is 48 round trips per token.
         // it is on by default, LLAMA_MOE_CACHE_FETCH=0 turns it off.
         {
+            // fork: 这一步把 GPU-side lookup 全局关掉（中间态）。专家按层分到锁页 arena 段和 pageable 段之后，
+            // pageable 段的 slot 没有 device address，k_moe_fetch_copy 读到 0 就是垃圾。decode 走 host-side
+            // slot_map 路径（每层一次同步，慢是预期的），恢复 fetch 是下一步的事。
             const char * fetch_env = getenv("LLAMA_MOE_CACHE_FETCH");
-            fetch = fetch_env == nullptr || atoi(fetch_env) != 0;
+            const bool fetch_want = fetch_env == nullptr || atoi(fetch_env) != 0;
+            if (fetch_want) {
+                LLAMA_LOG_WARN("%s: the GPU-side lookup is disabled: the pageable experts have no device address, the decode goes through the host-side slot map\n", __func__);
+            }
+            fetch = false;
         }
         if (getenv("LLAMA_MOE_FETCH_POOL")) {
             f_pool = std::max(8, atoi(getenv("LLAMA_MOE_FETCH_POOL")));
@@ -1400,9 +1407,18 @@ struct llama_moe_cache::impl {
                         const ggml_tensor * w    = l.experts[ip];
                         ggml_tensor       * bank = g.parts[l.ip].banks[ip];
                         // the experts of the layer, one slot each
-                        // fork: 整层上传的起始地址查 host 指针表（第 0 个专家），查不到退回 w->data
-                        const uint8_t * h = host_expert(il, 0, (int32_t) ip);
-                        ggml_backend_tensor_set(bank, h ? h : (const uint8_t *) w->data, 0, w->nb[2]*w->ne[2]);
+                        // fork: slot 化之后一层的专家在 host 内存里最多两段（锁页 arena 段 + pageable 段），
+                        // 整层上传必须按段切分。查不到分段信息时退回原来的单段算术。
+                        llama_moe_cache::host_segment segs[4];
+                        const int32_t n_seg = host_segments(il, (int32_t) ip, 0, (int64_t) w->ne[2], segs, 4);
+                        if (n_seg > 0) {
+                            for (int32_t s = 0; s < n_seg; ++s) {
+                                ggml_backend_tensor_set(bank, segs[s].ptr, (size_t) segs[s].first*w->nb[2], (size_t) segs[s].n*w->nb[2]);
+                            }
+                        } else {
+                            const uint8_t * h = host_expert(il, 0, (int32_t) ip);
+                            ggml_backend_tensor_set(bank, h ? h : (const uint8_t *) w->data, 0, w->nb[2]*w->ne[2]);
+                        }
                     }
                     // the slot of an expert is the expert itself, the slots are never evicted
                     g.lru.pin_layer(il, 0);
@@ -1570,6 +1586,8 @@ struct llama_moe_cache::impl {
     const std::vector<const uint8_t *> * host_ptr = nullptr;
     int32_t host_ptr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
     int32_t host_n_expert   = 0;
+    // fork: 与 host_ptr 同布局的 arena 标记（1 = 锁页 arena 段，0 = pageable 段），见 llama_moe_cache::host_arena
+    const std::vector<uint8_t> * host_arena = nullptr;
 
     // fork: (il, e, w) 的 host 指针，查不到返回 nullptr（调用方退回 data + e*nb[2]）
     const uint8_t * host_expert(int32_t il, int64_t e, int32_t w) const {
@@ -1578,6 +1596,33 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         return (*host_ptr)[((size_t) il*host_n_expert + (size_t) e)*host_ptr_stride + (size_t) w];
+    }
+
+    // fork: 把 [e0, e1) 切成连续 host 内存的段，0 = 表里没有这一项（调用方退回单段算术）
+    int32_t host_segments(int32_t il, int32_t w, int64_t e0, int64_t e1, llama_moe_cache::host_segment * out, int32_t max) const {
+        if (!host_ptr || host_ptr->empty() || !host_arena || host_arena->empty() ||
+                il < 0 || il >= (int32_t) layers.size() || w < 0 || w >= host_ptr_stride ||
+                e0 < 0 || e1 <= e0 || e1 > host_n_expert || max <= 0) {
+            return 0;
+        }
+        int32_t n = 0;
+        for (int64_t e = e0; e < e1; ) {
+            const size_t  k0  = ((size_t) il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + (size_t) w;
+            const uint8_t cur = (*host_arena)[k0];
+            int64_t end = e + 1;
+            while (end < e1 && (*host_arena)[((size_t) il*(size_t) host_n_expert + (size_t) end)*(size_t) host_ptr_stride + (size_t) w] == cur) {
+                end++;
+            }
+            if (n >= max) {
+                return 0;
+            }
+            out[n].ptr   = (*host_ptr)[k0];
+            out[n].first = e;
+            out[n].n     = end - e;
+            n++;
+            e = end;
+        }
+        return n;
     }
 
     void init_cpu(const llama_model & model) {
@@ -1780,24 +1825,17 @@ struct llama_moe_cache::impl {
             GGML_ASSERT(l.experts.size() <= 3);
             desc[16*il + 0] = (int64_t) l.experts.size();
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                const uintptr_t d = dev_of(l.experts[ip]->data);
-                if (d == 0) {
-                    // fork: 走到这里说明这个专家既不是 cudaMallocHost 分配的，cudaHostRegister 也没成功
-                    // （pin_host_experts_for_model 的日志里有 failed 的字节数），GPU 拿不到它的 device 地址，
-                    // 强行走 GPU-side lookup 会读到垃圾，只能整条关掉。fail loud，别让性能悄悄退化。
-                    LLAMA_LOG_ERROR("%s: %s has no device address (cudaHostRegister failed, see the page-locking log above), GPU-side lookup disabled\n", __func__, l.experts[ip]->name);
-                    fetch = false;
-                    return;
-                }
-                // fork: desc[1 + 3*ip] 保持原样填写，别的代码路径可能还在用 (kept for other paths)
-                desc[16*il + 1 + 3*ip] = (int64_t) d;
+                // fork: slot 化之后 tensor->data 只指向该张量的第一个 slot，一层的专家在 host 内存里最多两段。
+                // desc[1 + 3*ip] 保持原样填写，别的代码路径可能还在用 (kept for other paths)。
+                desc[16*il + 1 + 3*ip] = (int64_t) dev_of(l.experts[ip]->data);
                 GGML_ASSERT(l.experts[ip]->ne[2] == f_n_expert);
                 for (int32_t e = 0; e < f_n_expert; ++e) {
-                    const size_t es = l.experts[ip]->nb[2];
-                    const uintptr_t a = dev_of((const uint8_t *) l.experts[ip]->data + (size_t) e*es);
-                    // 逐专家查 device 地址，查不到时退回 base + e*size，与改动前的 kernel 逐字节一致 (fallback)
-                    // 只有专家张量跨越了 page-locked range 的边界才会走到这里 (only then)
-                    addr[((size_t) il*f_n_expert + e)*n_w_stride + ip] = a != 0 ? (int64_t) a : (int64_t) (d + (int64_t) ((size_t) e*es));
+                    // fork: 逐专家查 slot 的 device 地址。锁页 arena 段的 slot 由 cudaMallocHost 分配，
+                    // 拿得到 device address；pageable 段的 slot 拿不到，填 0 —— k_moe_fetch_copy 读到 0
+                    // 就是垃圾，所以这一版的 fetch 全局关闭（见 impl 构造里的说明），下一步恢复。
+                    const uint8_t * h = host_expert(il, e, (int32_t) ip);
+                    const uintptr_t a = h ? dev_of(h) : dev_of((const uint8_t *) l.experts[ip]->data + (size_t) e*l.experts[ip]->nb[2]);
+                    addr[((size_t) il*f_n_expert + e)*n_w_stride + ip] = (int64_t) a;
                 }
                 desc[16*il + 2 + 3*ip] = (int64_t) l.experts[ip]->nb[2];
                 // fork: the banks of the partition of this layer (its type layout), the slots of the layer are
@@ -2454,10 +2492,21 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                // fork: 查 per-expert host 指针表 (table lookup)，查不到退回原来的算术
-                const uint8_t * h = host_expert(il, fills[i].expert, (int32_t) ip);
-                ggml_backend_tensor_set_async(backend, bank, h ? h : (const uint8_t *) w->data + fills[i].expert*expert_size,
-                        fills[i].slot*expert_size, n*expert_size);
+                // fork: 查 per-expert host 指针表 (table lookup)，并按 slot 段切分：连续的专家在 host 内存里
+                // 可能跨段（锁页 arena 段 / pageable 段）。查不到表时退回原来的算术。
+                llama_moe_cache::host_segment segs[4];
+                const int64_t e_first = fills[i].expert;
+                const int32_t n_seg = host_segments(il, (int32_t) ip, e_first, e_first + (int64_t) n, segs, 4);
+                if (n_seg > 0) {
+                    for (int32_t s = 0; s < n_seg; ++s) {
+                        const int64_t slot = fills[i].slot + (segs[s].first - e_first);
+                        ggml_backend_tensor_set_async(backend, bank, segs[s].ptr, (size_t) slot*expert_size, (size_t) segs[s].n*expert_size);
+                    }
+                } else {
+                    const uint8_t * h = host_expert(il, fills[i].expert, (int32_t) ip);
+                    ggml_backend_tensor_set_async(backend, bank, h ? h : (const uint8_t *) w->data + fills[i].expert*expert_size,
+                            fills[i].slot*expert_size, n*expert_size);
+                }
                 bytes += n*expert_size;
                 i += n;
             }
@@ -2496,10 +2545,20 @@ struct llama_moe_cache::impl {
                         while (i + n < pf_fills.size() && pf_fills[i + n].expert == pf_fills[i].expert + (int32_t) n && pf_fills[i + n].slot == pf_fills[i].slot + (int32_t) n) {
                             n++;
                         }
-                        // fork: 查 per-expert host 指针表 (table lookup)，查不到退回原来的算术
-                        const uint8_t * h = host_expert(il + 1, pf_fills[i].expert, (int32_t) ip);
-                        ggml_backend_tensor_set_async(pf_backend, bank, h ? h : (const uint8_t *) w->data + pf_fills[i].expert*expert_size,
-                                pf_fills[i].slot*expert_size, n*expert_size);
+                        // fork: 查 per-expert host 指针表 (table lookup)，并按 slot 段切分（见上面 host-side fills）
+                        llama_moe_cache::host_segment segs[4];
+                        const int64_t e_first = pf_fills[i].expert;
+                        const int32_t n_seg = host_segments(il + 1, (int32_t) ip, e_first, e_first + (int64_t) n, segs, 4);
+                        if (n_seg > 0) {
+                            for (int32_t s = 0; s < n_seg; ++s) {
+                                const int64_t slot = pf_fills[i].slot + (segs[s].first - e_first);
+                                ggml_backend_tensor_set_async(pf_backend, bank, segs[s].ptr, (size_t) slot*expert_size, (size_t) segs[s].n*expert_size);
+                            }
+                        } else {
+                            const uint8_t * h = host_expert(il + 1, pf_fills[i].expert, (int32_t) ip);
+                            ggml_backend_tensor_set_async(pf_backend, bank, h ? h : (const uint8_t *) w->data + pf_fills[i].expert*expert_size,
+                                    pf_fills[i].slot*expert_size, n*expert_size);
+                        }
                         pf_bytes += n*expert_size;
                         i += n;
                     }
@@ -2641,6 +2700,9 @@ void llama_moe_expert_host_set_budget(size_t bytes) {
     g_moe_log_pinned     = 0;
     g_moe_log_pageable   = 0;
     g_moe_resident_bytes = 0;
+    // fork: -fit 的 memory-fit 预演与真实加载是两次 llama_model_load，两次分配的张量指针不同：
+    // 上一次登记的 slot 表必须清掉，否则预演留下的悬空指针会被当成真实 slot。
+    llama_moe_expert_slots_reset();
 }
 
 void llama_moe_expert_host_add_pinned(size_t bytes) {
@@ -2649,6 +2711,152 @@ void llama_moe_expert_host_add_pinned(size_t bytes) {
 
 void llama_moe_expert_host_add_resident(size_t bytes) {
     g_moe_resident_bytes += bytes;
+}
+
+// fork: 专家 slot 表。loader 分配每层的专家 context 时登记，moe cache 的 per-expert host 指针表、
+// per-expert device 地址表和 prefill 的 staging ring 都查它。一个 (层, 专家, 张量) = 一个 slot = 一份内存：
+// 要么在锁页 arena 段里，要么在 pageable 段里。
+//   段内布局：按 (张量, 专家) 顺序地址连续 —— 第 w 个张量的前 n_arena 个专家在 arena 段里连续，
+//   后 n_expert - n_arena 个在 pageable 段里连续。两块都按层分段，段间不要求连续。
+struct moe_slot_tensor {
+    std::vector<const uint8_t *> ptr; // [ne[2]] 每个专家的 host 指针
+    int64_t n_arena = 0;              // 前 n_arena 个专家在锁页 arena 段里，其余在 pageable 段
+};
+struct moe_slot_layer {
+    uint8_t * arena_base  = nullptr; // 该层 arena 段的起始地址（nullptr = 该层全在 pageable）
+    size_t    arena_bytes = 0;
+};
+static std::unordered_map<const ggml_tensor *, moe_slot_tensor> g_moe_slots;
+static std::unordered_map<int32_t, moe_slot_layer>               g_moe_slot_layers;
+static size_t  g_moe_arena_bytes    = 0; // --moe-pin-mib 的 arena 大小，0 = 不限（全部专家进 arena）
+static int32_t g_moe_arena_layers   = 1; // host 专家层数，arena 按层均分
+static size_t  g_moe_expert_bytes_min = 0; // 单个专家的字节数（该层全部专家张量的 nb[2] 之和），各层量化类型不同
+static size_t  g_moe_expert_bytes_max = 0;
+static int64_t g_moe_arena_experts  = 0; // 日志用：全部层进 arena 的专家数之和
+static int64_t g_moe_page_experts   = 0; // 日志用：全部层进 pageable 的专家数之和
+static int64_t g_moe_arena_min      = -1;
+static int64_t g_moe_arena_max      = 0;
+
+void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer) {
+    g_moe_arena_bytes   = arena_bytes;
+    g_moe_arena_layers  = n_host_layer > 0 ? n_host_layer : 1;
+    g_moe_expert_bytes_min = 0;
+    g_moe_expert_bytes_max = 0;
+    g_moe_arena_experts = 0;
+    g_moe_page_experts  = 0;
+    g_moe_arena_min     = -1;
+    g_moe_arena_max     = 0;
+}
+
+void llama_moe_expert_slots_reset() {
+    g_moe_slots.clear();
+    g_moe_slot_layers.clear();
+}
+
+const std::vector<const uint8_t *> * llama_moe_expert_slots_of(const struct ggml_tensor * t) {
+    const auto it = g_moe_slots.find(t);
+    return it == g_moe_slots.end() ? nullptr : &it->second.ptr;
+}
+
+int64_t llama_moe_expert_slots_n_arena(const struct ggml_tensor * t) {
+    const auto it = g_moe_slots.find(t);
+    return it == g_moe_slots.end() ? 0 : it->second.n_arena;
+}
+
+// fork: 分配一层 context 的全部专家 slot 并登记。arena 预算按层均分，所以每层进 arena 的专家数相同、
+// 段大小一致（各层专家字节数相同的模型上）。这一步不做热度：每层按专家编号顺序取前 N 个进 arena。
+llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_context * ctx, int32_t il) {
+    llama_moe_expert_layer_bufs res;
+
+    std::vector<ggml_tensor *> ts;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        ts.push_back(t);
+    }
+    if (ts.empty()) {
+        return res;
+    }
+
+    // 该层单个专家的字节数（gate + up + down 合计）与专家数
+    size_t  leb = 0;
+    int64_t n_expert = 0;
+    for (const ggml_tensor * t : ts) {
+        leb += (size_t) t->nb[2];
+        n_expert = std::max(n_expert, (int64_t) t->ne[2]);
+    }
+    if (leb == 0 || n_expert <= 0) {
+        throw std::runtime_error(format("layer %d: the expert tensors have no size", il));
+    }
+    g_moe_expert_bytes_min = g_moe_expert_bytes_min == 0 ? leb : std::min(g_moe_expert_bytes_min, leb);
+    g_moe_expert_bytes_max = std::max(g_moe_expert_bytes_max, leb);
+
+    int64_t n_arena = n_expert;
+    if (g_moe_arena_bytes > 0) {
+        const size_t layer_budget = g_moe_arena_bytes/(size_t) g_moe_arena_layers;
+        n_arena = (int64_t) std::min<size_t>((size_t) n_expert, layer_budget/leb);
+    }
+    const int64_t n_page = n_expert - n_arena;
+
+    if (n_arena > 0) {
+        ggml_backend_buffer_type_t pinned = llama_moe_pinned_host_buffer_type();
+        if (pinned == nullptr) {
+            throw std::runtime_error("no page-locked host buffer type for the expert arena");
+        }
+        const size_t bytes = (size_t) n_arena*leb;
+        res.arena = ggml_backend_buft_alloc_buffer(pinned, bytes);
+        if (res.arena == nullptr) {
+            throw std::runtime_error(format("layer %d: cannot allocate %.2f MiB of page-locked expert arena", il, bytes/1048576.0));
+        }
+        g_moe_log_pinned += bytes;
+    }
+    if (n_page > 0) {
+        const size_t bytes = (size_t) n_page*leb;
+        res.pageable = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_private_type(), bytes);
+        if (res.pageable == nullptr) {
+            throw std::runtime_error(format("layer %d: cannot allocate %.2f MiB of pageable expert memory", il, bytes/1048576.0));
+        }
+        g_moe_log_pageable += bytes;
+    }
+
+    g_moe_arena_experts += n_arena;
+    g_moe_page_experts  += n_page;
+    g_moe_arena_min = g_moe_arena_min < 0 ? n_arena : std::min(g_moe_arena_min, n_arena);
+    g_moe_arena_max = std::max(g_moe_arena_max, n_arena);
+
+    uint8_t * abase = res.arena    ? (uint8_t *) ggml_backend_buffer_get_base(res.arena)    : nullptr;
+    uint8_t * pbase = res.pageable ? (uint8_t *) ggml_backend_buffer_get_base(res.pageable) : nullptr;
+    if (n_arena > 0) {
+        g_moe_slot_layers[il] = moe_slot_layer{ abase, (size_t) n_arena*leb };
+    }
+
+    // tensor->data 指向 arena 段里该张量的起点（n_arena == 0 时指向 pageable 段），所以 e < n_arena 时
+    // data + e*nb[2] 仍然是第 e 个专家；e >= n_arena 时它跨到 pageable 段，查表才是唯一正确的地址来源。
+    size_t a_off = 0, p_off = 0;
+    for (ggml_tensor * t : ts) {
+        const size_t  es  = (size_t) t->nb[2];
+        const int64_t ne2 = (int64_t) t->ne[2];
+
+        moe_slot_tensor st;
+        st.ptr.assign((size_t) ne2, nullptr);
+        st.n_arena = std::min(n_arena, ne2);
+
+        const uint8_t * aw = abase ? abase + a_off : nullptr;
+        const uint8_t * pw = pbase ? pbase + p_off : nullptr;
+        for (int64_t e = 0; e < ne2; ++e) {
+            st.ptr[(size_t) e] = e < st.n_arena ? aw + (size_t) e*es : pw + (size_t) (e - st.n_arena)*es;
+        }
+        a_off += (size_t) st.n_arena*es;
+        p_off += (size_t) (ne2 - st.n_arena)*es;
+
+        t->buffer = st.n_arena > 0 ? res.arena : res.pageable;
+        t->data   = (void *) (st.n_arena > 0 ? aw : pw);
+        g_moe_slots[t] = std::move(st);
+    }
+
+    LLAMA_LOG_INFO("%s: layer %2d: %lld experts, %lld in the page-locked arena (%.2f MiB at %p), %lld pageable (%.2f MiB at %p)\n",
+            __func__, il, (long long) n_expert, (long long) n_arena, (double) n_arena*leb/1048576.0, (void *) abase,
+            (long long) n_page, (double) n_page*leb/1048576.0, (void *) pbase);
+
+    return res;
 }
 
 static const char * llama_moe_expert_host_buft_get_name(ggml_backend_buffer_type_t buft) {
@@ -2723,7 +2931,7 @@ void llama_moe_expert_host_log_stats() {
     const double GiB = 1024.0*1024.0*1024.0;
     char budget[128];
     if (g_moe_pin_budget == 0) {
-        snprintf(budget, sizeof(budget), "0 (unlimited: the load fails if this exceeds what the driver can lock)");
+        snprintf(budget, sizeof(budget), "0 (unlimited: every expert goes into the page-locked arena)");
     } else {
         snprintf(budget, sizeof(budget), "%zu MiB (%.2f GiB)", g_moe_pin_budget/(1024*1024), g_moe_pin_budget/GiB);
     }
@@ -2732,8 +2940,17 @@ void llama_moe_expert_host_log_stats() {
     // （env unset / 0 时专家按正常 buft 选择，一个字节都不进这里）；register 的实际结果见
     // pin_host_experts_for_model 的日志。
     LLAMA_LOG_WARN("%s: host weights: page-locked %.2f GiB, pageable %.2f GiB | "
-                   "VRAM-resident experts %.2f GiB | --moe-pin-mib budget = %s\n",
+                   "VRAM-resident experts %.2f GiB | --moe-pin-mib arena = %s\n",
             __func__, g_moe_log_pinned/GiB, g_moe_log_pageable/GiB, g_moe_resident_bytes/GiB, budget);
+    if (!g_moe_slots.empty()) {
+        // fork: slot 分布。内存账的关键一行：page-locked + pageable 必须等于 host 专家的总量，
+        // 一个专家只有一份（要么在 arena 段、要么在 pageable 段）。
+        LLAMA_LOG_WARN("%s: expert slots: %d host layers, %.2f..%.2f MiB per expert, %lld experts in the arena and "
+                       "%lld pageable (per layer min..max in the arena = %lld..%lld)\n",
+                __func__, g_moe_arena_layers, g_moe_expert_bytes_min/1048576.0, g_moe_expert_bytes_max/1048576.0,
+                (long long) g_moe_arena_experts, (long long) g_moe_page_experts,
+                (long long) g_moe_arena_min, (long long) g_moe_arena_max);
+    }
 }
 
 void llama_moe_cache::pin_host_experts_for_model(
@@ -2802,6 +3019,23 @@ void llama_moe_cache::pin_host_experts_for_model(
             auto experts = llama_moe_cache_layer_experts(model.layers[il]);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
                 continue;
+            }
+            // fork: slot 化之后一个张量横跨锁页 arena 段和 pageable 段，tensor->buffer 只指向其中一段，
+            // 按 buffer type 判断不再成立。改为按该层登记的 arena 段统计：arena 段由 cudaMallocHost 分配，
+            // 锁页是分配方式保证的，不需要再 register；pageable 段不登记、不 register。
+            {
+                const auto it_seg = g_moe_slot_layers.find((int32_t) il);
+                if (it_seg != g_moe_slot_layers.end() && it_seg->second.arena_base != nullptr) {
+                    const uintptr_t a     = (uintptr_t) it_seg->second.arena_base & ~(uintptr_t) (page - 1);
+                    const uintptr_t b_end = ((uintptr_t) it_seg->second.arena_base + it_seg->second.arena_bytes + page - 1) & ~(uintptr_t) (page - 1);
+                    locked_bytes += b_end - a;
+                    locked.emplace_back(a, b_end);
+                    for (const ggml_tensor * w : experts) {
+                        const int64_t na = std::min<int64_t>(llama_moe_expert_slots_n_arena(w), (int64_t) w->ne[2]);
+                        pageable_bytes += (size_t) ((int64_t) w->ne[2] - na)*w->nb[2];
+                    }
+                    continue;
+                }
             }
             for (const ggml_tensor * w : experts) {
                 const ggml_backend_buffer_type_t wt = ggml_backend_buffer_get_type(w->buffer);
@@ -2945,8 +3179,8 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
                 heat->n_layer, heat->n_expert, heat->n_tensors);
     }
 
-    const char * fetch_env = getenv("LLAMA_MOE_CACHE_FETCH");
-    const bool fetch_want = fetch_env == nullptr || atoi(fetch_env) != 0;
+    // fork: fetch 全局关闭（见 impl 构造里的说明），所以这里不再因为 fetch 去 pin 专家。
+    const bool fetch_want = false;
     const bool pin_want   = getenv("LLAMA_MOE_CACHE_PIN") && atoi(getenv("LLAMA_MOE_CACHE_PIN")) != 0;
     if (pinned_in != nullptr && !pinned_in->empty()) {
         // fork: the context has already page-locked the experts (the pin does not belong to the
@@ -2967,7 +3201,7 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
 
     const bool want_res = resident && llama_moe_cache_resident_configured();
     if (size > 0 || want_res) {
-        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert));
+        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3304,7 +3538,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     resident_active = false;
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert));
+        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3325,7 +3559,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     }
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert));
+        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3425,6 +3659,10 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
 
 // fork: 建 per-expert host 指针表（见头文件里 host_ptr 的说明）。表项 = t->data + e*t->nb[2]，在当前布局下
 //   与改动前的算术逐字节恒等，只是把「地址怎么算」换成「地址查表」。
+// fork: 建 per-expert host 指针表与 arena 标记表（见头文件里 host_ptr / host_arena 的说明）。
+//   表项来自 loader 登记的 slot 表（llama_moe_expert_slots_of）：一个专家只有一份内存，前 n_arena 个在
+//   锁页 arena 段里、其余在 pageable 段里。不在 slot 表里的张量（no_alloc、非 host 专家层）退回
+//   t->data + e*t->nb[2]，与改动前逐字节恒等。
 void llama_moe_cache::init_host_ptr(const llama_model & model) {
     host_ptr_stride = 0;
     for (size_t il = 0; il < model.layers.size(); ++il) {
@@ -3434,7 +3672,9 @@ void llama_moe_cache::init_host_ptr(const llama_model & model) {
     if (host_ptr_stride <= 0 || host_n_expert <= 0) {
         return;
     }
-    host_ptr.assign(model.layers.size()*(size_t) host_n_expert*(size_t) host_ptr_stride, nullptr);
+    const size_t n_tab = model.layers.size()*(size_t) host_n_expert*(size_t) host_ptr_stride;
+    host_ptr.assign(n_tab, nullptr);
+    host_arena.assign(n_tab, 0);
     for (size_t il = 0; il < model.layers.size(); ++il) {
         const auto experts = llama_moe_cache_layer_experts(model.layers[il]);
         for (size_t ip = 0; ip < experts.size(); ++ip) {
@@ -3443,8 +3683,16 @@ void llama_moe_cache::init_host_ptr(const llama_model & model) {
             if (!t || !t->data || t->ne[2] > host_n_expert) {
                 continue;
             }
+            const auto * slots = llama_moe_expert_slots_of(t);
+            const int64_t n_arena = slots ? llama_moe_expert_slots_n_arena(t) : 0;
             for (int32_t e = 0; e < (int32_t) t->ne[2]; ++e) {
-                host_ptr[(il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + ip] = (const uint8_t *) t->data + (size_t) e*t->nb[2];
+                const size_t k = (il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + ip;
+                if (slots) {
+                    host_ptr[k]   = (*slots)[(size_t) e];
+                    host_arena[k] = (int64_t) e < n_arena ? 1 : 0;
+                } else {
+                    host_ptr[k] = (const uint8_t *) t->data + (size_t) e*t->nb[2];
+                }
             }
         }
     }
@@ -3456,6 +3704,34 @@ const uint8_t * llama_moe_cache::host_expert(int32_t il, int64_t e, int32_t w) c
         return nullptr;
     }
     return host_ptr[((size_t) il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + (size_t) w];
+}
+
+// fork: 把 [e0, e1) 切成连续 host 内存的段。slot 化之后一层的专家最多两段（锁页 arena 段 + pageable 段），
+// 一次 H2D 上传必须按段切分，否则会越过段的边界读到别的专家。
+int32_t llama_moe_cache::host_segments(int32_t il, int32_t w, int64_t e0, int64_t e1, host_segment * out, int32_t max) const {
+    if (host_ptr.empty() || host_arena.empty() || model == nullptr ||
+            il < 0 || il >= (int32_t) model->layers.size() ||
+            w < 0 || w >= host_ptr_stride || e0 < 0 || e1 <= e0 || e1 > host_n_expert || max <= 0) {
+        return 0;
+    }
+    int32_t n = 0;
+    for (int64_t e = e0; e < e1; ) {
+        const size_t  k0  = ((size_t) il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + (size_t) w;
+        const uint8_t cur = host_arena[k0];
+        int64_t end = e + 1;
+        while (end < e1 && host_arena[((size_t) il*(size_t) host_n_expert + (size_t) end)*(size_t) host_ptr_stride + (size_t) w] == cur) {
+            end++;
+        }
+        if (n >= max) {
+            return 0;
+        }
+        out[n].ptr   = host_ptr[k0];
+        out[n].first = e;
+        out[n].n     = end - e;
+        n++;
+        e = end;
+    }
+    return n;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

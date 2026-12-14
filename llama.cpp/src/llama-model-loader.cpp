@@ -1347,18 +1347,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             const int priv_layers = llama_moe_private_expert_layers();
             const int il_expert   = llama_moe_expert_layer(tn.str());
             if (priv_layers > 0 && llama_moe_expert_tensor(tn.str(), priv_layers)) {
-                if (moe_pin_bytes > 0) {
-                    // fork: --moe-pin-mib N>0：锁页预算封顶。每层的专家独占一个 context（moe_shard = 层号），
-                    // llama_moe_expert_host_buffer_type() 的 alloc_buffer 才有层粒度去判断预算是否用尽；
-                    // ctx_map 按层号升序遍历，所以前面的层优先锁页，预算用完后剩下的层进 pageable。
-                    // 预算 = 0 时走下面那条原路径，行为完全不变。
-                    moe_shard = il_expert;
-                    return llama_moe_expert_host_buffer_type();
+                // fork: 每层的专家独占一个 context（moe_shard = 层号），llama_model_load 的分配循环据此走
+                // slot 化分配（llama_moe_expert_slots_alloc_layer）：每层在锁页 arena 里有一段、在 pageable 里
+                // 有一段，段内地址连续，一个专家只有一份。--moe-pin-mib 是 arena 大小：0 = 不限（该层全部
+                // 专家进 arena），> 0 = arena 按层均分，每层按专家编号顺序取前 N 个进 arena。
+                // 热度文件与运行时 LRU 换区是下一步的事。
+                ggml_backend_buffer_type_t ebuft = llama_moe_expert_host_buffer_type();
+                if (ebuft == nullptr) {
+                    throw std::runtime_error(format("no page-locked host buffer type for the expert tensor %s", tn.str().c_str()));
                 }
-                // fork: 预算 = 0：走原来的单一 context（行为不变），锁页字节数在这里按张量累加供日志使用。
-                // 只有 LLAMA_MOE_PRIVATE_EXPERTS=N>0 的前 N 层专家会走到这里（unset / 0 不进这个分支）。
-                llama_moe_expert_host_add_pinned(ggml_nbytes(t_meta));
-                return llama_moe_pinned_host_buffer_type();
+                moe_shard = il_expert;
+                return ebuft;
             }
             if (il_expert >= 0) {
                 // fork: 专家张量但不在 host（LLAMA_MOE_PRIVATE_EXPERTS 之外的层，或 env unset / 0）：显存常驻。
@@ -1758,11 +1757,33 @@ bool llama_model_loader::load_all_data(
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->read_at_unbuffered(weight->offs, cur->data, n_size);
-                if (check_tensors) {
-                    validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
-                        return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
-                    }));
+                const auto * slots = llama_moe_expert_slots_of(cur);
+                if (slots != nullptr) {
+                    // fork: 专家张量按专家读进各自的 slot —— 一个专家要么在锁页 arena 段、要么在 pageable 段，
+                    // 绝不两份。read_at_unbuffered 的目标指针是任意的（逐块 memcpy 到 ptr + copied），不要求
+                    // 目标连续，所以逐专家读不会多出一次 memcpy：整张量读本来就是 stage -> 目标的 memcpy，
+                    // 代价只是 syscall 从「每张量一次」变成「每专家一次」。
+                    const size_t es = (size_t) cur->nb[2];
+                    for (int64_t e = 0; e < (int64_t) cur->ne[2]; ++e) {
+                        file->read_at_unbuffered(weight->offs + (size_t) e*es, (void *) (*slots)[(size_t) e], es);
+                    }
+                    if (check_tensors) {
+                        validation_result.emplace_back(std::async(std::launch::async, [cur, slots, es] {
+                            for (int64_t e = 0; e < (int64_t) cur->ne[2]; ++e) {
+                                if (!ggml_validate_row_data(cur->type, (*slots)[(size_t) e], es)) {
+                                    return std::make_pair(cur, false);
+                                }
+                            }
+                            return std::make_pair(cur, true);
+                        }));
+                    }
+                } else {
+                    file->read_at_unbuffered(weight->offs, cur->data, n_size);
+                    if (check_tensors) {
+                        validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
+                            return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+                        }));
+                    }
                 }
             } else {
                 // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.

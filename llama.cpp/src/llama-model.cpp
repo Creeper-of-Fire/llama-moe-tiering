@@ -1926,6 +1926,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     pimpl->ctxs_bufs.reserve(n_max_backend_buffer);
 
+    // fork: host 专家的 slot 化分配。arena（--moe-pin-mib）按层均分，所以要先知道有多少层走 host。
+    // 每层在锁页 arena 里有一段、在 pageable 里有一段，段内地址连续，一个专家只有一份。
+    {
+        int32_t n_moe_shard = 0;
+        for (const auto & [key, _] : ml.ctx_map) {
+            n_moe_shard += key.moe_shard >= 0 ? 1 : 0;
+        }
+        if (n_moe_shard > 0) {
+            llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard);
+        }
+    }
+
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
         ggml_context * ctx = ctx_ptr.get();
@@ -1944,7 +1956,32 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // 每个 context 都真实分配 backend buffer，权重由 load_all_data() 从文件读进来。
         // MoE 专家的 context 走 llama_moe_pinned_host_buffer_type()（cudaMallocHost），
         // 锁页由分配方式保证，上传才能跑满 pcie 带宽。
-        {
+        if (ctx_key.moe_shard >= 0 && !ml.no_alloc) {
+            // fork: 专家 context 走 slot 化分配，绕开「一个 context 一个连续 buffer」的前提：
+            // 这层的前 N 个专家进锁页 arena 段，其余进 pageable 段，tensor->data 指向该张量的第一个 slot，
+            // 逐专家地址查 slot 表（llama_moe_expert_slots_of）。两段各自是一个 backend buffer，
+            // 生命周期归 ctxs_bufs。
+            const llama_moe_expert_layer_bufs lb = llama_moe_expert_slots_alloc_layer(ctx, ctx_key.moe_shard);
+            if (lb.arena == nullptr && lb.pageable == nullptr) {
+                throw std::runtime_error(format("unable to allocate the expert slots of layer %d", ctx_key.moe_shard));
+            }
+            for (ggml_backend_buffer_t buf : { lb.arena, lb.pageable }) {
+                if (buf == nullptr) {
+                    continue;
+                }
+                if (use_mlock && ggml_backend_buffer_is_host(buf)) {
+                    pimpl->mlock_bufs.emplace_back(new llama_mlock);
+                    auto & mlock_buf = pimpl->mlock_bufs.back();
+                    mlock_buf->init   (ggml_backend_buffer_get_base(buf));
+                    mlock_buf->grow_to(ggml_backend_buffer_get_size(buf));
+                }
+                bufs.emplace_back(buf);
+            }
+            ggml_backend_buffer_t first = lb.arena != nullptr ? lb.arena : lb.pageable;
+            for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+                buf_map.emplace(idx, first);
+            }
+        } else {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer

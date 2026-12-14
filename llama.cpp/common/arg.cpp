@@ -2752,8 +2752,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB_MARGIN"));
     add_opt(common_arg(
         {"--moe-pin-mib"}, "N",
-        "hard cap in MiB on the page-locked (cudaMallocHost) host memory of the MoE expert weights: the layers are locked in order (lowest layer first) until the budget is exhausted, the rest is allocated as ordinary pageable memory (malloc) instead of failing the load\n"
-        "0 = unlimited (default): every expert is page-locked, and the load fails if that exceeds what the driver can lock\n"
+        "size in MiB of the page-locked arena (cudaMallocHost) that holds the MoE expert weights: every layer gets an equal share, the first N experts of a layer go into the arena segment and the rest into an ordinary pageable segment (malloc), an expert is stored exactly once\n"
+        "0 = unlimited (default): every expert goes into the page-locked arena, and the load fails if that exceeds what the driver can lock\n"
         "the pageable experts are uploaded through the slow path of the driver (bounce buffer, measured 3.7 GB/s instead of 28 GB/s) and are not registered with cudaHostRegister",
         [](common_params & params, int value) {
             if (value < 0) {

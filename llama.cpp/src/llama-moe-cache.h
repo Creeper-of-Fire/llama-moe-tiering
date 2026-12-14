@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
@@ -30,6 +31,24 @@ void llama_moe_expert_host_set_budget(size_t bytes);
 void llama_moe_expert_host_add_pinned(size_t bytes);
 // 显存常驻的专家（LLAMA_MOE_PRIVATE_EXPERTS 之外的层）的字节数，只用于加载完成时的分布日志。
 void llama_moe_expert_host_add_resident(size_t bytes);
+// fork: 专家 slot 的分配与登记。loader 分配每层的专家 context 时调用：一个 (层, 专家, 张量) = 一个 slot，
+// 一份内存 —— 要么在锁页 arena 段里，要么在 pageable 段里，绝不两份。登记进全局表之后，moe cache 的
+// per-expert host 指针表、per-expert device 地址表和 prefill 的 staging ring 都查这张表，不再假设
+// 「一层的专家在主机内存里连续」。
+// 两块都按层分段：层 il 在 arena 里有一段、在 pageable 里有一段，段内按 (张量, 专家) 顺序地址连续。
+struct llama_moe_expert_layer_bufs {
+    ggml_backend_buffer_t arena    = nullptr; // 锁页 arena 段（cudaMallocHost），nullptr = 该层全在 pageable
+    ggml_backend_buffer_t pageable = nullptr; // pageable 段（malloc），nullptr = 该层全在 arena
+};
+// 规划：arena 总字节数（0 = 不限，该层的全部专家进 arena）与 host 专家层数。必须在 alloc_layer 之前调用。
+void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer);
+// 分配一层 context 的全部专家 slot 并登记。ctx 里是该层的专家张量（gate/up/down），il 是层号。
+llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_context * ctx, int32_t il);
+// 该张量的 per-expert host 指针表（[ne[2]]），nullptr = 不在表里（no_alloc / 非 host 专家层）
+const std::vector<const uint8_t *> * llama_moe_expert_slots_of(const struct ggml_tensor * t);
+// 该张量前多少个专家在锁页 arena 段里（其余在 pageable 段）
+int64_t llama_moe_expert_slots_n_arena(const struct ggml_tensor * t);
+void llama_moe_expert_slots_reset();
 // 加载完成时打印分布：host 权重的锁页 / pageable、显存常驻的专家，以及预算值。
 // 注意口径：只有 LLAMA_MOE_PRIVATE_EXPERTS=N>0 的前 N 层专家走 host，所以这里的锁页 / pageable
 // 就是这些专家；env unset / 0 时专家按正常 buft 选择，一个字节都不进这里。
@@ -134,6 +153,16 @@ public:
     // gate_up, gate, up, down. nullptr if (il, w) is not in the table, the caller falls back to data + e*nb[2].
     const uint8_t * host_expert(int32_t il, int64_t e, int32_t w) const;
 
+    // fork: (il, w) 的 [e0, e1) 区间在 host 内存里由几段连续内存组成。slot 化之后一层的专家最多两段
+    // （锁页 arena 段 + pageable 段），一次 H2D 上传必须按段切分，否则会越过段的边界读到别的专家。
+    // 返回段数，0 = 表里没有这一项（调用方退回 data + e*nb[2] 的单段算术）。
+    struct host_segment {
+        const uint8_t * ptr;   // 段内第 first 个专家的 host 地址
+        int64_t        first;  // 段内第一个专家的编号
+        int64_t        n;      // 段内专家数
+    };
+    int32_t host_segments(int32_t il, int32_t w, int64_t e0, int64_t e1, host_segment * out, int32_t max) const;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
@@ -163,6 +192,9 @@ private:
     //   impl，而 prefill 走 staging ring 恰恰是最需要这张表的路径（与 heat 放在外层的理由相同）。
     //   声明在 pimpl 之前：成员按声明逆序析构，这样 impl（和它持有的 CPU help worker 线程）先于这张表析构。
     std::vector<const uint8_t *> host_ptr;
+    // fork: 与 host_ptr 同布局的标记：1 = 该 (il, e, w) 在锁页 arena 段里，0 = 在 pageable 段里。
+    // host_segments 用它把一次上传切成连续内存的段；device 地址表用它决定填 device address 还是填 0。
+    std::vector<uint8_t> host_arena;
     int32_t host_ptr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
     int32_t host_n_expert   = 0;
     void init_host_ptr(const llama_model & model);

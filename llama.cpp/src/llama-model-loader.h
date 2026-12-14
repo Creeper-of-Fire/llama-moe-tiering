@@ -141,8 +141,9 @@ struct llama_model_loader {
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
-        // fork: 专家张量的分片（层号），-1 = 非专家。只有 --moe-pin-mib > 0 时才会出现非 -1 的值：
-        // 每层的专家独占一个 context，alloc_buffer 才有层粒度去判断锁页预算是否用尽。
+        // fork: 专家张量的分片（层号），-1 = 非专家。host 专家（LLAMA_MOE_PRIVATE_EXPERTS 的前 N 层）总是
+        // 每层独占一个 context：llama_model_load 的分配循环据此走 slot 化分配（每层一段锁页 arena +
+        // 一段 pageable，段内连续，一个专家只有一份），而不是「一个 context 一个连续 buffer」。
         int32_t moe_shard;
     };
 
@@ -163,7 +164,7 @@ struct llama_model_loader {
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
 
-    // fork: --moe-pin-mib：专家张量的锁页预算（字节），0 = 不限（超过驱动锁页上限会加载失败）。
+    // fork: --moe-pin-mib：锁页 arena 的大小（字节），0 = 不限（全部专家进 arena，超过驱动锁页上限会加载失败）。
     // 必须在创建任何专家张量之前设好（llama_model_load 在构造 loader 之后立即设置）。
     size_t moe_pin_bytes = 0;
 
