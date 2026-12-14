@@ -3585,8 +3585,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const ggml_tensor * node = ggml_graph_node(graph, 0);
     static const bool upload_dbg = getenv("LLAMA_MOE_UPLOAD_DEBUG") != nullptr;
     static int upload_dbg_calls = 0;
-    if (upload_dbg && upload_dbg_calls < 400) {
-        upload_dbg_calls++;
+    if (upload_dbg) {
+        upload_dbg_calls++;   // 仅在调试开启时计数
         const ggml_tensor * ids_dbg = node->src[2];
         fprintf(stderr, "copy-experts: src=%-40s op=%d src0_is_dst=%d n_nodes=%d ids=[%lld,%lld,%lld] ntok=%lld\n",
                 src->name, (int) node->op, node->src[0] == dst ? 1 : 0,
@@ -3654,8 +3654,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         // readback either.
         const size_t nbytes = ggml_nbytes(src);
         static int64_t fast_calls = 0;
-        fast_calls++;
-        if (upload_dbg || fast_calls <= 300) {
+        if (upload_dbg) {
+            fast_calls++;   // 仅在调试开启时计数，作为日志里的 #%lld 序号
             fprintf(stderr, "fast-upload: #%lld %-40s n_tok=%lld n_expert=%lld expert_size=%zu nbytes=%.2f MiB src=%p dst=%p\n",
                     (long long) fast_calls, src->name, (long long) n_tok, (long long) n_expert, expert_size, nbytes/1048576.0,
                     (void *) src->data, (void *) dst->data);
