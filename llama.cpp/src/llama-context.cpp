@@ -3558,12 +3558,23 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    // fork: prefill 热度统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。reset 清空本 forward 的已统计标记，
+    // 真正的读回在 sched_copy_experts 里做（那里的 ids 才有效），flush 在 forward 末尾按需打印。
+    // 关闭时三者都只有一次空指针判断，不分配、不加任何同步点。
+    if (moe_cache) {
+        moe_cache->heat_prefill_reset();
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+
+    if (moe_cache) {
+        moe_cache->heat_prefill_flush();
+    }
 
     return status;
 }
@@ -3617,6 +3628,17 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     const ggml_tensor * ids = node->src[2];
+
+    // fork: prefill 热度统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。这里 ids 已经算完且可读（下面的
+    // readback 路径就是证明），是最可靠的读回点；层号从专家张量的名字 blk.<il>.ffn_*_exps 解析。
+    // 关闭时只有一次空指针判断，不分配、不加任何同步点。
+    if (lctx->moe_cache && lctx->moe_cache->heat_prefill_enabled()) {
+        int il_heat = -1;
+        if (sscanf(src->name, "blk.%d.", &il_heat) == 1) {
+            lctx->moe_cache->heat_prefill_add(backend, il_heat, ids);
+        }
+    }
+
     if (ggml_nelements(ids) == 0) {
         return true;
     }

@@ -2441,6 +2441,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     return moe_out;
 }
 
+// fork: LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK (default 8) bounds the batch that the dynamic cache can
+// serve. the cache has a fixed number of slots; a large batch selects far more experts than there
+// are slots, so the slot map cannot describe it and the compute would read the experts of other
+// slots. above that many tokens the layer reads the streamed expert tensors instead, which are
+// prefetched layer by layer from the pinned host memory.
+// 提成文件级函数：build_moe_cache_slots 用它决定走不走 slot map，build_moe_ffn 用同一个阈值判断这个
+// batch 算不算 prefill（热度统计用），两处必须是同一个值。
+static int64_t llama_moe_slotmap_max_tok() {
+    static const int64_t v = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK");
+        return env ? (int64_t) atoll(env) : (int64_t) 8;
+    }();
+    return v;
+}
+
 ggml_tensor * llm_graph_context::build_moe_cache_slots(
          ggml_tensor * selected_experts,
          ggml_tensor * up_exps,
@@ -2502,11 +2517,7 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // are slots, so the slot map cannot describe it and the compute would read the experts of other
     // slots. above that many tokens the layer reads the streamed expert tensors instead, which are
     // prefetched layer by layer from the pinned host memory.
-    static const int64_t slotmap_max_tok = []() {
-        const char * env = getenv("LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK");
-        return env ? (int64_t) atoll(env) : (int64_t) 8;
-    }();
-    if (selected_experts->ne[1] > slotmap_max_tok) {
+    if (selected_experts->ne[1] > llama_moe_slotmap_max_tok()) {
         return nullptr;
     }
 

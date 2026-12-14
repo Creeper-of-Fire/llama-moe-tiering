@@ -71,6 +71,18 @@ public:
     ggml_tensor * cpu_recv(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * slots) const;
     void begin_forward();
 
+    // fork: prefill 专家统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。prefill 的大 batch 走 staging ring，
+    // 不经过 cache lookup（见 llama_moe_cache::heat_stats 的说明），所以选择结果要另外读回。读回点选在
+    // sched_copy_experts（staging ring 真正搬运专家的地方）：那里的 ids 已经算完且可读，现有的 readback
+    // 路径就是证明。不要在图构建时登记张量指针、等 forward 结束再读回——ggml 会复用 context 建两张图，
+    // 登记下来的指针到那时已经失效（data 是 NULL）。
+    // 关闭时 heat 是空指针，这几个调用都只有一次空指针判断，不分配、不加任何同步点；开启时才会同步
+    // backend 读回 ids（会改变性能，仅统计时发生）。
+    bool heat_prefill_enabled() const;
+    void heat_prefill_reset() const;   // forward 开头：清空本 forward 的「已统计」标记
+    void heat_prefill_add(ggml_backend_t backend, int32_t il, const ggml_tensor * ids) const;
+    void heat_prefill_flush() const;   // forward 末尾：开了 LLAMA_MOE_HEAT_STATS_DUMP 就打印
+
     // fork: the share of the distinct experts of the last forward that the GPU side lookup did not find
     // in the cache, and whether that number is known at all. it is the predictor of the misses of the next
     // forward: a batch whose new tokens miss a lot is served by the bulk upload of the prefill path, a batch

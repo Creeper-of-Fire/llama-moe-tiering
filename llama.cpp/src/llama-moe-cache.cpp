@@ -733,14 +733,22 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
 //   host: host-side lookup（copy 回调）读回的 ids 是完整的 (token, expert) 列表，每个 (token, expert) 选中 +1
 //   gpu : GPU-side lookup（fetch）的 trace 只有每层每个 forward 的 distinct 专家，每个 (forward, layer, expert) +1
 //        （trace 在 begin_forward 里已经读回 host，统计它不引入任何新的同步）
-// 两条路径都不覆盖：prefill 的大 batch（> LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK 个 token，走 staging ring，
-// 不经过 cache lookup）和 resident 层（专家常驻 VRAM，slot 就是专家本身，不查表）。
+// 两条 lookup 路径都不覆盖：prefill 的大 batch（> LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK 个 token，走
+// staging ring，不经过 cache lookup）和 resident 层（专家常驻 VRAM，slot 就是专家本身，不查表）。
+// 所以 prefill 单独统计，不混进上面两个数组——用途也不同：decode 的目的是「缓存热度」，prefill 的
+// 目的是「要加载哪些专家」。prefill 走 staging ring 时整层上传、不读回 ids（upload_min_tokens 以上
+// 的快速路径），所以选择结果要另外读回：读回点在 sched_copy_experts（staging ring 真正搬运专家的
+// 地方，见 heat_prefill_*）。不要在图构建时登记张量指针、等 forward 结束再读回——ggml 会复用
+// context 建两张图，登记下来的指针到那时已经失效（data 是 NULL）。
+// 只覆盖专家在 host 的层：-ncmoe 之外的层专家常驻 GPU，不走 staging ring，也不占锁页内存。
 struct llama_moe_cache::heat_stats {
     int32_t n_layer       = 0;
     int32_t n_expert      = 0;
     int32_t n_expert_used = 0;
     int32_t n_tensors     = 0; // 指纹：专家张量总数（每层 gate/up/down 各算一个）
     std::vector<char> layer_experts; // [n_layer] 该层是否有专家张量
+    std::vector<char> layer_host;    // [n_layer] 该层的专家张量是否在 host（走 staging ring / 占用锁页内存）
+    std::vector<uint64_t> layer_expert_bytes; // [n_layer] 该层单个专家的字节数（gate+up+down）
     std::vector<uint64_t> host; // [n_layer*n_expert] host-side 路径的选中次数
     std::vector<uint64_t> gpu;  // [n_layer*n_expert] GPU-side 路径的选中次数
     uint64_t forwards   = 0;    // begin_forward 的调用次数
@@ -748,6 +756,17 @@ struct llama_moe_cache::heat_stats {
     uint64_t gpu_sel    = 0;    // GPU-side 路径记下的 distinct (layer, expert) 条目数
     uint64_t host_calls = 0;    // host-side lookup 的层调用次数
     uint64_t host_sel   = 0;    // host-side 路径记下的 (token, expert) 选中数
+    // fork: prefill 的计数器（与上面两个数组分开，见结构体说明）
+    std::vector<uint64_t> prefill; // [n_layer*n_expert] prefill 的 (token, expert) 选中次数；> 0 即 distinct
+    uint64_t prefill_fwd   = 0;   // 登记了 prefill ids 的 forward 数
+    uint64_t prefill_calls = 0;   // 读回的层次数
+    uint64_t prefill_sel   = 0;   // 读回的 (token, expert) 选中数
+    uint64_t prefill_skip  = 0;   // 没能读回的层次数（非 I32 或非连续）
+    uint64_t prefill_tok   = 0;   // 读回的最大 token 数（一次 ubatch 的规模）
+    std::vector<char> prefill_seen; // [n_layer] 本 forward 该层是否已统计（一层的 gate/up/down 共享 ids）
+    bool     prefill_any = false;    // 本 forward 是否有 prefill 统计
+    std::vector<int32_t> prefill_ids; // 读回 ids 用的缓冲
+    int64_t dump_every = 0;       // LLAMA_MOE_HEAT_STATS_DUMP=N：每 N 个 prefill forward 打印一次完整统计
     std::string file;           // LLAMA_MOE_HEAT_STATS_FILE，为空则不落盘
 };
 
@@ -2667,14 +2686,34 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
         heat->n_expert_used = (int32_t) model.hparams.n_expert_used_max();
         heat->host.assign((size_t) heat->n_layer*heat->n_expert, 0);
         heat->gpu .assign((size_t) heat->n_layer*heat->n_expert, 0);
+        heat->prefill.assign((size_t) heat->n_layer*heat->n_expert, 0);
+        heat->prefill_seen.assign(model.layers.size(), 0);
         heat->layer_experts.assign(model.layers.size(), 0);
+        heat->layer_host.assign(model.layers.size(), 0);
+        heat->layer_expert_bytes.assign(model.layers.size(), 0);
         for (size_t il = 0; il < model.layers.size(); ++il) {
-            const size_t n = llama_moe_cache_layer_experts(model.layers[il]).size();
+            const auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+            const size_t n = experts.size();
             heat->n_tensors          += (int32_t) n;
             heat->layer_experts[il]   = n > 0 ? 1 : 0;
+            // fork: 该层的专家是否在 host。-ncmoe 之外的层专家常驻 GPU，prefill 也不走 staging ring，
+            // 不占锁页内存；日志里按「全部层」和「host 专家层」两个口径分别给出
+            heat->layer_host[il] = n > 0 &&
+                std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight) ? 1 : 0;
+            // fork: 单个专家的字节数（gate+up+down 合计），用来把「触及多少专家」换算成 GiB
+            uint64_t bytes = 0;
+            for (const ggml_tensor * t : experts) {
+                bytes += (uint64_t) ggml_nbytes(t);
+            }
+            heat->layer_expert_bytes[il] = heat->n_expert > 0 ? bytes/(uint64_t) heat->n_expert : 0;
         }
         if (const char * f = getenv("LLAMA_MOE_HEAT_STATS_FILE")) {
             heat->file = f;
+        }
+        // fork: LLAMA_MOE_HEAT_STATS_DUMP=N：每 N 个 prefill forward 打印一次完整统计（默认 0 = 只在进程
+        // 退出时打印）。统计只在析构时打印的话，server 被强行终止就什么都拿不到；这个开关让数据先落盘。
+        if (const char * d = getenv("LLAMA_MOE_HEAT_STATS_DUMP")) {
+            heat->dump_every = std::max<int64_t>(atoll(d), 1);
         }
         // fork: 用 WARN 而不是 INFO：server 默认 verbosity = 3（WARN），INFO 会被过滤掉
         LLAMA_LOG_WARN("%s: expert heat statistics on: %d layers x %d experts, %d expert tensors\n", __func__,
@@ -2729,6 +2768,85 @@ void llama_moe_cache::unpin_host_experts(std::vector<pinned_range> & pinned) {
 
 llama_moe_cache::~llama_moe_cache() {
     log_heat_stats();
+}
+
+// fork: prefill 专家统计（LLAMA_MOE_HEAT_STATS=1）。见头文件与 heat_stats 的说明。
+bool llama_moe_cache::heat_prefill_enabled() const {
+    return heat != nullptr;
+}
+
+// forward 开头：清空本 forward 的「已统计」标记（一层的 gate/up/down 共享 ids，需要去重）
+void llama_moe_cache::heat_prefill_reset() const {
+    if (!heat) {
+        return;
+    }
+    std::fill(heat->prefill_seen.begin(), heat->prefill_seen.end(), 0);
+    heat->prefill_any = false;
+}
+
+// 在 sched_copy_experts 里调用：本层本 forward 的 ids 已经算完，立即读回并统计。
+// 只统计 prefill 口径的 batch（token 数超过 slot map 能服务的上限，走 staging ring）；decode 的小 batch
+// 走 cache lookup，由上面两条 lookup 路径统计，这里不碰。读回会同步一次 backend，只在统计开启时发生。
+void llama_moe_cache::heat_prefill_add(ggml_backend_t backend, int32_t il, const ggml_tensor * ids) const {
+    if (!heat) {
+        return;
+    }
+    if (il < 0 || il >= heat->n_layer || ids == nullptr || ids->type != GGML_TYPE_I32) {
+        return;
+    }
+    static const int64_t slotmap_max_tok = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_SLOTMAP_MAX_TOK");
+        return env ? (int64_t) atoll(env) : (int64_t) 8;
+    }();
+    const int64_t ne1 = ids->ne[1];
+    if (ne1 <= slotmap_max_tok) {
+        return; // decode 的小 batch，不属于 prefill 口径
+    }
+    if (heat->prefill_seen[il]) {
+        return; // 这一层的另一个专家张量（gate/up/down），ids 相同，已经统计过
+    }
+    // fork: ids 是 view（ggml_argsort_top_k 返回 ggml_view_4d，不是连续张量），所以按 ggml_nbytes 整体
+    // 读回，再按 nb[0]/nb[1] 索引，和 sched_copy_experts 现有的 readback 路径一样。
+    const ggml_tensor * tsrc  = ids->view_src ? ids->view_src : ids;
+    const size_t         voff = ids->view_src ? (size_t) ids->view_offs : 0;
+    const size_t  nbytes = ggml_nbytes(ids);
+    const int64_t ne0    = ids->ne[0];
+    if (tsrc->data == nullptr || nbytes == 0 || ne0 <= 0) {
+        heat->prefill_skip++;
+        return;
+    }
+    heat->prefill_ids.resize(nbytes/sizeof(int32_t));
+    ggml_backend_tensor_get_async(backend, tsrc, heat->prefill_ids.data(), voff, nbytes);
+    ggml_backend_synchronize(backend);
+    heat->prefill_seen[il] = 1;
+    if (!heat->prefill_any) {
+        heat->prefill_any = true;
+        heat->prefill_fwd++;
+    }
+    heat->prefill_calls++;
+    heat->prefill_tok = std::max<uint64_t>(heat->prefill_tok, (uint64_t) ne1);
+    const size_t s0   = ids->nb[0]/sizeof(int32_t);
+    const size_t s1   = ids->nb[1]/sizeof(int32_t);
+    const size_t base = (size_t) il*heat->n_expert;
+    for (int64_t i1 = 0; i1 < ne1; ++i1) {
+        for (int64_t i0 = 0; i0 < ne0; ++i0) {
+            const int32_t e = heat->prefill_ids[(size_t) i1*s1 + (size_t) i0*s0];
+            if (e >= 0 && e < heat->n_expert) {
+                heat->prefill[base + e]++;
+                heat->prefill_sel++;
+            }
+        }
+    }
+}
+
+// forward 末尾：开了 LLAMA_MOE_HEAT_STATS_DUMP 才打印（默认 0 = 只在进程退出时打印）
+void llama_moe_cache::heat_prefill_flush() const {
+    if (!heat || !heat->prefill_any) {
+        return;
+    }
+    if (heat->dump_every > 0 && heat->prefill_fwd % (uint64_t) heat->dump_every == 0) {
+        log_heat_stats();
+    }
 }
 
 // fork: 进程退出时打印专家热度统计（LLAMA_MOE_HEAT_STATS=1）。纯观测：只读计数器，不影响推理
@@ -2811,7 +2929,96 @@ void llama_moe_cache::log_heat_stats() const {
     LLAMA_LOG_WARN("  never accessed: %zu of %zu experts (%.1f%%)\n", never, N, 100.0*(double) never/(double) N);
     LLAMA_LOG_WARN("  layers: %zu with experts, %zu counted\n", n_layer_experts, n_layer_counted);
 
-    // (d) 可选：把原始频次落盘（magic + 指纹 + n_layer*n_expert 个 uint32）
+    // (d) prefill：走 staging ring 的 batch，不经过 cache lookup，统计口径见 heat_stats 的说明。
+    // 只覆盖专家在 host 的层：-ncmoe 之外的层专家常驻 GPU，不走 staging ring，也不占锁页内存。
+    // 要回答的问题是「prefill 触及了每层多少个专家」，所以 distinct（计数 > 0）是主口径，token 级频次
+    // 只用来算 access share。
+    LLAMA_LOG_WARN("LLAMA_MOE_HEAT_STATS: prefill coverage -> access share\n");
+    size_t pf_layers = 0;
+    for (size_t il = 0; il < NL; ++il) {
+        if (il < heat->layer_host.size() && heat->layer_host[il]) {
+            pf_layers++;
+        }
+    }
+    const size_t PFN = pf_layers*NE;
+    if (heat->prefill_fwd == 0 || PFN == 0) {
+        LLAMA_LOG_WARN("  (no prefill batch went through the staging ring)\n");
+    } else {
+        uint64_t pf_total = 0;
+        std::vector<uint64_t> psorted;
+        psorted.reserve(PFN);
+        for (size_t il = 0; il < NL; ++il) {
+            if (!(il < heat->layer_host.size() && heat->layer_host[il])) {
+                continue;
+            }
+            for (size_t e = 0; e < NE; ++e) {
+                const uint64_t v = heat->prefill[il*NE + e];
+                pf_total += v;
+                psorted.push_back(v);
+            }
+        }
+        std::sort(psorted.begin(), psorted.end(), std::greater<uint64_t>());
+        size_t   pidx = 0;
+        uint64_t pacc = 0;
+        for (int pct : pcts) {
+            size_t k = (size_t) std::ceil((double) pct/100.0*(double) PFN);
+            k = std::min(std::max<size_t>(k, 1), PFN);
+            while (pidx < k) {
+                pacc += psorted[pidx++];
+            }
+            const double share = pf_total > 0 ? 100.0*(double) pacc/(double) pf_total : 0.0;
+            if (pct == 1) {
+                LLAMA_LOG_WARN("  top %3d%% of experts -> %5.1f%% of prefill accesses\n", pct, share);
+            } else {
+                LLAMA_LOG_WARN("  top %3d%% of experts -> %5.1f%%\n", pct, share);
+            }
+        }
+
+        // distinct (layer, expert)：按层统计触及的专家数，并换算成字节数
+        size_t touched = 0, lmin = (size_t) -1, lmax = 0;
+        double bytes = 0.0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!(il < heat->layer_host.size() && heat->layer_host[il])) {
+                continue;
+            }
+            size_t cnt = 0;
+            for (size_t e = 0; e < NE; ++e) {
+                cnt += heat->prefill[il*NE + e] > 0 ? 1 : 0;
+            }
+            touched += cnt;
+            lmin = std::min(lmin, cnt);
+            lmax = std::max(lmax, cnt);
+            bytes += (double) cnt*(double) heat->layer_expert_bytes[il];
+        }
+        const size_t never = PFN - touched;
+        LLAMA_LOG_WARN("  prefill never touched: %zu experts (%.1f%%)\n", never,
+                100.0*(double) never/(double) PFN);
+        LLAMA_LOG_WARN("  per layer: 平均触及 %.1f 个专家 / %zu（min..max = %zu..%zu）\n",
+                (double) touched/(double) pf_layers, NE, lmin, lmax);
+        LLAMA_LOG_WARN("  prefill touched: %zu of %zu experts (%.1f%%) = %.2f GiB\n", touched, PFN,
+                100.0*(double) touched/(double) PFN, bytes/1073741824.0);
+
+        // 每层明细：直接看哪些层的专家基本被全覆盖
+        LLAMA_LOG_WARN("LLAMA_MOE_HEAT_STATS: prefill per-layer (host-expert layers, staged from pinned memory)\n");
+        for (size_t il = 0; il < NL; ++il) {
+            if (!(il < heat->layer_host.size() && heat->layer_host[il])) {
+                continue;
+            }
+            size_t cnt = 0;
+            for (size_t e = 0; e < NE; ++e) {
+                cnt += heat->prefill[il*NE + e] > 0 ? 1 : 0;
+            }
+            LLAMA_LOG_WARN("  layer %2zu: %3zu/%zu experts touched\n", il, cnt, NE);
+        }
+        LLAMA_LOG_WARN("LLAMA_MOE_HEAT_STATS: prefill summary\n");
+        LLAMA_LOG_WARN("  forwards with a prefill batch: %llu, layer reads: %llu, skipped: %llu\n",
+                (unsigned long long) heat->prefill_fwd, (unsigned long long) heat->prefill_calls,
+                (unsigned long long) heat->prefill_skip);
+        LLAMA_LOG_WARN("  selections: %llu (token x expert), largest prefill ubatch: %llu tokens\n",
+                (unsigned long long) heat->prefill_sel, (unsigned long long) heat->prefill_tok);
+    }
+
+    // (e) 可选：把原始频次落盘（magic + 指纹 + n_layer*n_expert 个 uint32）
     if (!heat->file.empty()) {
         FILE * f = fopen(heat->file.c_str(), "wb");
         if (!f) {
