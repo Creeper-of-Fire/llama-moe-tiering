@@ -141,6 +141,9 @@ struct llama_model_loader {
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        // fork: 专家张量的分片（层号），-1 = 非专家。只有 --moe-pin-mib > 0 时才会出现非 -1 的值：
+        // 每层的专家独占一个 context，alloc_buffer 才有层粒度去判断锁页预算是否用尽。
+        int32_t moe_shard;
     };
 
     struct ctx_key_comparator {
@@ -148,11 +151,21 @@ struct llama_model_loader {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
             }
-            return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
+            // fork: buft name 排在 moe_shard 之前，预算 = 0 时（moe_shard 全是 -1）遍历顺序与改动前
+            // 完全一致；预算 > 0 时专家 ctx 的 buft name 相同，按层号升序，前面的层优先锁页。
+            const int c = strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft));
+            if (c != 0) {
+                return c < 0;
+            }
+            return lhs.moe_shard < rhs.moe_shard;
         }
     };
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
+
+    // fork: --moe-pin-mib：专家张量的锁页预算（字节），0 = 不限（超过驱动锁页上限会加载失败）。
+    // 必须在创建任何专家张量之前设好（llama_model_load 在构造 loader 之后立即设置）。
+    size_t moe_pin_bytes = 0;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;

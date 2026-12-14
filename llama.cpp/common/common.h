@@ -601,6 +601,7 @@ struct common_params {
 
     size_t moe_cache_size   = 0;               // MoE cache banks 的硬上限（字节），0 = 禁用（--moe-cache-mib-max，旧名 --moe-cache-mib）
     size_t moe_cache_margin = 1536*1024*1024; // banks 生长时给 decode 的小分配留的空闲显存（字节），0 = 不留余量（--moe-cache-mib-margin）
+    size_t moe_pin_size     = 0;               // 专家张量的锁页预算（字节），0 = 不限（--moe-pin-mib）
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

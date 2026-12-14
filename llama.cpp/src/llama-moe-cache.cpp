@@ -9,6 +9,10 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
+// fork: 锁页预算的自定义 buffer type 需要 ggml_backend_buffer_type 的完整定义，公共头 ggml-backend.h
+// 里只有前向声明。llama 的 include 路径里没有 ggml/src，所以用相对路径直接包含 ggml 的内部头。
+#include "../ggml/src/ggml-backend-impl.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -2530,11 +2534,123 @@ ggml_backend_buffer_type_t llama_moe_pinned_host_buffer_type() {
     return buft;
 }
 
+// fork: 锁页预算（--moe-pin-mib）的状态。计数按 alloc_buffer 实际分配的字节数累加，不用估算值。
+static size_t g_moe_pin_budget     = 0; // 0 = 不限
+static size_t g_moe_pinned_bytes   = 0; // 已锁页的实际分配字节，只用于预算决策
+// 日志用：预算 > 0 时在 alloc_buffer 里按实际分配字节累加；预算 = 0 时由 loader 按张量字节累加。
+static size_t g_moe_log_pinned     = 0;
+static size_t g_moe_log_pageable   = 0;
+static size_t g_moe_resident_bytes = 0;
+
+void llama_moe_expert_host_set_budget(size_t bytes) {
+    g_moe_pin_budget     = bytes;
+    g_moe_pinned_bytes   = 0;
+    g_moe_log_pinned     = 0;
+    g_moe_log_pageable   = 0;
+    g_moe_resident_bytes = 0;
+}
+
+void llama_moe_expert_host_add_pinned(size_t bytes) {
+    g_moe_log_pinned += bytes;
+}
+
+void llama_moe_expert_host_add_resident(size_t bytes) {
+    g_moe_resident_bytes += bytes;
+}
+
+static const char * llama_moe_expert_host_buft_get_name(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return "MoE_Expert_Host";
+}
+
+static ggml_backend_buffer_t llama_moe_expert_host_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    GGML_UNUSED(buft);
+
+    ggml_backend_buffer_type_t pinned = llama_moe_pinned_host_buffer_type();
+    // 预算判断就在分配路径上做：已锁页字节 + 本次实际要分配的字节 <= 预算才锁页。loader 让每层的专家
+    // 独占一个 context，ctx_map 按层号升序遍历，所以是「按层顺序、先到先得」：前面的层优先锁页，预算
+    // 用完后剩下的层自然落到 pageable。
+    const bool within_budget = pinned != nullptr &&
+        (g_moe_pin_budget == 0 || g_moe_pinned_bytes + size <= g_moe_pin_budget);
+
+    if (within_budget) {
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(pinned, size);
+        if (buf != nullptr) {
+            g_moe_pinned_bytes += size;
+            g_moe_log_pinned   += size;
+            return buf;
+        }
+        // 预算内却分配失败：CUDA_Host 的 alloc_buffer 自己会 GGML_ABORT，走不到这里
+    }
+
+    // 预算用尽：普通 malloc。cudaHostRegister 对 malloc 内存不真的锁页（实测 39.97 GiB 只用了 0.6 ms），
+    // 还会让驱动造一份 shadow copy 压在系统 commit 上、进程死了也不释放，所以 pageable 专家不 register，
+    // 上传走驱动的 bounce buffer（实测 3.7 GB/s）。staging 是下一步的事。
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_private_type(), size);
+    if (buf != nullptr) {
+        g_moe_log_pageable += size;
+    }
+    return buf;
+}
+
+ggml_backend_buffer_type_t llama_moe_expert_host_buffer_type() {
+    static ggml_backend_buffer_type_t buft = nullptr;
+    if (buft != nullptr) {
+        return buft;
+    }
+    ggml_backend_buffer_type_t pinned = llama_moe_pinned_host_buffer_type();
+    if (pinned == nullptr) {
+        return nullptr;
+    }
+    // 对齐 / alloc_size / is_host 全部委托给 CPU buffer type，与 CUDA_Host 的定义保持一致，
+    // 这样 alloc_ctx_tensors 算出来的 size 与真正分配的 size 相同，预算计数才是实际分配字节数。
+    static struct ggml_backend_buffer_type moe_expert_host_buft = {
+        /* .iface    = */ {
+            /* .get_name            = */ llama_moe_expert_host_buft_get_name,
+            /* .alloc_buffer        = */ llama_moe_expert_host_buft_alloc_buffer,
+            /* .alloc_buffer_n      = */ NULL,
+            /* .get_alignment       = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
+            /* .get_max_size        = */ NULL, // defaults to SIZE_MAX
+            /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
+            /* .get_alloc_size_n    = */ NULL,
+            /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
+        },
+        /* .device   = */ ggml_backend_buft_get_device(pinned),
+        /* .context  = */ NULL,
+    };
+    buft = &moe_expert_host_buft;
+    return buft;
+}
+
+void llama_moe_expert_host_log_stats() {
+    if (g_moe_log_pinned == 0 && g_moe_log_pageable == 0 && g_moe_resident_bytes == 0) {
+        return;
+    }
+    const double GiB = 1024.0*1024.0*1024.0;
+    char budget[128];
+    if (g_moe_pin_budget == 0) {
+        snprintf(budget, sizeof(budget), "0 (unlimited: the load fails if this exceeds what the driver can lock)");
+    } else {
+        snprintf(budget, sizeof(budget), "%zu MiB (%.2f GiB)", g_moe_pin_budget/(1024*1024), g_moe_pin_budget/GiB);
+    }
+    // 用 WARN：server 默认 verbosity = 3（WARN），INFO 会被过滤掉
+    // 口径：host weights 是所有走 host 的权重。LLAMA_MOE_PRIVATE_EXPERTS=0 时 fork 的既有语义是全部权重进
+    // host（不只是专家），所以这个数大于专家口径；专家的锁页 / pageable 见 pin_host_experts_for_model。
+    LLAMA_LOG_WARN("%s: host weights: page-locked %.2f GiB, pageable %.2f GiB | "
+                   "VRAM-resident experts %.2f GiB | --moe-pin-mib budget = %s\n",
+            __func__, g_moe_log_pinned/GiB, g_moe_log_pageable/GiB, g_moe_resident_bytes/GiB, budget);
+}
+
 void llama_moe_cache::pin_host_experts_for_model(
         const llama_model & model,
         const std::vector<ggml_backend_t> & backends,
         std::vector<pinned_range> & pinned) {
     if (!pinned.empty()) {
+        return;
+    }
+    // fork: -fit 的 memory-fit 预演用 no_alloc 加载模型：专家张量只挂 size = 0 的 dummy buffer
+    // （buft 就是 loader 给的那个），没有真实内存可锁页，直接跳过。
+    if (model.hparams.no_alloc) {
         return;
     }
     const size_t page = 4096;
@@ -2582,6 +2698,7 @@ void llama_moe_cache::pin_host_experts_for_model(
         std::vector<std::pair<uintptr_t, uintptr_t>> locked;
         size_t skip_bytes = 0;
         size_t locked_bytes = 0;
+        size_t pageable_bytes = 0;
         const ggml_backend_dev_t dev = ggml_backend_get_device(b);
         for (size_t il = 0; il < model.layers.size(); ++il) {
             if (model.dev_layer(il) != dev) {
@@ -2604,17 +2721,26 @@ void llama_moe_cache::pin_host_experts_for_model(
                     locked.emplace_back(a, b_end);
                     continue;
                 }
-                // fork: the file-backed branch is gone. Every host expert is page-locked by
-                // construction (cudaMallocHost through llama_moe_pinned_host_buffer_type), so a
-                // tensor that is not in the private buffer type here means the selection in the
-                // loader was bypassed.
-                GGML_ASSERT(wt == ggml_backend_cpu_buffer_private_type());
-                const uintptr_t a = (uintptr_t) w->data & ~(uintptr_t) (page - 1);
-                const uintptr_t b_end = ((uintptr_t) w->data + ggml_nbytes(w) + page - 1) & ~(uintptr_t) (page - 1);
-                ranges.emplace_back(a, b_end);
+                // fork: 锁页预算（--moe-pin-mib）用尽后的 pageable 专家：普通 malloc 的内存。
+                // cudaHostRegister 对它不真的锁页（实测 39.97 GiB 只用了 0.6 ms），还会让驱动造一份
+                // shadow copy 压在系统 commit 上、进程死了也不释放，所以 pageable 专家不登记、不 register：
+                // 它们的上传走驱动的 bounce buffer（实测 3.7 GB/s）。它们也不能进 pinned 列表，
+                // GPU-side lookup 需要 host 内存的 device 地址（init_fetch 里 dev_of 会返回 0）。
+                if (wt != ggml_backend_cpu_buffer_private_type()) {
+                    ggml_backend_buffer_type_t pb = llama_moe_pinned_host_buffer_type();
+                    LLAMA_LOG_ERROR("%s: tensor %s has buffer type '%s' (page-locked = '%s', pageable = '%s'): "
+                                    "the selection in the loader was bypassed\n", __func__,
+                            w->name,
+                            wt ? ggml_backend_buft_name(wt) : "(null)",
+                            pb ? ggml_backend_buft_name(pb) : "(null)",
+                            ggml_backend_buft_name(ggml_backend_cpu_buffer_private_type()));
+                    GGML_ABORT("the expert buffer type is neither page-locked nor the private pageable one");
+                }
+                pageable_bytes += ggml_nbytes(w);
+                continue;
             }
         }
-        if (ranges.empty() && skip_bytes == 0 && locked.empty()) {
+        if (ranges.empty() && skip_bytes == 0 && locked.empty() && pageable_bytes == 0) {
             continue;
         }
         // the ranges that are page-locked already go into the list first: they are not registered, so
@@ -2654,9 +2780,9 @@ void llama_moe_cache::pin_host_experts_for_model(
                 fail_bytes += len;
             }
         }
-        LLAMA_LOG_WARN("%s: page-locked %.2f GiB of host experts in %zu ranges (%.2f GiB failed, %.2f GiB not pinned: file backed, %.2f GiB page-locked by cudaMallocHost) in %.2f s\n", __func__,
+        LLAMA_LOG_WARN("%s: page-locked %.2f GiB of host experts in %zu ranges (%.2f GiB failed, %.2f GiB not pinned: file backed, %.2f GiB page-locked by cudaMallocHost, %.2f GiB pageable: the pin budget is exhausted) in %.2f s\n", __func__,
                 (ok_bytes + locked_bytes)/1073741824.0, pinned.size(), fail_bytes/1073741824.0, skip_bytes/1073741824.0,
-                locked_bytes/1073741824.0, (ggml_time_us() - t0)/1e6);
+                locked_bytes/1073741824.0, pageable_bytes/1073741824.0, (ggml_time_us() - t0)/1e6);
     }
 }
 

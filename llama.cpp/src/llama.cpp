@@ -10,6 +10,7 @@
 #include "llama-model-loader.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
+#include "llama-moe-cache.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -319,6 +320,11 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
         ml.lazy.mode = params.lazy_mode;
+
+        // fork: 锁页预算（--moe-pin-mib）必须在创建任何专家张量之前设好。set_budget 同时把计数器清零：
+        // -fit 的 memory-fit 预演与真实加载是两次 llama_model_load，预演的统计不能算进真实的那次。
+        ml.moe_pin_bytes = params.moe_pin_size;
+        llama_moe_expert_host_set_budget(params.moe_pin_size);
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));

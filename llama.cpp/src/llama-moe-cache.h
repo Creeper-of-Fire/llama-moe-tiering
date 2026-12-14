@@ -15,6 +15,24 @@ struct llama_model;
 // 28 GB/s of a real page-locked buffer. nullptr if the backend does not provide such a buffer type.
 ggml_backend_buffer_type_t llama_moe_pinned_host_buffer_type();
 
+// fork: 锁页预算封顶（--moe-pin-mib）。专家张量的 host 内存由这个 buffer type 分配：预算内的部分走
+// cudaMallocHost（锁页），超出预算的部分走普通 malloc（pageable），加载不再因为超过驱动锁页上限而失败。
+// 预算 0 = 不限，此时 loader 根本不会用到这个 buffer type（直接返回 llama_moe_pinned_host_buffer_type()），
+// 行为与之前完全一致。alloc_buffer 返回的 buffer 保留 CUDA_Host / CPU_Private 的身份，所以
+// pin_host_experts_for_model 里「wt == llama_moe_pinned_host_buffer_type()」的判断继续成立。
+ggml_backend_buffer_type_t llama_moe_expert_host_buffer_type();
+// 专家张量的锁页预算（字节），0 = 不限。必须在分配任何专家 buffer 之前设置；设置时计数清零。
+void llama_moe_expert_host_set_budget(size_t bytes);
+// 走 host 的权重的锁页字节数（预算 = 0 时专家走原来的单一 context，不经过本 buffer type 的
+// alloc_buffer，由 loader 按张量字节累加），只用于加载完成时的分布日志。
+void llama_moe_expert_host_add_pinned(size_t bytes);
+// 显存常驻的专家（LLAMA_MOE_PRIVATE_EXPERTS 之外的层）的字节数，只用于加载完成时的分布日志。
+void llama_moe_expert_host_add_resident(size_t bytes);
+// 加载完成时打印分布：host 权重的锁页 / pageable、显存常驻的专家，以及预算值。
+// 注意口径：LLAMA_MOE_PRIVATE_EXPERTS=0 时 fork 的既有语义是「全部权重进 host」（不只是专家），
+// 所以这里的锁页 / pageable 是所有走 host 的权重；专家口径见 pin_host_experts_for_model 的日志。
+void llama_moe_expert_host_log_stats();
+
 // keeps the most recently used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {

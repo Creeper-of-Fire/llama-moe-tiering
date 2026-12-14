@@ -45,26 +45,34 @@ static int llama_moe_private_expert_layers() {
     return n;
 }
 
-static bool llama_moe_expert_tensor(const std::string & name, int max_layers) {
+// 专家张量的层号；不是专家张量时返回 -1
+static int llama_moe_expert_layer(const std::string & name) {
     if (name.find("ffn_gate_up_exps") == std::string::npos &&
         name.find("ffn_gate_exps")   == std::string::npos &&
         name.find("ffn_up_exps")     == std::string::npos &&
         name.find("ffn_down_exps")   == std::string::npos) {
+        return -1;
+    }
+    // "blk.%d...." -> the layer index
+    const size_t dot1 = name.find('.');
+    if (dot1 == std::string::npos) {
+        return -1;
+    }
+    const size_t dot2 = name.find('.', dot1 + 1);
+    if (dot2 == std::string::npos) {
+        return -1;
+    }
+    return atoi(name.substr(dot1 + 1, dot2 - dot1 - 1).c_str());
+}
+
+static bool llama_moe_expert_tensor(const std::string & name, int max_layers) {
+    const int il = llama_moe_expert_layer(name);
+    if (il < 0) {
         return false;
     }
     if (max_layers >= 1000000) {
         return true;
     }
-    // "blk.%d...." -> the layer index
-    const size_t dot1 = name.find('.');
-    if (dot1 == std::string::npos) {
-        return false;
-    }
-    const size_t dot2 = name.find('.', dot1 + 1);
-    if (dot2 == std::string::npos) {
-        return false;
-    }
-    const int il = atoi(name.substr(dot1 + 1, dot2 - dot1 - 1).c_str());
     return il < max_layers;
 }
 
@@ -1255,9 +1263,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    // fork: 专家张量的分片（层号），-1 = 非专家；由 buft_for_tensor() 在 --moe-pin-mib > 0 时设置
+    int32_t moe_shard = -1;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, moe_shard };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1335,8 +1345,25 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // when it is unset every expert layer is pinned.
         {
             const int priv_layers = llama_moe_private_expert_layers();
+            const int il_expert   = llama_moe_expert_layer(tn.str());
             if (priv_layers <= 0 || llama_moe_expert_tensor(tn.str(), priv_layers)) {
+                if (moe_pin_bytes > 0) {
+                    // fork: --moe-pin-mib N>0：锁页预算封顶。每层的专家独占一个 context（moe_shard = 层号），
+                    // llama_moe_expert_host_buffer_type() 的 alloc_buffer 才有层粒度去判断预算是否用尽；
+                    // ctx_map 按层号升序遍历，所以前面的层优先锁页，预算用完后剩下的层进 pageable。
+                    // 预算 = 0 时走下面那条原路径，行为完全不变。
+                    moe_shard = il_expert;
+                    return llama_moe_expert_host_buffer_type();
+                }
+                // fork: 预算 = 0：走原来的单一 context（行为不变），锁页字节数在这里按张量累加供日志使用。
+                // 注意 LLAMA_MOE_PRIVATE_EXPERTS=0 时这个分支对所有权重成立，不只是专家（见 fork 的既有语义）。
+                llama_moe_expert_host_add_pinned(ggml_nbytes(t_meta));
                 return llama_moe_pinned_host_buffer_type();
+            }
+            if (il_expert >= 0) {
+                // fork: 专家张量但不在 host（LLAMA_MOE_PRIVATE_EXPERTS 之外的层）：显存常驻。
+                // 只做统计，供加载完成时的分布日志使用。
+                llama_moe_expert_host_add_resident(ggml_nbytes(t_meta));
             }
         }
 

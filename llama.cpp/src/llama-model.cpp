@@ -1923,6 +1923,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // Ensure we have enough capacity for the maximum backend buffer we will potentially create
     const size_t n_max_backend_buffer = ml.ctx_map.size() * ml.files.size();
+
     pimpl->ctxs_bufs.reserve(n_max_backend_buffer);
 
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
@@ -2002,6 +2003,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0);
         }
     }
+
+    // fork: 加载完成时打印 host 权重的分布（锁页 / pageable / 显存常驻的专家）与锁页预算值，
+    // 这样一眼能看出 --moe-pin-mib 有没有生效
+    llama_moe_expert_host_log_stats();
 
     if (ml.no_alloc) {
         return true;
@@ -3029,6 +3034,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.moe_pin_size                =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
