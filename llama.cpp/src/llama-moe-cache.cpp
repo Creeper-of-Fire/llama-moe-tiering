@@ -763,6 +763,247 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
 // 地方，见 heat_prefill_*）。不要在图构建时登记张量指针、等 forward 结束再读回——ggml 会复用
 // context 建两张图，登记下来的指针到那时已经失效（data 是 NULL）。
 // 只覆盖专家在 host 的层：-ncmoe 之外的层专家常驻 GPU，不走 staging ring，也不占锁页内存。
+// fork: 段内 LRU —— 锁页 arena 段与 pageable 段之间按热度交换专家的 slot。
+// 不做全局 slot 池 + 全局 LRU：每层在 arena 里已经有一段、在 pageable 里已经有一段，段内地址连续。换区只交换
+// 两个专家的 slot（一个在 arena、一个在 pageable），交换后每个专家仍然只占一个 slot、slot 之间地址连续，
+// prefill 的大块上传因此仍然成立（段数从 2 变成 2 + 2k，k 是该层累计交换对数）。
+// 换区之后「专家编号顺序」与「段内 slot 顺序」不再一致，host_segments 必须按地址连续性切段（见该函数）。
+// 状态全部放在 llama_moe_cache 外层：prefill 时 release_banks() 会销毁 impl，而换区状态跨 forward 存活。
+struct llama_moe_cache::tier_lru {
+    bool    enabled  = false; // 访问统计是否开（换区关闭时仍然统计，基线对照要用）
+    bool    swap_on  = true;  // LLAMA_MOE_LRU=0：只统计不换区，布局保持 2a 的均匀分配
+    int32_t n_layer  = 0;
+    int32_t n_expert = 0;
+    int32_t stride   = 0; // host_ptr_stride
+
+    std::vector<uint8_t>  layer_ok; // [n_layer] 该层参与换区（host 专家层，arena 段既非空也非满）
+    std::vector<int32_t>  n_arena;  // [n_layer] arena 段的 slot 数，slot < n_arena 在 arena 段里
+    std::vector<uint64_t> leb;      // [n_layer] 单个专家的字节数（该层全部专家张量的 nb[2] 之和）
+
+    // slot 的 host 地址，固定不变：[(il*n_expert + s)*stride + w]
+    std::vector<const uint8_t *> slot_ptr;
+    // 专家当前在哪个 slot：[(il*n_expert + e)]，换区会改
+    std::vector<int32_t> expert_slot;
+    // 近期访问计数：[(il*n_expert + e)]，每个换区批次结束后右移 1 位
+    std::vector<uint32_t> cnt;
+
+    // 统计。口径：按 (token, expert) 选中次数算（host-side lookup 读回的完整 ids 列表），不是按 distinct 专家
+    uint64_t acc_total    = 0; // 落在 host 专家层的 (token, expert) 选中总数
+    uint64_t acc_pageable = 0; // 其中选中那一刻专家位于 pageable 段的次数
+    // 最近一个换区窗口的同一组计数：累计值会被收敛之前的高占比拉高，稳态占比要看窗口值
+    uint64_t win_total    = 0;
+    uint64_t win_pageable = 0;
+    uint64_t n_swap       = 0; // 累计交换对数
+    uint64_t swap_bytes   = 0; // 累计 memcpy 字节（一次交换 3 段：arena->tmp、pageable->arena、tmp->pageable）
+    int64_t  swap_us      = 0; // 累计换区耗时（含同步 backends）
+    uint64_t n_batch      = 0; // 评估过的批次数
+    uint64_t n_batch_swap = 0; // 真正发生交换的批次数
+
+    uint64_t fwd_access  = 0;     // 有 host-side lookup 的 forward 数
+    bool     fwd_touched = false; // 本 forward 是否出现过 host-side lookup
+    bool     due         = false; // tier_prepare() 判定本 forward 开头要换区（swap_on 为真时）
+    bool     log_due     = false; // tier_prepare() 判定本 forward 开头要处理（换区或只出统计）
+
+    // 换区策略，理由见 tier_swap 的注释
+    int64_t every        = 8;           // 每多少个有访问的 forward 评估一次
+    int64_t budget_bytes = 64ll << 20;  // 每批次 memcpy 预算
+    int64_t ratio        = 2;           // cnt_hot > ratio*cnt_cold + 1 才换
+    int64_t min_hot      = 0;           // cnt_hot 至少这么大才换（0 = 不设绝对阈值）。cnt_cold 为 0 时纯相对阈值
+                                        // 退化成 cnt_hot >= 2，2 次访问换 5.5 MiB memcpy 是净亏损
+    int64_t decay_every  = 8;           // 每多少个批次把计数右移 1 位（衰减周期长 = 热度估计样本多、噪声小）
+
+    std::vector<uint8_t> tmp; // 单专家大小的交换缓冲
+
+    // fork: 冷启动热度文件（LLAMA_MOE_LRU_HEAT_FILE）。落盘的是整个运行期的累计选中次数（heat_acc，不衰减），
+    // 下次加载时按它把每层最热的 n_arena 个专家直接放进 arena 段，跳过「从均匀分配开始」的收敛期。
+    // 它只决定初始布局：cnt 仍然从 0 开始，运行时的动态换区照常，热度漂移照样能追。
+    std::string heat_file;
+    int64_t heat_dump_every = 64;       // 每多少个批次落盘一次热度。server 被 terminate 时析构不跑，只靠析构
+                                        // 落盘会丢掉整份热度，所以定期落盘
+    std::vector<uint64_t> heat_acc;     // [n_layer*n_expert] 整个运行期的累计选中次数，不衰减，只用于落盘
+    const llama_model * model = nullptr; // 换区按层取专家张量用
+
+    // fork: 交换两个专家的 slot：e_hot 在 pageable 段、e_cold 在 arena 段。交换后每个专家仍然只占一个 slot、
+    // slot 之间地址连续（段内物理连续性不变），两张表跟着 slot 位置更新（device 地址表由 impl 的
+    // sync_expert_addr 按新的 host 指针重算；impl 重建时 init_fetch 会整张重填）。
+    void swap_slots(int32_t il, int32_t e_hot, int32_t e_cold,
+                    std::vector<const uint8_t *> & host_ptr, std::vector<uint8_t> & host_arena) {
+        const size_t  base   = (size_t) il*(size_t) n_expert;
+        const size_t  st     = (size_t) stride;
+        const int32_t s_hot  = expert_slot[base + (size_t) e_hot];  // pageable 段的 slot
+        const int32_t s_cold = expert_slot[base + (size_t) e_cold]; // arena 段的 slot
+        const auto experts = llama_moe_cache_layer_experts(model->layers[il]);
+        for (size_t ip = 0; ip < experts.size(); ++ip) {
+            const size_t es = (size_t) experts[ip]->nb[2];
+            const uint8_t * pa = slot_ptr[(base + (size_t) s_cold)*st + ip];
+            const uint8_t * pp = slot_ptr[(base + (size_t) s_hot)*st + ip];
+            memcpy(tmp.data(), pa, es);
+            memcpy((void *) pa, pp, es);
+            memcpy((void *) pp, tmp.data(), es);
+            const size_t k_hot  = (base + (size_t) e_hot)*st + ip;
+            const size_t k_cold = (base + (size_t) e_cold)*st + ip;
+            host_ptr[k_hot]    = pa;
+            host_arena[k_hot]  = 1;
+            host_ptr[k_cold]   = pp;
+            host_arena[k_cold] = 0;
+        }
+        expert_slot[base + (size_t) e_hot]  = s_cold;
+        expert_slot[base + (size_t) e_cold] = s_hot;
+    }
+
+    // fork: 落盘累计热度（进程退出时）。格式：magic "MOELRU01" + n_layer / n_expert 两个 uint32 +
+    // n_layer 个 uint32 的每层 arena slot 数（指纹）+ n_layer*n_expert 个 uint32 的累计选中次数。
+    // 跨进程读回见 load_heat。
+    void dump_heat() const {
+        if (heat_file.empty() || !enabled) {
+            return;
+        }
+        FILE * f = fopen(heat_file.c_str(), "wb");
+        if (!f) {
+            LLAMA_LOG_WARN("tier LRU: cannot write the heat file %s\n", heat_file.c_str());
+            return;
+        }
+        const char     magic[8] = { 'M', 'O', 'E', 'L', 'R', 'U', '0', '1' };
+        const uint32_t hdr[2]   = { (uint32_t) n_layer, (uint32_t) n_expert };
+        std::vector<uint32_t> na((size_t) n_layer);
+        for (int32_t il = 0; il < n_layer; ++il) {
+            na[(size_t) il] = (uint32_t) n_arena[(size_t) il];
+        }
+        std::vector<uint32_t> raw((size_t) n_layer*(size_t) n_expert);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] = (uint32_t) std::min<uint64_t>(heat_acc[i], 0xFFFFFFFFull);
+        }
+        fwrite(magic, 1, sizeof(magic), f);
+        fwrite(hdr, sizeof(uint32_t), 2, f);
+        fwrite(na.data(), sizeof(uint32_t), na.size(), f);
+        fwrite(raw.data(), sizeof(uint32_t), raw.size(), f);
+        fclose(f);
+        LLAMA_LOG_WARN("tier LRU: wrote the heat file %s (magic MOELRU01, %d layers x %d experts)\n",
+                heat_file.c_str(), n_layer, n_expert);
+    }
+
+    // fork: 读回累计热度并按它重排初始布局（init_tier 里调用，此时 impl 还没构造、没有 GPU 在读 host slot）。
+    // 每层把热度最高的 n_arena 个专家放进 arena 段：需要换的对数 = |目标集合 \ 当前 arena 集合|，逐对交换
+    // slot 数据。指纹（n_layer / n_expert / 每层 n_arena）不一致说明布局不同（换了 --moe-pin-mib 或模型），
+    // 直接跳过，退回均匀分配。swap_on 为假（LLAMA_MOE_LRU=0）时不重排，布局必须保持 2a 的均匀分配。
+    void load_heat(std::vector<const uint8_t *> & host_ptr, std::vector<uint8_t> & host_arena) {
+        if (heat_file.empty() || !swap_on) {
+            return;
+        }
+        FILE * f = fopen(heat_file.c_str(), "rb");
+        if (!f) {
+            LLAMA_LOG_WARN("tier LRU: no heat file %s, starting from the uniform layout\n", heat_file.c_str());
+            return;
+        }
+        char     magic[8] = { 0 };
+        uint32_t hdr[2]   = { 0, 0 };
+        std::vector<uint32_t> na((size_t) n_layer);
+        std::vector<uint32_t> raw((size_t) n_layer*(size_t) n_expert);
+        const bool ok = fread(magic, 1, sizeof(magic), f) == sizeof(magic) &&
+                        memcmp(magic, "MOELRU01", 8) == 0 &&
+                        fread(hdr, sizeof(uint32_t), 2, f) == 2 &&
+                        fread(na.data(), sizeof(uint32_t), na.size(), f) == na.size() &&
+                        fread(raw.data(), sizeof(uint32_t), raw.size(), f) == raw.size();
+        fclose(f);
+        if (!ok || (int32_t) hdr[0] != n_layer || (int32_t) hdr[1] != n_expert) {
+            LLAMA_LOG_WARN("tier LRU: the heat file %s does not match this model, starting from the uniform layout\n",
+                    heat_file.c_str());
+            return;
+        }
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if ((int32_t) na[(size_t) il] != n_arena[(size_t) il]) {
+                LLAMA_LOG_WARN("tier LRU: the heat file %s was written with another --moe-pin-mib, "
+                               "starting from the uniform layout\n", heat_file.c_str());
+                return;
+            }
+        }
+        const int64_t t0 = ggml_time_us();
+        size_t n_pairs = 0;
+        size_t n_bytes = 0;
+        std::vector<int32_t> order;
+        std::vector<uint8_t> want;
+        std::vector<int32_t> to_arena;
+        std::vector<int32_t> to_page;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if (!layer_ok[il]) {
+                continue;
+            }
+            const size_t  base = (size_t) il*(size_t) n_expert;
+            const int32_t na_i = n_arena[(size_t) il];
+            order.resize((size_t) n_expert);
+            for (int32_t e = 0; e < n_expert; ++e) {
+                order[(size_t) e] = e;
+            }
+            // 热度降序；同热度按专家编号升序（stable_sort + 初始升序），保证跨进程结果一致
+            std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                return raw[base + (size_t) a] > raw[base + (size_t) b];
+            });
+            want.assign((size_t) n_expert, 0);
+            for (int32_t i = 0; i < na_i; ++i) {
+                want[(size_t) order[(size_t) i]] = 1;
+            }
+            to_arena.clear();
+            to_page.clear();
+            for (int32_t e = 0; e < n_expert; ++e) {
+                const bool in_arena = expert_slot[base + (size_t) e] < na_i;
+                if (want[(size_t) e] && !in_arena) {
+                    to_arena.push_back(e);
+                } else if (!want[(size_t) e] && in_arena) {
+                    to_page.push_back(e);
+                }
+            }
+            const size_t n = std::min(to_arena.size(), to_page.size());
+            for (size_t i = 0; i < n; ++i) {
+                swap_slots(il, to_arena[i], to_page[i], host_ptr, host_arena);
+                n_pairs++;
+                n_bytes += 3*(size_t) leb[(size_t) il];
+            }
+        }
+        LLAMA_LOG_WARN("tier LRU: cold start from %s: %zu pair(s) moved, %.2f GiB of memcpy in %.2f s\n",
+                heat_file.c_str(), n_pairs, n_bytes/1073741824.0, (ggml_time_us() - t0)/1e6);
+    }
+
+    ~tier_lru() {
+        if (!enabled) {
+            return;
+        }
+        dump_heat();
+        const double pct = acc_total > 0 ? 100.0*(double) acc_pageable/(double) acc_total : 0.0;
+        const double win = win_total > 0 ? 100.0*(double) win_pageable/(double) win_total : 0.0;
+        LLAMA_LOG_WARN("tier LRU summary: %llu pairs swapped in %llu/%llu batches, %.2f MiB of memcpy in %.2f ms | "
+                       "pageable share of accesses: last window %.2f%% (%llu/%llu), cumulative %.2f%% (%llu/%llu (token, expert) selections)\n",
+                (unsigned long long) n_swap, (unsigned long long) n_batch_swap, (unsigned long long) n_batch,
+                swap_bytes/1048576.0, swap_us/1000.0, win,
+                (unsigned long long) win_pageable, (unsigned long long) win_total, pct,
+                (unsigned long long) acc_pageable, (unsigned long long) acc_total);
+    }
+
+    // 记一次 host-side lookup 的 (token, expert) 选择列表（ids 是这条路径已经读回 host 的完整列表，
+    // 这里只是计数，不引入任何同步）
+    void note(int32_t il, const int32_t * ids, size_t n_ids) {
+        if (!enabled || il < 0 || il >= n_layer || !layer_ok[il]) {
+            return;
+        }
+        const size_t  base = (size_t) il*(size_t) n_expert;
+        const int32_t na   = n_arena[il];
+        for (size_t i = 0; i < n_ids; ++i) {
+            const int32_t e = ids[i];
+            if (e < 0 || e >= n_expert) {
+                continue;
+            }
+            cnt[base + (size_t) e]++;
+            heat_acc[base + (size_t) e]++;
+            acc_total++;
+            win_total++;
+            if (expert_slot[base + (size_t) e] >= na) {
+                acc_pageable++;
+                win_pageable++;
+            }
+        }
+        fwd_touched = true;
+    }
+};
+
 struct llama_moe_cache::heat_stats {
     int32_t n_layer       = 0;
     int32_t n_expert      = 0;
@@ -877,9 +1118,9 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     const llama_model & model_ref;
-    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr, const std::vector<const uint8_t *> * host_ptr_in = nullptr, int32_t host_ptr_stride_in = 0, int32_t host_n_expert_in = 0, const std::vector<uint8_t> * host_arena_in = nullptr) :
+    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr, const std::vector<const uint8_t *> * host_ptr_in = nullptr, int32_t host_ptr_stride_in = 0, int32_t host_n_expert_in = 0, const std::vector<uint8_t> * host_arena_in = nullptr, llama_moe_cache::tier_lru * tier_in = nullptr) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), model_ref(model), pinned(pinned), heat(heat_in),
-            host_ptr(host_ptr_in), host_ptr_stride(host_ptr_stride_in), host_n_expert(host_n_expert_in), host_arena(host_arena_in) {
+            host_ptr(host_ptr_in), host_ptr_stride(host_ptr_stride_in), host_n_expert(host_n_expert_in), host_arena(host_arena_in), tier(tier_in) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1409,8 +1650,8 @@ struct llama_moe_cache::impl {
                         // the experts of the layer, one slot each
                         // fork: slot 化之后一层的专家在 host 内存里最多两段（锁页 arena 段 + pageable 段），
                         // 整层上传必须按段切分。查不到分段信息时退回原来的单段算术。
-                        llama_moe_cache::host_segment segs[4];
-                        const int32_t n_seg = host_segments(il, (int32_t) ip, 0, (int64_t) w->ne[2], segs, 4);
+                        llama_moe_cache::host_segment segs[LLAMA_MOE_MAX_SEGS];
+                        const int32_t n_seg = host_segments(il, (int32_t) ip, 0, (int64_t) w->ne[2], segs, LLAMA_MOE_MAX_SEGS);
                         if (n_seg > 0) {
                             for (int32_t s = 0; s < n_seg; ++s) {
                                 ggml_backend_tensor_set(bank, segs[s].ptr, (size_t) segs[s].first*w->nb[2], (size_t) segs[s].n*w->nb[2]);
@@ -1515,6 +1756,9 @@ struct llama_moe_cache::impl {
 
     // fork: 热度统计的状态（由外层 llama_moe_cache 持有，banks 重建时不变），nullptr 表示统计关闭
     llama_moe_cache::heat_stats * heat = nullptr;
+    // fork: 外层的段内 LRU 状态（不随 impl 重建而销毁，见 llama_moe_cache 的成员注释）。impl 只借用它：
+    //   copy() 回调把已经读回 host 的 ids 交给它计数，不引入任何新的同步
+    llama_moe_cache::tier_lru * tier = nullptr;
 
     // GPU-side lookup (LLAMA_MOE_CACHE_FETCH=1): see ggml_moe_fetch
     bool    fetch   = false;
@@ -1580,6 +1824,32 @@ struct llama_moe_cache::impl {
     int64_t * f_addr_host   = nullptr;
     int32_t   f_addr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
 
+    // fork: 每个 pinned range 的 device 基址（init_fetch 填），dev_of 用它把 host 指针换成 device address
+    std::vector<uintptr_t> dev_base;
+    uintptr_t dev_of(const void * p) const {
+        for (size_t i = 0; i < pinned.size() && i < dev_base.size(); ++i) {
+            const uintptr_t a = (uintptr_t) pinned[i].addr;
+            if ((uintptr_t) p >= a && (uintptr_t) p < a + pinned[i].size && dev_base[i] != 0) {
+                return dev_base[i] + ((uintptr_t) p - a);
+            }
+        }
+        return 0;
+    }
+    // fork: 段内 LRU 换区之后，把 (il, e) 的 device 地址表项改成它新 slot 的地址。arena 段的 slot 由
+    //   cudaMallocHost 分配，拿得到 device address；pageable 段的 slot 拿不到，填 0。fetch 关闭时
+    //   f_addr_host 是空指针（init_fetch 没有跑），这一步是 no-op；impl 重建时 init_fetch 会从外层的
+    //   host 指针表把整张表重填一遍，所以跨 rebuild 不会丢。
+    void sync_expert_addr(int32_t il, int32_t e) {
+        if (!f_addr_host || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 ||
+                e < 0 || e >= f_n_expert) {
+            return;
+        }
+        for (size_t ip = 0; ip < layers[il].experts.size(); ++ip) {
+            const uint8_t * h = host_expert(il, e, (int32_t) ip);
+            f_addr_host[((size_t) il*(size_t) f_n_expert + (size_t) e)*(size_t) f_addr_stride + ip] = (int64_t) dev_of(h);
+        }
+    }
+
     // fork: 外层的 per-expert host 指针表（不随 impl 重建而销毁，见 llama_moe_cache 的成员注释）。
     //   impl 只借用它：banks 重建（resize，以及 prefill 时 llama_context 主动 release_banks）会销毁 impl，
     //   而 prefill 走 staging ring 恰恰是最需要这张表的路径。
@@ -1598,25 +1868,36 @@ struct llama_moe_cache::impl {
         return (*host_ptr)[((size_t) il*host_n_expert + (size_t) e)*host_ptr_stride + (size_t) w];
     }
 
-    // fork: 把 [e0, e1) 切成连续 host 内存的段，0 = 表里没有这一项（调用方退回单段算术）
+    // fork: 把 [e0, e1) 切成连续 host 内存的段，0 = 表里没有这一项（调用方退回单段算术）。
+    // 段内保证：专家编号连续（first, first+1, ...）且 host 地址连续（每段一次传输）。段内 LRU 换区之后
+    // 「专家编号顺序」与「段内 slot 顺序」不再一致，所以这里按地址连续性切段，而不是按 arena / pageable
+    // 标记切段：标记切段在 2a 的初始布局下与地址切段等价，换区之后会把物理上不相邻的 slot 当成一段传出去。
     int32_t host_segments(int32_t il, int32_t w, int64_t e0, int64_t e1, llama_moe_cache::host_segment * out, int32_t max) const {
-        if (!host_ptr || host_ptr->empty() || !host_arena || host_arena->empty() ||
+        if (!host_ptr || host_ptr->empty() ||
                 il < 0 || il >= (int32_t) layers.size() || w < 0 || w >= host_ptr_stride ||
                 e0 < 0 || e1 <= e0 || e1 > host_n_expert || max <= 0) {
             return 0;
         }
+        if (w >= (int32_t) layers[il].experts.size() || layers[il].experts[w] == nullptr) {
+            return 0;
+        }
+        const size_t es = (size_t) layers[il].experts[w]->nb[2];
+        const size_t st = (size_t) host_ptr_stride;
         int32_t n = 0;
         for (int64_t e = e0; e < e1; ) {
-            const size_t  k0  = ((size_t) il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + (size_t) w;
-            const uint8_t cur = (*host_arena)[k0];
+            const uint8_t * p0 = (*host_ptr)[((size_t) il*(size_t) host_n_expert + (size_t) e)*st + (size_t) w];
+            if (p0 == nullptr) {
+                return 0;
+            }
             int64_t end = e + 1;
-            while (end < e1 && (*host_arena)[((size_t) il*(size_t) host_n_expert + (size_t) end)*(size_t) host_ptr_stride + (size_t) w] == cur) {
+            while (end < e1 &&
+                   (*host_ptr)[((size_t) il*(size_t) host_n_expert + (size_t) end)*st + (size_t) w] == p0 + (size_t) (end - e)*es) {
                 end++;
             }
             if (n >= max) {
                 return 0;
             }
-            out[n].ptr   = (*host_ptr)[k0];
+            out[n].ptr   = p0;
             out[n].first = e;
             out[n].n     = end - e;
             n++;
@@ -1776,19 +2057,10 @@ struct llama_moe_cache::impl {
             fetch = false;
             return;
         }
-        std::vector<uintptr_t> dev_base(pinned.size());
+        dev_base.assign(pinned.size(), 0);
         for (size_t i = 0; i < pinned.size(); ++i) {
             dev_base[i] = (uintptr_t) dev_ptr(pinned[i].addr);
         }
-        auto dev_of = [&](const void * p) -> uintptr_t {
-            for (size_t i = 0; i < pinned.size(); ++i) {
-                const uintptr_t a = (uintptr_t) pinned[i].addr;
-                if ((uintptr_t) p >= a && (uintptr_t) p < a + pinned[i].size && dev_base[i] != 0) {
-                    return dev_base[i] + ((uintptr_t) p - a);
-                }
-            }
-            return 0;
-        };
         // fork: per-expert address table, layout [(il*n_expert + e)*n_w + w] (kernel reads it through desc[14])
         //   kernel 不再假设「一层的专家在主机内存里连续」，而是查这张表 (no contiguity assumption)
         //   放在 page-locked host memory 而不是 device memory：后面第 2 步的 LRU 会频繁更新表项 (LRU updates)
@@ -2479,6 +2751,12 @@ struct llama_moe_cache::impl {
             heat->host_sel += ids.size();
         }
 
+        // fork: 段内 LRU 的访问计数：同一份已经读回 host 的 ids，不引入任何新的同步。换区状态在外层，
+        // impl 被 release_banks() 销毁也不会丢
+        if (tier) {
+            tier->note(il, ids.data(), ids.size());
+        }
+
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         // fork: into the banks of the partition of this layer
         const group::part & part = g.parts[l.ip];
@@ -2494,9 +2772,9 @@ struct llama_moe_cache::impl {
                 }
                 // fork: 查 per-expert host 指针表 (table lookup)，并按 slot 段切分：连续的专家在 host 内存里
                 // 可能跨段（锁页 arena 段 / pageable 段）。查不到表时退回原来的算术。
-                llama_moe_cache::host_segment segs[4];
+                llama_moe_cache::host_segment segs[LLAMA_MOE_MAX_SEGS];
                 const int64_t e_first = fills[i].expert;
-                const int32_t n_seg = host_segments(il, (int32_t) ip, e_first, e_first + (int64_t) n, segs, 4);
+                const int32_t n_seg = host_segments(il, (int32_t) ip, e_first, e_first + (int64_t) n, segs, LLAMA_MOE_MAX_SEGS);
                 if (n_seg > 0) {
                     for (int32_t s = 0; s < n_seg; ++s) {
                         const int64_t slot = fills[i].slot + (segs[s].first - e_first);
@@ -2546,9 +2824,9 @@ struct llama_moe_cache::impl {
                             n++;
                         }
                         // fork: 查 per-expert host 指针表 (table lookup)，并按 slot 段切分（见上面 host-side fills）
-                        llama_moe_cache::host_segment segs[4];
+                        llama_moe_cache::host_segment segs[LLAMA_MOE_MAX_SEGS];
                         const int64_t e_first = pf_fills[i].expert;
-                        const int32_t n_seg = host_segments(il + 1, (int32_t) ip, e_first, e_first + (int64_t) n, segs, 4);
+                        const int32_t n_seg = host_segments(il + 1, (int32_t) ip, e_first, e_first + (int64_t) n, segs, LLAMA_MOE_MAX_SEGS);
                         if (n_seg > 0) {
                             for (int32_t s = 0; s < n_seg; ++s) {
                                 const int64_t slot = pf_fills[i].slot + (segs[s].first - e_first);
@@ -3198,10 +3476,11 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
     //   (moe_cache_resize(0) in llama_context) and destroys the impl, and that is exactly when the staging
     //   ring reads the host experts through this table.
     init_host_ptr(model);
+    init_tier(model);
 
     const bool want_res = resident && llama_moe_cache_resident_configured();
     if (size > 0 || want_res) {
-        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena));
+        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3538,7 +3817,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     resident_active = false;
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena));
+        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3559,7 +3838,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     }
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena));
+        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3708,30 +3987,318 @@ const uint8_t * llama_moe_cache::host_expert(int32_t il, int64_t e, int32_t w) c
 
 // fork: 把 [e0, e1) 切成连续 host 内存的段。slot 化之后一层的专家最多两段（锁页 arena 段 + pageable 段），
 // 一次 H2D 上传必须按段切分，否则会越过段的边界读到别的专家。
+// fork: 把 [e0, e1) 切成连续 host 内存的段，0 = 表里没有这一项（调用方退回单段算术）。
+// 段内保证：专家编号连续（first, first+1, ...）且 host 地址连续（每段一次传输）。段内 LRU 换区之后
+// 「专家编号顺序」与「段内 slot 顺序」不再一致，所以这里按地址连续性切段，而不是按 arena / pageable
+// 标记切段：标记切段在 2a 的初始布局下与地址切段等价，换区之后会把物理上不相邻的 slot 当成一段传出去。
 int32_t llama_moe_cache::host_segments(int32_t il, int32_t w, int64_t e0, int64_t e1, host_segment * out, int32_t max) const {
-    if (host_ptr.empty() || host_arena.empty() || model == nullptr ||
+    if (host_ptr.empty() || model == nullptr ||
             il < 0 || il >= (int32_t) model->layers.size() ||
             w < 0 || w >= host_ptr_stride || e0 < 0 || e1 <= e0 || e1 > host_n_expert || max <= 0) {
         return 0;
     }
+    const auto experts = llama_moe_cache_layer_experts(model->layers[il]);
+    if (w >= (int32_t) experts.size() || experts[w] == nullptr) {
+        return 0;
+    }
+    const size_t es = (size_t) experts[w]->nb[2];
+    const size_t st = (size_t) host_ptr_stride;
     int32_t n = 0;
     for (int64_t e = e0; e < e1; ) {
-        const size_t  k0  = ((size_t) il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + (size_t) w;
-        const uint8_t cur = host_arena[k0];
+        const uint8_t * p0 = host_ptr[((size_t) il*(size_t) host_n_expert + (size_t) e)*st + (size_t) w];
+        if (p0 == nullptr) {
+            return 0;
+        }
         int64_t end = e + 1;
-        while (end < e1 && host_arena[((size_t) il*(size_t) host_n_expert + (size_t) end)*(size_t) host_ptr_stride + (size_t) w] == cur) {
+        while (end < e1 &&
+               host_ptr[((size_t) il*(size_t) host_n_expert + (size_t) end)*st + (size_t) w] == p0 + (size_t) (end - e)*es) {
             end++;
         }
         if (n >= max) {
             return 0;
         }
-        out[n].ptr   = host_ptr[k0];
+        out[n].ptr   = p0;
         out[n].first = e;
         out[n].n     = end - e;
         n++;
         e = end;
     }
     return n;
+}
+
+
+// fork: 初始化段内 LRU 的状态（见 tier_lru 的说明）。只有「该层全部专家张量都在 loader 登记的 slot 表里、
+// 且 arena 段既非空也非满」的层参与换区：全在 arena 或全在 pageable 时没有可交换的对。
+// n_expert 超过 LLAMA_MOE_MAX_SEGS 的模型不启用换区：换区后 host_segments 最多要返回 n_expert 段，
+// 调用点的数组开不下就会退回单段算术，那是错的。
+void llama_moe_cache::init_tier(const llama_model & model) {
+    tier.reset();
+    if (host_ptr.empty() || host_ptr_stride <= 0 || host_n_expert <= 0) {
+        return;
+    }
+    if (host_n_expert > LLAMA_MOE_MAX_SEGS) {
+        LLAMA_LOG_INFO("%s: %d experts per layer exceed LLAMA_MOE_MAX_SEGS (%d): the tier LRU stays off, "
+                       "the layout stays the uniform one of 2a\n", __func__, host_n_expert, LLAMA_MOE_MAX_SEGS);
+        return;
+    }
+    // LLAMA_MOE_LRU=0 只关掉换区，访问统计照常（基线对照需要「均匀分配下 pageable 承担多少访问」）
+    const bool swap_on = getenv("LLAMA_MOE_LRU") == nullptr || atoi(getenv("LLAMA_MOE_LRU")) != 0;
+
+    auto t = std::make_unique<tier_lru>();
+    t->n_layer  = (int32_t) model.layers.size();
+    t->n_expert = host_n_expert;
+    t->stride   = host_ptr_stride;
+    t->layer_ok.assign((size_t) t->n_layer, 0);
+    t->n_arena.assign((size_t) t->n_layer, 0);
+    t->leb.assign((size_t) t->n_layer, 0);
+
+    const size_t n_tab = (size_t) t->n_layer*(size_t) t->n_expert*(size_t) t->stride;
+    t->slot_ptr.assign(n_tab, nullptr);
+    t->expert_slot.assign((size_t) t->n_layer*(size_t) t->n_expert, -1);
+    t->cnt.assign((size_t) t->n_layer*(size_t) t->n_expert, 0);
+    t->heat_acc.assign((size_t) t->n_layer*(size_t) t->n_expert, 0);
+    if (const char * e = getenv("LLAMA_MOE_LRU_HEAT_FILE")) {
+        t->heat_file = e;
+    }
+    if (const char * e = getenv("LLAMA_MOE_LRU_HEAT_DUMP_EVERY")) {
+        t->heat_dump_every = std::max<int64_t>(1, atoll(e));
+    }
+
+    if (const char * e = getenv("LLAMA_MOE_LRU_EVERY")) {
+        t->every = std::max<int64_t>(1, atoll(e));
+    }
+    if (const char * e = getenv("LLAMA_MOE_LRU_BUDGET_MIB")) {
+        t->budget_bytes = std::max<int64_t>(1, atoll(e)) << 20;
+    }
+    if (const char * e = getenv("LLAMA_MOE_LRU_RATIO")) {
+        t->ratio = std::max<int64_t>(1, atoll(e));
+    }
+    if (const char * e = getenv("LLAMA_MOE_LRU_MIN_HOT")) {
+        t->min_hot = std::max<int64_t>(0, atoll(e));
+    }
+    if (const char * e = getenv("LLAMA_MOE_LRU_DECAY_EVERY")) {
+        t->decay_every = std::max<int64_t>(1, atoll(e));
+    }
+
+    size_t n_ok    = 0;
+    size_t leb_max = 0;
+    for (int32_t il = 0; il < t->n_layer; ++il) {
+        const auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+        if (experts.empty()) {
+            continue;
+        }
+        bool     ok  = true;
+        int64_t  na  = -1;
+        uint64_t leb = 0;
+        for (const ggml_tensor * w : experts) {
+            if (w == nullptr || w->data == nullptr || w->ne[2] != host_n_expert) {
+                ok = false;
+                break;
+            }
+            if (llama_moe_expert_slots_of(w) == nullptr) {
+                ok = false;
+                break;
+            }
+            const int64_t n = llama_moe_expert_slots_n_arena(w);
+            if (na < 0) {
+                na = n;
+            } else if (na != n) {
+                ok = false;
+                break;
+            }
+            leb += (uint64_t) w->nb[2];
+        }
+        if (!ok || na <= 0 || na >= host_n_expert) {
+            continue;
+        }
+        t->layer_ok[il] = 1;
+        t->n_arena[il]  = (int32_t) na;
+        t->leb[il]      = leb;
+        leb_max = std::max(leb_max, (size_t) leb);
+        const size_t base = (size_t) il*(size_t) host_n_expert;
+        for (size_t ip = 0; ip < experts.size(); ++ip) {
+            const auto * slots = llama_moe_expert_slots_of(experts[ip]);
+            for (int32_t s = 0; s < host_n_expert; ++s) {
+                // 初始布局：专家 s 就在 slot s，所以 slot s 的地址就是专家 s 的地址
+                t->slot_ptr[(base + (size_t) s)*(size_t) host_ptr_stride + ip] = (*slots)[(size_t) s];
+                t->expert_slot[base + (size_t) s] = s;
+            }
+        }
+        n_ok++;
+    }
+    if (n_ok == 0) {
+        return;
+    }
+    t->tmp.resize(leb_max);
+    t->enabled = true;
+    t->swap_on = swap_on;
+    t->model   = &model;
+    // 冷启动：按热度文件把热专家直接放进 arena 段（跳过收敛期）。必须在 tmp 分配之后、impl 构造之前：
+    // 此时没有 GPU 在读 host slot，impl 构造时会从外层的 host 指针表把 device 地址表整张重填一遍。
+    t->load_heat(host_ptr, host_arena);
+    tier = std::move(t);
+    if (swap_on) {
+        LLAMA_LOG_INFO("%s: the tier LRU is on for %zu layer(s): every %lld forwards, %.0f MiB of memcpy per batch, "
+                       "swap when cnt_hot > %lld*cnt_cold + 1, counts decay every %lld batch(es)\n", __func__, n_ok,
+                (long long) tier->every, tier->budget_bytes/1048576.0, (long long) tier->ratio,
+                (long long) tier->decay_every);
+    } else {
+        LLAMA_LOG_INFO("%s: LLAMA_MOE_LRU=0, the layout stays the uniform one of 2a for %zu layer(s) "
+                       "(the access statistics still run)\n", __func__, n_ok);
+    }
+}
+
+// fork: 推进 forward 计数并判定本 forward 开头是否要换区。纯统计，不同步、不分配。
+bool llama_moe_cache::tier_prepare() {
+    if (!tier || !tier->enabled) {
+        return false;
+    }
+    tier_lru & t = *tier;
+    if (t.fwd_touched) {
+        t.fwd_access++;
+    }
+    t.fwd_touched = false;
+    t.log_due = t.fwd_access > 0 && t.fwd_access % (uint64_t) t.every == 0;
+    t.due     = t.log_due && t.swap_on;
+    return t.log_due;
+}
+
+bool llama_moe_cache::tier_wants_swap() const {
+    return tier && tier->enabled && tier->due;
+}
+
+// fork: 段内 LRU 的一个换区批次。
+// 策略与理由：
+//   * 触发时机：每 every（默认 8）个「有 host-side lookup 的 forward」评估一次，不是每个 forward 都换。
+//     一次交换要搬 3 段单专家（arena->tmp、pageable->arena、tmp->pageable），单专家 1.69..1.95 MiB，一次
+//     交换约 5.5 MiB memcpy；decode 预算是 8.4 ms/token，每个 forward 都换会直接吃掉预算。8 个 forward 的
+//     样本量是 8*31 层*8 专家 = 1984 次选中，足够把热 / 冷分开，同时把换区前的 backends 同步摊销成每 8 个
+//     forward 一次。
+//   * 阈值：只换 cnt_hot > ratio*cnt_cold + 1（默认 ratio = 2）的对。两个专家计数接近时换区收益接近 0，
+//     却要付 5.5 MiB 的 memcpy，下一批次热度稍有漂移还会换回来（抖动）。2 倍阈值 + 每个批次结束计数右移
+//     1 位（指数衰减，只看近期热度）把抖动压住。
+//   * 批量大小：每批次 memcpy 预算 budget_bytes（默认 64 MiB，约 11 对交换），预算而不是固定对数，因为各层
+//     单专家字节数不同（1.69..1.95 MiB）。64 MiB @ ~10 GB/s ≈ 6.4 ms，摊到 8 个 forward 是 0.8 ms/token；
+//     收敛之后候选为空，换区次数趋近 0，代价消失。
+//   * 选谁：每层把 pageable 段里最热的专家与 arena 段里最冷的专家一一配对，全局按收益（cnt_hot - cnt_cold）
+//     降序排，预算内从收益最大的开始换。层间热度均匀（实测 31 个被统计层各占 2.9%..3.7%，理论均匀值 3.23%），
+//     所以按层分配不损失覆盖率。
+void llama_moe_cache::tier_swap() {
+    if (!tier || !tier->enabled || !tier->log_due) {
+        return;
+    }
+    tier_lru & t = *tier;
+    // swap_on = false（LLAMA_MOE_LRU=0）时只走统计：候选为空、不换区、不同步 backends，布局保持 2a 的均匀分配
+    const bool do_swap = t.due && t.swap_on;
+    t.due     = false;
+    t.log_due = false;
+    t.n_batch++;
+    const uint64_t n_swap_before = t.n_swap;
+    const int64_t  swap_us_before = t.swap_us;
+
+    struct cand {
+        int32_t il;
+        int32_t e_hot;
+        int32_t e_cold;
+        int64_t gain;
+    };
+    std::vector<cand>    cands;
+    std::vector<int32_t> arena_e;
+    std::vector<int32_t> page_e;
+    for (int32_t il = 0; do_swap && il < t.n_layer; ++il) {
+        if (!t.layer_ok[il]) {
+            continue;
+        }
+        const size_t  base = (size_t) il*(size_t) t.n_expert;
+        const int32_t na   = t.n_arena[il];
+        arena_e.clear();
+        page_e.clear();
+        for (int32_t e = 0; e < t.n_expert; ++e) {
+            if (t.expert_slot[base + (size_t) e] < na) {
+                arena_e.push_back(e);
+            } else {
+                page_e.push_back(e);
+            }
+        }
+        std::stable_sort(arena_e.begin(), arena_e.end(), [&](int32_t a, int32_t b) {
+            return t.cnt[base + (size_t) a] < t.cnt[base + (size_t) b];
+        });
+        std::stable_sort(page_e.begin(), page_e.end(), [&](int32_t a, int32_t b) {
+            return t.cnt[base + (size_t) a] > t.cnt[base + (size_t) b];
+        });
+        const size_t n = std::min(arena_e.size(), page_e.size());
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t c_hot  = (int64_t) t.cnt[base + (size_t) page_e[i]];
+            const int64_t c_cold = (int64_t) t.cnt[base + (size_t) arena_e[i]];
+            if (c_hot <= t.ratio*c_cold + 1 || c_hot < t.min_hot) {
+                break; // 降序排列，后面的更不满足
+            }
+            cands.push_back({ il, page_e[i], arena_e[i], c_hot - c_cold });
+        }
+    }
+
+    int64_t batch_bytes = 0;
+    if (!cands.empty()) {
+        std::stable_sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) {
+            return a.gain > b.gain;
+        });
+        // 换区期间没有 GPU 在读 host slot：fetch 是关闭的（GPU kernel 不读 host 内存），但 decode 的 miss 上传
+        // 与 prefill 的 staging ring 上传都是 ggml_backend_tensor_set_async 的异步 DMA。调用方
+        // （llama_context::decode）已经同步了 prefill 的 upload stream，这里同步 moe cache 自己的 backends，
+        // 等它们把 host slot 读完再改写。
+        for (ggml_backend_t b : backends) {
+            ggml_backend_synchronize(b);
+        }
+        const int64_t t0 = ggml_time_us();
+        for (const cand & c : cands) {
+            const int64_t cost = 3*(int64_t) t.leb[c.il];
+            if (batch_bytes > 0 && batch_bytes + cost > t.budget_bytes) {
+                break;
+            }
+            // 交换 slot（两张表跟着 slot 位置更新：host 指针表 = 该 slot 的 host 指针；arena 标记 = 是否在
+            // arena 段；device 地址表由 impl 的 sync_expert_addr 按新的 host 指针重算）
+            t.swap_slots(c.il, c.e_hot, c.e_cold, host_ptr, host_arena);
+            t.n_swap++;
+            batch_bytes += cost;
+            if (pimpl) {
+                pimpl->sync_expert_addr(c.il, c.e_hot);
+                pimpl->sync_expert_addr(c.il, c.e_cold);
+            }
+        }
+        t.n_batch_swap++;
+        t.swap_bytes += (uint64_t) batch_bytes;
+        t.swap_us    += ggml_time_us() - t0;
+    }
+
+    static const bool log_lru = getenv("LLAMA_MOE_LRU_LOG") != nullptr;
+    if (log_lru) {
+        const double win = t.win_total > 0 ? 100.0*(double) t.win_pageable/(double) t.win_total : 0.0;
+        const double pct = t.acc_total > 0 ? 100.0*(double) t.acc_pageable/(double) t.acc_total : 0.0;
+        LLAMA_LOG_WARN("tier LRU batch %llu: %zu candidate(s), %lld pair(s), %.2f MiB in %.2f ms | "
+                       "pageable share: last window %.2f%% (%llu/%llu), cumulative %.2f%% (%llu/%llu) | "
+                       "total %llu pairs, %.2f GiB in %.2f s\n",
+                (unsigned long long) t.n_batch, cands.size(), (long long) (t.n_swap - n_swap_before),
+                batch_bytes/1048576.0, (double) (t.swap_us - swap_us_before)/1000.0, win,
+                (unsigned long long) t.win_pageable, (unsigned long long) t.win_total, pct,
+                (unsigned long long) t.acc_pageable, (unsigned long long) t.acc_total,
+                (unsigned long long) t.n_swap, t.swap_bytes/1073741824.0, t.swap_us/1e6);
+    }
+    t.win_total    = 0;
+    t.win_pageable = 0;
+
+    // fork: 定期落盘热度（冷启动文件）。server 被 terminate 时析构不跑，只靠析构落盘会丢掉整份热度。
+    if (!t.heat_file.empty() && t.n_batch % (uint64_t) t.heat_dump_every == 0) {
+        t.dump_heat();
+    }
+
+    // 计数衰减：只保留近期热度，避免很早的一次热点把专家永久钉在 arena 里。衰减周期比评估周期长
+    // （默认 8 个批次 = 64 个 forward ≈ 3.2 万次选中）：每个批次都衰减的话计数只相当于 8 个 forward 的
+    // 样本，热度估计噪声大，LRU 会一直在追噪声而不是追真实漂移。
+    if (t.n_batch % (uint64_t) t.decay_every == 0) {
+        for (uint32_t & v : t.cnt) {
+            v >>= 1;
+        }
+    }
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

@@ -9,6 +9,12 @@
 
 struct llama_model;
 
+// fork: host_segments 一次最多返回的段数。2a 的初始布局下一层只有 2 段（锁页 arena 段 + pageable 段）；
+// 段内 LRU 换区之后，段内「专家编号顺序」与「物理 slot 顺序」不再一致，按「编号连续且地址连续」切段
+// 最多可以切出 n_expert 段（每个专家一段），所以调用点的数组必须开得下 n_expert。n_expert 超过这个上限
+// 的模型不启用换区（见 init_tier），保持 2a 的两段布局，调用点退回原来的单段算术仍然是正确的。
+#define LLAMA_MOE_MAX_SEGS 512
+
 // fork: the host memory of the experts must be page-locked for the dma uploads of the prefill.
 // the reliable way to get page-locked memory is to allocate it with cudaMallocHost (the buffer type
 // of the cuda backend for host memory). cudaHostRegister on an existing malloc range works too
@@ -153,8 +159,10 @@ public:
     // gate_up, gate, up, down. nullptr if (il, w) is not in the table, the caller falls back to data + e*nb[2].
     const uint8_t * host_expert(int32_t il, int64_t e, int32_t w) const;
 
-    // fork: (il, w) 的 [e0, e1) 区间在 host 内存里由几段连续内存组成。slot 化之后一层的专家最多两段
-    // （锁页 arena 段 + pageable 段），一次 H2D 上传必须按段切分，否则会越过段的边界读到别的专家。
+    // fork: (il, w) 的 [e0, e1) 区间在 host 内存里由几段连续内存组成。一次 H2D 上传必须按段切分，否则会
+    // 越过段的边界读到别的专家。段内保证：编号连续（first, first+1, ...）且 host 地址连续（每段一次传输）。
+    // 2a 的初始布局下这个切分与「按 arena / pageable 标记切」等价（一层两段）；段内 LRU 换区之后段内编号
+    // 顺序不再等于 slot 顺序，所以切分改为按地址连续性，段数上限是 n_expert（见 LLAMA_MOE_MAX_SEGS）。
     // 返回段数，0 = 表里没有这一项（调用方退回 data + e*nb[2] 的单段算术）。
     struct host_segment {
         const uint8_t * ptr;   // 段内第 first 个专家的 host 地址
@@ -162,6 +170,18 @@ public:
         int64_t        n;      // 段内专家数
     };
     int32_t host_segments(int32_t il, int32_t w, int64_t e0, int64_t e1, host_segment * out, int32_t max) const;
+
+    // fork: 段内 LRU（锁页 arena 段 <-> pageable 段之间按热度交换专家的 slot）的两个入口，调用点在
+    // llama_context::decode 的 moe_cache->begin_forward() 之前：
+    //   tier_prepare()：推进 forward 计数并判定本 forward 开头是否要换区。纯统计，不同步、不分配。
+    //   tier_swap()   ：tier_prepare() 返回 true 之后调用，真正换区。调用方必须先让所有正在读 host slot 的
+    //                   DMA 结束：decode 的 miss 上传与 prefill 的 staging ring 上传都是 ggml_backend_tensor_set_async
+    //                   的异步 DMA，moe cache 内部只同步自己的 backends，prefill 的 upload stream 由调用方同步。
+    bool tier_prepare();
+    // tier_prepare() 返回 true 时，是否真的要换区（LLAMA_MOE_LRU=0 时只统计不换区，返回 false）：
+    // 只有真要换区时调用方才需要同步 upload stream
+    bool tier_wants_swap() const;
+    void tier_swap();
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
@@ -198,6 +218,13 @@ private:
     int32_t host_ptr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
     int32_t host_n_expert   = 0;
     void init_host_ptr(const llama_model & model);
+
+    // fork: 段内 LRU 的状态。放外层而不是 impl 里（与 host_ptr / heat 同理）：prefill 时 llama_context 主动
+    //   release_banks() 会销毁 impl，而换区状态跨 forward 存活。声明在 pimpl 之前，成员按声明逆序析构，
+    //   这样 impl（和它持有的 CPU help worker 线程）先于这份状态析构。
+    struct tier_lru;
+    std::unique_ptr<tier_lru> tier;
+    void init_tier(const llama_model & model);
 
     std::unique_ptr<impl> pimpl;
 

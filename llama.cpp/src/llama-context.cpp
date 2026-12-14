@@ -2399,6 +2399,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         static const int ub_time_every = getenv("LLAMA_UBATCH_TIME") ? atoi(getenv("LLAMA_UBATCH_TIME")) : 0;
         const int64_t t_ub0 = ub_time_every > 0 ? ggml_time_us() : 0;
         if (moe_cache) {
+            // fork: 段内 LRU 的换区批次。tier_prepare() 只推进计数并判定本 forward 开头要不要换；真要换时
+            // 必须先让所有正在读 host slot 的异步 DMA 结束 —— moe cache 内部同步自己的 backends，prefill 的
+            // upload stream（同一 device 的第二个 stream，不在 moe cache 的 backends 里）在这里同步
+            if (moe_cache->tier_prepare()) {
+                if (moe_cache->tier_wants_swap() && backend_upload) {
+                    ggml_backend_synchronize(backend_upload);
+                }
+                moe_cache->tier_swap();
+            }
             moe_cache->begin_forward();
         }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
@@ -3678,9 +3687,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         if (a >= b) {
             return 0;
         }
-        llama_moe_cache::host_segment segs[4];
+        llama_moe_cache::host_segment segs[LLAMA_MOE_MAX_SEGS];
         int32_t n_seg = (decoy_src == nullptr && lctx->moe_cache && h_w >= 0) ?
-            lctx->moe_cache->host_segments(h_il, h_w, a, b, segs, 4) : 0;
+            lctx->moe_cache->host_segments(h_il, h_w, a, b, segs, LLAMA_MOE_MAX_SEGS) : 0;
         if (n_seg <= 0) {
             const uint8_t * src = decoy_src ? decoy_src + (size_t) a*expert_size : host_at(a);
             const size_t len = (size_t) (b - a)*expert_size + padding;
@@ -3747,9 +3756,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             ggml_backend_synchronize(backend);
             // fork: slot 化之后一层的专家在 host 内存里最多两段（锁页 arena 段 + pageable 段），
             // 整层上传必须按段切分。查不到分段信息时退回原来的单段算术。
-            llama_moe_cache::host_segment segs[4];
+            llama_moe_cache::host_segment segs[LLAMA_MOE_MAX_SEGS];
             const int32_t n_seg = (lctx->moe_cache && h_w >= 0) ?
-                lctx->moe_cache->host_segments(h_il, h_w, 0, n_expert, segs, 4) : 0;
+                lctx->moe_cache->host_segments(h_il, h_w, 0, n_expert, segs, LLAMA_MOE_MAX_SEGS) : 0;
             if (n_seg > 0) {
                 for (int32_t s = 0; s < n_seg; ++s) {
                     ggml_backend_tensor_set(dst, segs[s].ptr, (size_t) segs[s].first*expert_size, (size_t) segs[s].n*expert_size);
@@ -3956,9 +3965,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 }
                 dst->data = p;
                 // fork: slot 化之后整层上传必须按段切分
-                llama_moe_cache::host_segment segs[4];
+                llama_moe_cache::host_segment segs[LLAMA_MOE_MAX_SEGS];
                 const int32_t n_seg = (lctx->moe_cache && h_w >= 0) ?
-                    lctx->moe_cache->host_segments(h_il, h_w, 0, n_expert, segs, 4) : 0;
+                    lctx->moe_cache->host_segments(h_il, h_w, 0, n_expert, segs, LLAMA_MOE_MAX_SEGS) : 0;
                 if (n_seg > 0) {
                     for (int32_t k = 0; k < n_seg; ++k) {
                         ggml_backend_tensor_set_async(up, dst, segs[k].ptr, (size_t) segs[k].first*expert_size, (size_t) segs[k].n*expert_size);
