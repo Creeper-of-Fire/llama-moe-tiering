@@ -3622,7 +3622,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.n_outputs_max_per_seq = 1;
 
     // the MoE cache is only used by the target context
-    result.moe_cache_size = 0;
+    result.moe_cache_size   = 0;
+    result.moe_cache_margin = 0;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
@@ -3670,7 +3671,8 @@ common_speculative_init_result::common_speculative_init_result(
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
     if (spec_mtp || has_draft) {
-        cparams.moe_cache_size = 0;
+        cparams.moe_cache_size   = 0;
+        cparams.moe_cache_margin = 0;
     }
 
     // the draft context holds as many tokens per sequence as the target context

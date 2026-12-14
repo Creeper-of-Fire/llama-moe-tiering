@@ -599,7 +599,8 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_size   = 0;               // MoE cache banks 的硬上限（字节），0 = 禁用（--moe-cache-mib-max，旧名 --moe-cache-mib）
+    size_t moe_cache_margin = 1536*1024*1024; // banks 生长时给 decode 的小分配留的空闲显存（字节），0 = 不留余量（--moe-cache-mib-margin）
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

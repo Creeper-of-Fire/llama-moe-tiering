@@ -2727,8 +2727,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
-        {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        {"--moe-cache-mib-max", "--moe-cache-mib"}, "N",
+        "hard upper bound in MiB for the GPU cache of the MoE experts kept in the CPU: the banks grow into the free VRAM after the first prompt and stop at this cap. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)\n"
+        "--moe-cache-mib is a deprecated alias of this argument, it sets the same cap\n"
+        "the value does not need to be a multiple of a power of two: the slots are whole integers (measured 1.947 / 1.688 MiB each), so two neighbouring values can give the same slot count and MiB granularity is enough",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
@@ -2736,6 +2738,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--moe-cache-mib-margin"}, "N",
+        "MiB of VRAM kept free when the MoE cache banks grow (default: 1536)\n"
+        "0 keeps no margin at all, which is NOT the same as --moe-cache-mib-max 0: that one disables the cache, this one only lets the banks take every free MiB\n"
+        "this replaces the retired LLAMA_MOE_CACHE_GROW_MARGIN_MIB environment variable, which no longer drives the margin",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_margin = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_MIB_MARGIN"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"

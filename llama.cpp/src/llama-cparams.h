@@ -55,7 +55,8 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
 
-    size_t moe_cache_size;
+    size_t moe_cache_size;   // MoE cache banks 的硬上限（字节），0 = 禁用
+    size_t moe_cache_margin; // banks 生长时保留的空闲显存（字节），0 = 不留余量
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 

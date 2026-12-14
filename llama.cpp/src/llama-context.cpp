@@ -307,9 +307,10 @@ llama_context::llama_context(
         }
     }
 
-    cparams.op_offload     = params.op_offload;
-    cparams.kv_unified     = params.kv_unified;
-    cparams.moe_cache_size = params.moe_cache_size;
+    cparams.op_offload      = params.op_offload;
+    cparams.kv_unified      = params.kv_unified;
+    cparams.moe_cache_size   = params.moe_cache_size;
+    cparams.moe_cache_margin = params.moe_cache_margin;
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -567,6 +568,8 @@ llama_context::llama_context(
             // read from the dynamic cache banks, so defer dynamic bank allocation until decode unless
             // LLAMA_MOE_CACHE_PREFILL_KEEP=1. persistent resident layers are built at init; releasable
             // prefill-only resident layers are built on demand for multi-ubatch prefills.
+            // fork: PREFILL_KEEP=1 时 banks 在 init 就按 cparams.moe_cache_size 建好并且全程固定（prefill 和
+            // decode 都不释放），所以它天然不会超过 --moe-cache-mib-max 的上限，不需要额外封顶。
             moe_cache = std::make_unique<llama_moe_cache>(
                     model, backend_ptrs, backend_buft,
                     keep_init ? cparams.moe_cache_size : 0,
@@ -1005,8 +1008,20 @@ bool llama_context::moe_cache_resize(size_t size, bool resident) {
     return ok;
 }
 
-// fork: grow the banks into the free VRAM, keeping a margin for the small allocations of the decode
+// fork: grow the banks into the free VRAM, keeping a margin for the small allocations of the decode,
+// capped by the hard limit of --moe-cache-mib-max (cparams.moe_cache_size)
 bool llama_context::moe_cache_fit_to_free() {
+    // fork: LLAMA_MOE_CACHE_GROW_MARGIN_MIB 已退役，margin 改由 --moe-cache-mib-margin 驱动。
+    // 环境变量保留只是为了不让旧脚本静默改变行为：这里说明而不是悄悄忽略。只打一次，避免每次 fit 都刷屏。
+    static bool legacy_margin_warned = false;
+    if (!legacy_margin_warned) {
+        if (const char * env = getenv("LLAMA_MOE_CACHE_GROW_MARGIN_MIB")) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_GROW_MARGIN_MIB=%s has no effect: the margin is now driven by "
+                           "--moe-cache-mib-margin (default 1536 MiB)\n", __func__, env);
+        }
+        legacy_margin_warned = true;
+    }
+
     if (!moe_cache) {
         return false;
     }
@@ -1020,10 +1035,17 @@ bool llama_context::moe_cache_fit_to_free() {
         return false;
     }
 
-    static const size_t margin = []() {
-        const char * env = getenv("LLAMA_MOE_CACHE_GROW_MARGIN_MIB");
-        return env ? (size_t) std::max(0, atoi(env))*1024*1024 : (size_t) 1536*1024*1024;
-    }();
+    // fork: banks 已经顶到 --moe-cache-mib-max（LLAMA_MOE_CACHE_PREFILL_KEEP=1 时启动就是这样），
+    // 没有可增长的余地：直接返回。不打 capped 日志（那会让人以为发生了截断，而 decode 期间每个 forward
+    // 都会走到这里），也省掉一次 ggml_backend_dev_memory()。
+    // 注意这跟上面的 moe_cache_size == 0 不是一回事：那是禁用 cache，这是已经满了。
+    // size() 返回的是请求值（resize() 成功后 size_bytes = size），所以 fit 到上限后这里恒成立。
+    if (moe_cache->size() >= cparams.moe_cache_size) {
+        return false;
+    }
+
+    // fork: margin 由 --moe-cache-mib-margin 驱动（默认 1536 MiB，0 = 不留余量）
+    const size_t margin = cparams.moe_cache_margin;
 
     size_t free_max = 0;
     for (ggml_backend_t backend : backend_ptrs) {
@@ -1038,16 +1060,34 @@ bool llama_context::moe_cache_fit_to_free() {
     }
 
     if (free_max <= margin || free_max - margin < (size_t) 256*1024*1024) {
-        LLAMA_LOG_INFO("%s: %.2f MiB free, %.2f MiB of margin: the banks stay at %.2f MiB\n", __func__,
-                free_max/1024.0/1024.0, margin/1024.0/1024.0, moe_cache->size()/1024.0/1024.0);
+        // fork: 用户明明要了 cache（cparams.moe_cache_size > 0，== 0 的情况上面已经返回），banks 却因为
+        // margin 停在 0，整个 decode 的专家都要走 PCIe。这是配置问题而不是正常状态，所以 fail loud。
+        // 不做「按 max 兜底」：margin 设大本身就是「给别的留这么多」的意图，悄悄兜底会吃掉这个意图。
+        // fork: decode 期间每个 forward 都会走到这里（sched_shrink 也会调），真实负载是 4.2k–7.3k token，
+        // 每次都打会把日志淹没，fail loud 反而变成 fail silent：只打一次，之后静默返回 false。
+        static bool margin_error_logged = false;
+        if (!margin_error_logged) {
+            margin_error_logged = true;
+            LLAMA_LOG_ERROR("%s: %.2f MiB free, %.2f MiB of margin: the banks stay at %.2f MiB (%s)\n", __func__,
+                    free_max/1024.0/1024.0, margin/1024.0/1024.0, moe_cache->size()/1024.0/1024.0,
+                    free_max <= margin ? "the margin is larger than the free VRAM"
+                                       : "less than 256 MiB would be left after the margin");
+        }
         return false;
     }
 
-    LLAMA_LOG_INFO("%s: %.2f MiB free, the banks grow from %.2f MiB into %.2f MiB (margin %.2f MiB)\n", __func__,
-            free_max/1024.0/1024.0, moe_cache->size()/1024.0/1024.0,
-            (moe_cache->size() + free_max - margin)/1024.0/1024.0, margin/1024.0/1024.0);
+    // fork: 目标值被 --moe-cache-mib-max 封顶：banks = min(现有 + 空闲 - margin, 上限)
+    const size_t want   = moe_cache->size() + free_max - margin;
+    const size_t target = std::min(want, cparams.moe_cache_size);
+    const bool   capped = want > cparams.moe_cache_size;
 
-    return moe_cache_resize(moe_cache->size() + free_max - margin, keep_res);
+    // fork: 上限有没有生效要明说，否则用户看不出自己设的 --moe-cache-mib-max 起没起作用
+    LLAMA_LOG_INFO("%s: %.2f MiB free, the banks grow from %.2f MiB into %.2f MiB (margin %.2f MiB, max %.2f MiB): %s\n",
+            __func__, free_max/1024.0/1024.0, moe_cache->size()/1024.0/1024.0, target/1024.0/1024.0,
+            margin/1024.0/1024.0, cparams.moe_cache_size/1024.0/1024.0,
+            capped ? "capped by --moe-cache-mib-max" : "the max was not reached, the free VRAM decides the size");
+
+    return moe_cache_resize(target, keep_res);
 }
 
 void llama_context::synchronize() {
@@ -5207,6 +5247,7 @@ llama_context_params llama_context_default_params() {
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
+        /*.moe_cache_margin            =*/ 1536*1024*1024,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

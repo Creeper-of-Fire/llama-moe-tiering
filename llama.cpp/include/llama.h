@@ -386,7 +386,8 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
-        size_t moe_cache_size; // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        size_t moe_cache_size;   // 设备端 MoE cache banks 的硬上限（字节），0 = 禁用 [EXPERIMENTAL]
+        size_t moe_cache_margin; // banks 生长时保留的空闲显存（字节），0 = 不留余量 [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

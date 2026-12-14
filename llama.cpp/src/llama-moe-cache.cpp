@@ -1109,7 +1109,11 @@ struct llama_moe_cache::impl {
                     n++;
                 }
                 if (n < n_expert_used) {
-                    LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, p.layers.size());
+                    // fork: 整个 partition 置零 = 那批层的每个专家每个 token 都要走 PCIe，比 banks 没建更隐蔽，
+                    // 所以 fail loud 而不是 WARN
+                    LLAMA_LOG_ERROR("%s: MoE cache budget is too small for %zu layers, they are not cached: "
+                                    "every expert of those layers is fetched over PCIe on every token\n",
+                            __func__, p.layers.size());
                     n = 0;
                 }
                 p.n_slots = n;

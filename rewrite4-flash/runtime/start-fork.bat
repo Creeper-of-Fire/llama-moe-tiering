@@ -173,6 +173,16 @@ REM         of it when speculation is on. Swept over 12 real requests each, deco
 REM           28 -> 89.33   29 -> 90.22   30 -> 90.70   31 -> 93.96   32 -> hits the wall
 REM         32 is not a lock failure: the trunk pins 14.40 GiB fine, then the draft context
 REM         asks for 0.25 GiB more and cudaMallocHost gives up. 31 leaves 13.92 + 0.25 GiB.
+REM --moe-cache-mib-max 8192 : HARD CAP on the MoE cache banks, not an initial size. The banks grow
+REM         into the free VRAM after the first prompt and stop at min(free - margin, cap), so with
+REM         the default 1536 MiB margin they land near 6.4 GiB on a 16 GB card and the cap is not
+REM         reached here. 0 disables the cache. --moe-cache-mib is a deprecated alias (same field).
+REM         The value does NOT need to be a multiple of a power of two: the slots are whole integers
+REM         (measured 1.947 / 1.688 MiB each), so MiB granularity is enough and two neighbouring
+REM         values can give the same slot count.
+REM         The margin itself is --moe-cache-mib-margin (default 1536 MiB, 0 = no margin). The
+REM         LLAMA_MOE_CACHE_GROW_MARGIN_MIB env is retired: it no longer drives the margin, it only
+REM         logs a WARN.
 REM --ctx-checkpoints 0 : otherwise every prompt builds 32 x 63 MiB of KV copies (~2 GB).
 REM         Measured on a 16k prompt: 2733.1 to 3188.4 t/s (+16.7%).
 REM --parallel 1 : single slot, multi-slot splits the KV cache and squeezes the experts.
@@ -186,7 +196,7 @@ REM R4F_PRIVATE / R4F_KV_ARGS with bench/scripts/run_bench_realload.py before tr
   -ngl 99 -ncmoe %R4F_PRIVATE% ^
   -c %R4F_CTX% %R4F_KV_ARGS% ^
   -b %R4F_BATCH% -ub %R4F_UB% ^
-  --moe-cache-mib 8192 ^
+  --moe-cache-mib-max 8192 ^
   --spec-type %R4F_SPEC% %R4F_SPEC_ARGS% ^
   --ctx-checkpoints 0 ^
   --parallel 1 ^
