@@ -314,6 +314,11 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
     }
     const int32_t * miss = p_nm + 1;
     const int n_w = (int) desc[0];
+    // fork: per-expert address table (desc[14]) replaces the old "base + e*size" arithmetic
+    //   主机内存里第 e 个专家的地址不再用 base + e*size 算，因为那假设一层的专家在主机内存里连续存放 (contiguous)
+    //   热专家放锁页内存、冷专家放 pageable 内存之后这个假设不成立，所以改为查 desc[14] 指向的地址表 (table lookup)
+    //   表在 page-locked host memory 里，GPU 零拷贝读; desc[1 + 3*w] 仍由 host 侧填写，这个 kernel 不再用它 (unused here)
+    const int64_t * addr = (const int64_t *) desc[14];
     // fork: the slots of a layer are the slots of its type partition (the bank the host side points desc[3 + 3*w]
     // at holds the experts of the type layout of this layer, the type of each expert tensor is in desc[10..12]).
     // the indices of the slot map, of the free pool, of the trace and of the misses are all the indices of
@@ -333,7 +338,7 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
             w++;
         }
         const int64_t size = desc[2 + 3*w];
-        const uint4 * src = (const uint4 *) ((const uint8_t *) desc[1 + 3*w] + (int64_t) miss[2*m + 0]*size);
+        const uint4 * src = (const uint4 *) addr[miss[2*m + 0]*n_w + w];
         uint4       * dst = (uint4 *)       ((uint8_t *)       desc[3 + 3*w] + (int64_t) miss[2*m + 1]*size);
         dst[r] = src[r];
     }
@@ -351,7 +356,7 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
         for (int m = 0; m < n_miss; ++m) {
             for (int w = 0; w < n_w; ++w) {
                 const int64_t size = desc[2 + 3*w];
-                const uint8_t * src = (const uint8_t *) desc[1 + 3*w] + (int64_t) miss[2*m + 0]*size;
+                const uint8_t * src = (const uint8_t *) addr[miss[2*m + 0]*n_w + w];
                 uint8_t       * dst = (uint8_t *)       desc[3 + 3*w] + (int64_t) miss[2*m + 1]*size;
                 for (int64_t i = (size/16)*16 + threadIdx.x; i < size; i += blockDim.x) {
                     dst[i] = src[i];

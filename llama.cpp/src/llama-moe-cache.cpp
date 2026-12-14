@@ -1536,6 +1536,12 @@ struct llama_moe_cache::impl {
     void       * adm_list_dev  = nullptr;
     int32_t      adm_list_cap  = 0;
     std::vector<int64_t> f_desc_host; // [16*n_layer]: the device addresses of the page-locked host experts (see init_fetch)
+    // fork: per-expert address table, layout [(il*n_expert + e)*f_addr_stride + w] (see init_fetch)
+    //   表在 page-locked host memory 里，GPU kernel 通过 desc[14] 零拷贝查它 (zero-copy read)
+    //   host 侧（admission 的 copy list）通过 f_addr_host 直接读同一份内存 (same buffer)
+    ggml_backend_buffer_ptr f_addr_buf;
+    int64_t * f_addr_host   = nullptr;
+    int32_t   f_addr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
 
     void init_cpu(const llama_model & model) {
         ggml_backend_dev_t dev = ggml_backend_get_device(devices[0].backend);
@@ -1697,6 +1703,31 @@ struct llama_moe_cache::impl {
             }
             return 0;
         };
+        // fork: per-expert address table, layout [(il*n_expert + e)*n_w + w] (kernel reads it through desc[14])
+        //   kernel 不再假设「一层的专家在主机内存里连续」，而是查这张表 (no contiguity assumption)
+        //   放在 page-locked host memory 而不是 device memory：后面第 2 步的 LRU 会频繁更新表项 (LRU updates)
+        //   CPU 写 page-locked host 是零成本，device memory 每次更新都要 H2D 传输 (no H2D per update)
+        int32_t n_w_stride = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].ig >= 0) {
+                n_w_stride = std::max(n_w_stride, (int32_t) layers[il].experts.size());
+            }
+        }
+        ggml_backend_dev_t         dev = ggml_backend_get_device(devices[0].backend);
+        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
+        const size_t n_addr = (size_t) layers.size()*f_n_expert*n_w_stride;
+        f_addr_buf.reset(hbt ? ggml_backend_buft_alloc_buffer(hbt, n_addr*sizeof(int64_t)) : nullptr);
+        int64_t * addr     = f_addr_buf ? (int64_t *) ggml_backend_buffer_get_base(f_addr_buf.get()) : nullptr;
+        void    * addr_dev = addr ? dev_ptr(addr) : nullptr;
+        if (!addr || !addr_dev) {
+            LLAMA_LOG_ERROR("%s: no page-locked buffer for the per-expert address table, GPU-side lookup disabled\n", __func__);
+            fetch = false;
+            return;
+        }
+        memset(addr, 0, n_addr*sizeof(int64_t));
+        f_addr_host   = addr;
+        f_addr_stride = n_w_stride;
+
         std::vector<int64_t> desc(16*layers.size(), 0);
         for (size_t il = 0; il < layers.size(); ++il) {
             const layer & l = layers[il];
@@ -1717,7 +1748,16 @@ struct llama_moe_cache::impl {
                     fetch = false;
                     return;
                 }
+                // fork: desc[1 + 3*ip] 保持原样填写，别的代码路径可能还在用 (kept for other paths)
                 desc[16*il + 1 + 3*ip] = (int64_t) d;
+                GGML_ASSERT(l.experts[ip]->ne[2] == f_n_expert);
+                for (int32_t e = 0; e < f_n_expert; ++e) {
+                    const size_t es = l.experts[ip]->nb[2];
+                    const uintptr_t a = dev_of((const uint8_t *) l.experts[ip]->data + (size_t) e*es);
+                    // 逐专家查 device 地址，查不到时退回 base + e*size，与改动前的 kernel 逐字节一致 (fallback)
+                    // 只有专家张量跨越了 page-locked range 的边界才会走到这里 (only then)
+                    addr[((size_t) il*f_n_expert + e)*n_w_stride + ip] = a != 0 ? (int64_t) a : (int64_t) (d + (int64_t) ((size_t) e*es));
+                }
                 desc[16*il + 2 + 3*ip] = (int64_t) l.experts[ip]->nb[2];
                 // fork: the banks of the partition of this layer (its type layout), the slots of the layer are
                 // the slots of this partition
@@ -1726,6 +1766,9 @@ struct llama_moe_cache::impl {
                 GGML_ASSERT(p.banks[ip]->type == l.experts[ip]->type && p.banks[ip]->nb[2] == l.experts[ip]->nb[2]);
             }
             desc[16*il + 13] = (int64_t) p.base; // first slot of the partition in the LRU of the group (host side only)
+            // fork: device address of this layer's address table, the kernel indexes it with desc[0] (n_w)
+            //   该层 per-expert 地址表的 device address，按字节的算术 (byte arithmetic)
+            desc[16*il + 14] = (int64_t) ((uintptr_t) addr_dev + (size_t) il*f_n_expert*n_w_stride*sizeof(int64_t));
         }
         const int64_t t_desc_us = ggml_time_us();
         ggml_backend_tensor_set(f_desc, desc.data(), 0, ggml_nbytes(f_desc));
@@ -2044,7 +2087,7 @@ struct llama_moe_cache::impl {
                     const size_t es = l.experts[ipx]->nb[2];
                     if (adm_copy_list && n_list < adm_list_cap && es % 16 == 0) {
                         copy_entry & c = adm_list_host[n_list++];
-                        c.src = (const void *) (uintptr_t) (f_desc_host[16*il + 1 + 3*ipx] + (int64_t) ((size_t) e*es));
+                        c.src = (const void *) (uintptr_t) f_addr_host[((size_t) il*f_n_expert + e)*f_addr_stride + ipx]; // fork: 查 per-expert 地址表 (table lookup)
                         c.dst = (uint8_t *) p.banks[ipx]->data + (size_t) (v - p.base)*es;
                         c.n16 = (long long) (es/16);
                     } else {
