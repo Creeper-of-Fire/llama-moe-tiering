@@ -3646,6 +3646,24 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    // fork: 主机内存里第 e 个专家的地址改查 per-expert host 指针表（llama_moe_cache::host_expert），不再
+    //   假设一层的专家在主机内存里连续。层号从张量名 blk.<il>. 解析，w 由该层的专家张量指针比对得出
+    //   （顺序与 llama_moe_cache_layer_experts 一致：gate_up, gate, up, down）。解析不到或表里没有这一项
+    //   时退回 src->data + e*expert_size，行为与改动前完全一致。
+    int32_t h_il = -1, h_w = -1;
+    if (lctx->moe_cache && sscanf(src->name, "blk.%d.", &h_il) == 1 &&
+            h_il >= 0 && h_il < (int32_t) lctx->model.layers.size()) {
+        const llama_layer & ml = lctx->model.layers[h_il];
+        if      (ml.ffn_gate_up_exps == src) { h_w = 0; }
+        else if (ml.ffn_gate_exps    == src) { h_w = 0; }
+        else if (ml.ffn_up_exps      == src) { h_w = 1; }
+        else if (ml.ffn_down_exps    == src) { h_w = ml.ffn_gate_up_exps != nullptr ? 1 : 2; }
+    }
+    auto host_at = [&](int64_t e) -> const uint8_t * {
+        const uint8_t * h = h_w >= 0 ? lctx->moe_cache->host_expert(h_il, e, h_w) : nullptr;
+        return h ? h : (const uint8_t *) src->data + e*expert_size;
+    };
+
     // number of tokens above which the ids of the experts are not read back and the layer is uploaded
     // as a whole. in a batch of that size practically every expert of the layer is selected, so the
     // readback is pure overhead: it forces a full device synchronization on every single layer, which
@@ -3690,7 +3708,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         static const bool stage_simple = getenv("GGML_SCHED_STAGE_SIMPLE") != nullptr;
         if (stage_simple) {
             ggml_backend_synchronize(backend);
-            ggml_backend_tensor_set(dst, src->data, 0, nbytes);
+            ggml_backend_tensor_set(dst, host_at(0), 0, nbytes);
             return true;
         }
 
@@ -3793,7 +3811,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         // fork: the zero source must never be reallocated while an upload still reads it, so it is
         // allocated once, zero filled, and big enough for every expert tensor of this model
         static std::vector<uint8_t> decoy_zeros(512ull << 20, 0);
-        const uint8_t * payload = (const uint8_t *) src->data;
+        const uint8_t * payload = host_at(0);
         if (decoy && nbytes <= decoy_zeros.size()) {
             payload = decoy_zeros.data();
         }
@@ -3823,7 +3841,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             if (next < e) {
                 const size_t off = next*expert_size;
                 const size_t len = (e - next)*expert_size;
-                ggml_backend_tensor_set_async(up, dst, payload + off, off, len);
+                // fork: 段的起始地址查 host 指针表（decoy 时保持从零缓冲算起）
+                ggml_backend_tensor_set_async(up, dst, decoy ? payload + off : host_at(next), off, len);
                 h2d += len;
             }
             e   += n;
@@ -3834,7 +3853,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             const size_t off = next*expert_size;
             const size_t len = nbytes > off ? nbytes - off : 0;
             if (len > 0) {
-                ggml_backend_tensor_set_async(up, dst, payload + off, off, len);
+                // fork: 段的起始地址查 host 指针表（decoy 时保持从零缓冲算起）
+                ggml_backend_tensor_set_async(up, dst, decoy ? payload + off : host_at(next), off, len);
                 h2d += len;
             }
         }
@@ -4082,7 +4102,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                // fork: 段的起始地址查 host 指针表
+                ggml_backend_tensor_set_async(backend, dst, host_at(next), next*expert_size, (e - next)*expert_size);
             }
             e   += n;
             next = e;
@@ -4093,7 +4114,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            // fork: 段的起始地址查 host 指针表
+            ggml_backend_tensor_set_async(backend, dst, host_at(next), offset, size);
         }
 
         first = last + 1;

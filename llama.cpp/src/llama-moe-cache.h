@@ -128,6 +128,12 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // fork: the host pointer of expert e of the w-th expert tensor of layer il, read from a per-expert table
+    // (the host side twin of the device address table of the GPU-side lookup: same layout, host pointers
+    // instead of device addresses). w is the index of the expert tensor inside the layer, in the order of
+    // gate_up, gate, up, down. nullptr if (il, w) is not in the table, the caller falls back to data + e*nb[2].
+    const uint8_t * host_expert(int32_t il, int64_t e, int32_t w) const;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
@@ -149,6 +155,18 @@ private:
     };
     pinned_store pinned;
     std::vector<pinned_range> * pinned_ref = nullptr;
+
+    // fork: per-expert host 指针表，布局 [(il*host_n_expert + e)*host_ptr_stride + w]，与 impl 里那张 device
+    //   地址表布局相同、值不同：那张存 device address（给 GPU kernel 零拷贝读），这张存 host 指针（给 CPU 的
+    //   memcpy / ggml_backend_tensor_set）。只有 CPU 读，普通 host memory 就够，不需要 page-locked。
+    //   放在外层而不是 impl 里：banks 重建（resize，以及 prefill 时 llama_context 主动 release_banks）会销毁
+    //   impl，而 prefill 走 staging ring 恰恰是最需要这张表的路径（与 heat 放在外层的理由相同）。
+    //   声明在 pimpl 之前：成员按声明逆序析构，这样 impl（和它持有的 CPU help worker 线程）先于这张表析构。
+    std::vector<const uint8_t *> host_ptr;
+    int32_t host_ptr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
+    int32_t host_n_expert   = 0;
+    void init_host_ptr(const llama_model & model);
+
     std::unique_ptr<impl> pimpl;
 
     static void pin_host_experts_for_model(

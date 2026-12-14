@@ -157,6 +157,13 @@ struct moe_cpu_worker {
     int64_t idle_us = 200000;
     std::vector<int> cpus; // logical CPUs to pin the threads to (LLAMA_MOE_CPU_AFFINITY), empty: no pinning
 
+    // fork: per-expert host 指针表（与 impl 的 h_ptr 同一张，布局 [(il*n_expert + e)*stride + w]）。
+    //   第 e 个专家的地址改查这张表，不再假设一层的专家在主机内存里连续。~impl 在成员析构之前就
+    //   停掉了 worker 线程，所以线程读表期间表一定有效。
+    const uint8_t * const * h_ptr     = nullptr;
+    int32_t                h_ptr_stride    = 0;
+    int32_t                h_n_expert  = 0;
+
     std::vector<std::thread> threads;
     std::atomic<bool> quit{false};
     std::atomic<int64_t> active_until{0};
@@ -183,6 +190,17 @@ struct moe_cpu_worker {
     // stats
     std::atomic<uint64_t> st_req{0}, st_jobs{0}, st_us{0}, st_max_us{0};
     std::atomic<uint64_t> st_t[4] = {}; // us: quantize x, gate/up, swiglu, down
+
+    // fork: (il, e, m) 的 host 指针，查不到退回 L.w[m] + e*L.nb2[m]（与改动前逐字节恒等）
+    const uint8_t * expert_w(int il, int e, int m, const moe_cpu_layer & L) const {
+        if (h_ptr && il >= 0 && e >= 0 && e < h_n_expert && m >= 0 && m < h_ptr_stride) {
+            const uint8_t * p = h_ptr[((size_t) il*h_n_expert + (size_t) e)*h_ptr_stride + (size_t) m];
+            if (p) {
+                return p;
+            }
+        }
+        return L.w[m] + (size_t) e*L.nb2[m];
+    }
 
     static int64_t now_us() {
         return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -376,7 +394,7 @@ struct moe_cpu_worker {
             const int rb = it % nb_ff;
             const expert_jobs & E = ex[g];
             const auto vec_dot = ggml_get_type_traits_cpu(L.type[m])->vec_dot;
-            const uint8_t * w = L.w[m] + (size_t) E.e*L.nb2[m];
+            const uint8_t * w = expert_w(il, E.e, m, L);
             for (int64_t r = (int64_t) rb*RB; r < std::min<int64_t>(n_ff, (int64_t) (rb + 1)*RB); ++r) {
                 for (int q = 0; q < E.n; ++q) {
                     const int j = E.j[q];
@@ -428,7 +446,7 @@ struct moe_cpu_worker {
                 const int g  = it / nb_e;
                 const int rb = it % nb_e;
                 const expert_jobs & E = ex[g];
-                const uint8_t * w = L.w[2] + (size_t) E.e*L.nb2[2];
+                const uint8_t * w = expert_w(il, E.e, 2, L);
                 const int64_t r0 = (int64_t) rb*RD, r1 = std::min<int64_t>(n_embd, (int64_t) (rb + 1)*RD);
                 for (int q0 = 0; q0 < E.n; q0 += 8) {
                     const int T = std::min(8, E.n - q0);
@@ -456,7 +474,7 @@ struct moe_cpu_worker {
             const int rb = it % nb_e;
             const expert_jobs & E = ex[g];
             const auto vec_dot = ggml_get_type_traits_cpu(L.type[2])->vec_dot;
-            const uint8_t * w = L.w[2] + (size_t) E.e*L.nb2[2];
+            const uint8_t * w = expert_w(il, E.e, 2, L);
             for (int64_t r = (int64_t) rb*RD; r < std::min<int64_t>(n_embd, (int64_t) (rb + 1)*RD); ++r) {
                 for (int q = 0; q < E.n; ++q) {
                     const int j = E.j[q];
@@ -859,8 +877,9 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     const llama_model & model_ref;
-    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), model_ref(model), pinned(pinned), heat(heat_in) {
+    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr, const std::vector<const uint8_t *> * host_ptr_in = nullptr, int32_t host_ptr_stride_in = 0, int32_t host_n_expert_in = 0) :
+            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), model_ref(model), pinned(pinned), heat(heat_in),
+            host_ptr(host_ptr_in), host_ptr_stride(host_ptr_stride_in), host_n_expert(host_n_expert_in) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1381,7 +1400,9 @@ struct llama_moe_cache::impl {
                         const ggml_tensor * w    = l.experts[ip];
                         ggml_tensor       * bank = g.parts[l.ip].banks[ip];
                         // the experts of the layer, one slot each
-                        ggml_backend_tensor_set(bank, w->data, 0, w->nb[2]*w->ne[2]);
+                        // fork: 整层上传的起始地址查 host 指针表（第 0 个专家），查不到退回 w->data
+                        const uint8_t * h = host_expert(il, 0, (int32_t) ip);
+                        ggml_backend_tensor_set(bank, h ? h : (const uint8_t *) w->data, 0, w->nb[2]*w->ne[2]);
                     }
                     // the slot of an expert is the expert itself, the slots are never evicted
                     g.lru.pin_layer(il, 0);
@@ -1543,6 +1564,22 @@ struct llama_moe_cache::impl {
     int64_t * f_addr_host   = nullptr;
     int32_t   f_addr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
 
+    // fork: 外层的 per-expert host 指针表（不随 impl 重建而销毁，见 llama_moe_cache 的成员注释）。
+    //   impl 只借用它：banks 重建（resize，以及 prefill 时 llama_context 主动 release_banks）会销毁 impl，
+    //   而 prefill 走 staging ring 恰恰是最需要这张表的路径。
+    const std::vector<const uint8_t *> * host_ptr = nullptr;
+    int32_t host_ptr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
+    int32_t host_n_expert   = 0;
+
+    // fork: (il, e, w) 的 host 指针，查不到返回 nullptr（调用方退回 data + e*nb[2]）
+    const uint8_t * host_expert(int32_t il, int64_t e, int32_t w) const {
+        if (!host_ptr || host_ptr->empty() || il < 0 || il >= (int32_t) layers.size() ||
+                e < 0 || e >= host_n_expert || w < 0 || w >= host_ptr_stride) {
+            return nullptr;
+        }
+        return (*host_ptr)[((size_t) il*host_n_expert + (size_t) e)*host_ptr_stride + (size_t) w];
+    }
+
     void init_cpu(const llama_model & model) {
         ggml_backend_dev_t dev = ggml_backend_get_device(devices[0].backend);
         ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
@@ -1572,6 +1609,10 @@ struct llama_moe_cache::impl {
         auto w = std::make_unique<moe_cpu_worker>();
         w->box       = cpu_box;
         w->n_threads = cpu_threads;
+        // fork: 同一张 per-expert host 指针表给 worker 线程用（表在外层，impl 重建也不会失效）
+        w->h_ptr        = host_ptr && !host_ptr->empty() ? host_ptr->data() : nullptr;
+        w->h_ptr_stride = host_ptr_stride;
+        w->h_n_expert   = host_n_expert;
         if (const char * a = getenv("LLAMA_MOE_CPU_AFFINITY")) {
             // a list like 0,2,4 or a range like 0-15 (step: 0-15:2)
             std::string str = a, tok;
@@ -2091,7 +2132,9 @@ struct llama_moe_cache::impl {
                         c.dst = (uint8_t *) p.banks[ipx]->data + (size_t) (v - p.base)*es;
                         c.n16 = (long long) (es/16);
                     } else {
-                        ggml_backend_tensor_set_async(adm_backend, p.banks[ipx], (const uint8_t *) l.experts[ipx]->data + (size_t) e*es, (size_t) (v - p.base)*es, es);
+                        // fork: 查 per-expert host 指针表 (table lookup)，查不到退回原来的算术
+                        const uint8_t * h = host_expert(il, e, (int32_t) ipx);
+                        ggml_backend_tensor_set_async(adm_backend, p.banks[ipx], h ? h : (const uint8_t *) l.experts[ipx]->data + (size_t) e*es, (size_t) (v - p.base)*es, es);
                     }
                 }
                 adm_pending.push_back({ ig, il, e, v, row });
@@ -2411,7 +2454,9 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size,
+                // fork: 查 per-expert host 指针表 (table lookup)，查不到退回原来的算术
+                const uint8_t * h = host_expert(il, fills[i].expert, (int32_t) ip);
+                ggml_backend_tensor_set_async(backend, bank, h ? h : (const uint8_t *) w->data + fills[i].expert*expert_size,
                         fills[i].slot*expert_size, n*expert_size);
                 bytes += n*expert_size;
                 i += n;
@@ -2451,7 +2496,9 @@ struct llama_moe_cache::impl {
                         while (i + n < pf_fills.size() && pf_fills[i + n].expert == pf_fills[i].expert + (int32_t) n && pf_fills[i + n].slot == pf_fills[i].slot + (int32_t) n) {
                             n++;
                         }
-                        ggml_backend_tensor_set_async(pf_backend, bank, (const uint8_t *) w->data + pf_fills[i].expert*expert_size,
+                        // fork: 查 per-expert host 指针表 (table lookup)，查不到退回原来的算术
+                        const uint8_t * h = host_expert(il + 1, pf_fills[i].expert, (int32_t) ip);
+                        ggml_backend_tensor_set_async(pf_backend, bank, h ? h : (const uint8_t *) w->data + pf_fills[i].expert*expert_size,
                                 pf_fills[i].slot*expert_size, n*expert_size);
                         pf_bytes += n*expert_size;
                         i += n;
@@ -2913,9 +2960,14 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
         }
         pinned_ref = &pinned.ranges;
     }
+    // fork: the per-expert host pointer table lives in the outer class: the prefill releases the banks
+    //   (moe_cache_resize(0) in llama_context) and destroys the impl, and that is exactly when the staging
+    //   ring reads the host experts through this table.
+    init_host_ptr(model);
+
     const bool want_res = resident && llama_moe_cache_resident_configured();
     if (size > 0 || want_res) {
-        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get()));
+        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3252,7 +3304,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     resident_active = false;
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get()));
+        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3273,7 +3325,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     }
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get()));
+        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3369,6 +3421,41 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl ? pimpl->copy_experts(backend, w, dst, e, last) : 0;
+}
+
+// fork: 建 per-expert host 指针表（见头文件里 host_ptr 的说明）。表项 = t->data + e*t->nb[2]，在当前布局下
+//   与改动前的算术逐字节恒等，只是把「地址怎么算」换成「地址查表」。
+void llama_moe_cache::init_host_ptr(const llama_model & model) {
+    host_ptr_stride = 0;
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        host_ptr_stride = std::max(host_ptr_stride, (int32_t) llama_moe_cache_layer_experts(model.layers[il]).size());
+    }
+    host_n_expert = (int32_t) model.hparams.n_expert;
+    if (host_ptr_stride <= 0 || host_n_expert <= 0) {
+        return;
+    }
+    host_ptr.assign(model.layers.size()*(size_t) host_n_expert*(size_t) host_ptr_stride, nullptr);
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        const auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+        for (size_t ip = 0; ip < experts.size(); ++ip) {
+            const ggml_tensor * t = experts[ip];
+            // no_alloc 时 data 是 NULL：表项留空，调用方退回原来的算术
+            if (!t || !t->data || t->ne[2] > host_n_expert) {
+                continue;
+            }
+            for (int32_t e = 0; e < (int32_t) t->ne[2]; ++e) {
+                host_ptr[(il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + ip] = (const uint8_t *) t->data + (size_t) e*t->nb[2];
+            }
+        }
+    }
+}
+
+const uint8_t * llama_moe_cache::host_expert(int32_t il, int64_t e, int32_t w) const {
+    if (host_ptr.empty() || model == nullptr || il < 0 || il >= (int32_t) model->layers.size() ||
+            e < 0 || e >= host_n_expert || w < 0 || w >= host_ptr_stride) {
+        return nullptr;
+    }
+    return host_ptr[((size_t) il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride + (size_t) w];
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
