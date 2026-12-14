@@ -1710,7 +1710,10 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 const uintptr_t d = dev_of(l.experts[ip]->data);
                 if (d == 0) {
-                    LLAMA_LOG_WARN("%s: %s is not page-locked, GPU-side lookup disabled\n", __func__, l.experts[ip]->name);
+                    // fork: 走到这里说明这个专家既不是 cudaMallocHost 分配的，cudaHostRegister 也没成功
+                    // （pin_host_experts_for_model 的日志里有 failed 的字节数），GPU 拿不到它的 device 地址，
+                    // 强行走 GPU-side lookup 会读到垃圾，只能整条关掉。fail loud，别让性能悄悄退化。
+                    LLAMA_LOG_ERROR("%s: %s has no device address (cudaHostRegister failed, see the page-locking log above), GPU-side lookup disabled\n", __func__, l.experts[ip]->name);
                     fetch = false;
                     return;
                 }
@@ -2583,9 +2586,10 @@ static ggml_backend_buffer_t llama_moe_expert_host_buft_alloc_buffer(ggml_backen
         // 预算内却分配失败：CUDA_Host 的 alloc_buffer 自己会 GGML_ABORT，走不到这里
     }
 
-    // 预算用尽：普通 malloc。cudaHostRegister 对 malloc 内存不真的锁页（实测 39.97 GiB 只用了 0.6 ms），
-    // 还会让驱动造一份 shadow copy 压在系统 commit 上、进程死了也不释放，所以 pageable 专家不 register，
-    // 上传走驱动的 bounce buffer（实测 3.7 GB/s）。staging 是下一步的事。
+    // 预算用尽：普通 malloc（private 内存），不锁页也不 register。register 本身对 private 内存是有效的
+    // （实测：device 指针在 kernel 里读回 bit-exact，zero-copy 21.3 GB/s，4 GiB 只让 commit +0.5 GiB），
+    // 但它和 cudaMallocHost 抢同一个驱动锁页配额：实测 register 0.48 GiB 之后，staging 的 193 MiB
+    // cudaMallocHost 就 OOM，server 直接崩。预算封顶的意义就是不锁那么多，所以 pageable 专家不 register。
     ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_private_type(), size);
     if (buf != nullptr) {
         g_moe_log_pageable += size;
@@ -2634,8 +2638,9 @@ void llama_moe_expert_host_log_stats() {
         snprintf(budget, sizeof(budget), "%zu MiB (%.2f GiB)", g_moe_pin_budget/(1024*1024), g_moe_pin_budget/GiB);
     }
     // 用 WARN：server 默认 verbosity = 3（WARN），INFO 会被过滤掉
-    // 口径：host weights 是所有走 host 的权重。LLAMA_MOE_PRIVATE_EXPERTS=0 时 fork 的既有语义是全部权重进
-    // host（不只是专家），所以这个数大于专家口径；专家的锁页 / pageable 见 pin_host_experts_for_model。
+    // 口径：host weights 是所有走 host 的权重，即 LLAMA_MOE_PRIVATE_EXPERTS=N>0 的前 N 层专家
+    // （env unset / 0 时专家按正常 buft 选择，一个字节都不进这里）；register 的实际结果见
+    // pin_host_experts_for_model 的日志。
     LLAMA_LOG_WARN("%s: host weights: page-locked %.2f GiB, pageable %.2f GiB | "
                    "VRAM-resident experts %.2f GiB | --moe-pin-mib budget = %s\n",
             __func__, g_moe_log_pinned/GiB, g_moe_log_pageable/GiB, g_moe_resident_bytes/GiB, budget);
@@ -2721,11 +2726,15 @@ void llama_moe_cache::pin_host_experts_for_model(
                     locked.emplace_back(a, b_end);
                     continue;
                 }
-                // fork: 锁页预算（--moe-pin-mib）用尽后的 pageable 专家：普通 malloc 的内存。
-                // cudaHostRegister 对它不真的锁页（实测 39.97 GiB 只用了 0.6 ms），还会让驱动造一份
-                // shadow copy 压在系统 commit 上、进程死了也不释放，所以 pageable 专家不登记、不 register：
-                // 它们的上传走驱动的 bounce buffer（实测 3.7 GB/s）。它们也不能进 pinned 列表，
-                // GPU-side lookup 需要 host 内存的 device 地址（init_fetch 里 dev_of 会返回 0）。
+                // fork: 锁页预算（--moe-pin-mib）用尽后的 pageable 专家：普通 malloc 的 private 内存。
+                // 实测（RTX 4080 SUPER / CUDA 13.5）：cudaHostRegister 对 private 内存是有效的 —— device 指针
+                // 在 kernel 里读回的数据与 host 逐字节一致（1 GiB 0 mismatch），zero-copy 读 21.3 GB/s
+                // （cudaMallocHost 24.1 GB/s），H2D 24.9 GB/s（pageable 17.9 GB/s），4 GiB register 只让进程
+                // commit +0.5 GiB、退出后回落。loader 注释里的 (a)(b)(c) 三条只对 file-backed mapping 成立。
+                // 但它和 cudaMallocHost 抢同一个驱动锁页配额：实测 register 0.48 GiB 之后，staging 的
+                // 193 MiB cudaMallocHost 就 OOM，server 崩。预算封顶的意义就是不锁那么多，所以 pageable
+                // 专家不登记、不 register：它们的上传走驱动的 bounce buffer（实测 3.7 GB/s）。
+                // 它们也拿不到 device 地址（init_fetch 里 dev_of 返回 0），GPU-side lookup 会整条关掉。
                 if (wt != ggml_backend_cpu_buffer_private_type()) {
                     ggml_backend_buffer_type_t pb = llama_moe_pinned_host_buffer_type();
                     LLAMA_LOG_ERROR("%s: tensor %s has buffer type '%s' (page-locked = '%s', pageable = '%s'): "

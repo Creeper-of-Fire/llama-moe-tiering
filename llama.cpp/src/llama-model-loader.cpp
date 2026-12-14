@@ -28,8 +28,8 @@
 // these problems.
 //
 // Controlled by LLAMA_MOE_PRIVATE_EXPERTS:
-//   unset -> off (the experts stay mapped)
-//   0     -> off (the experts stay mapped)
+//   unset -> off（不锁页，专家按正常 buft 选择，-ngl 下进显存）
+//   0     -> off（同 unset）
 //   N>0   -> only the first N layers are private (used for small scale experiments)
 static int llama_moe_private_expert_layers() {
     static int n = -2;
@@ -1342,11 +1342,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // (another upload strategy, a different cache granularity, expert-level prefetch) is
         // made here and nowhere else.
         // LLAMA_MOE_PRIVATE_EXPERTS caps how many layers stay on the host (it mirrors -ncmoe);
-        // when it is unset every expert layer is pinned.
+        // unset / 0 时不走这条路径：专家按正常 buft 选择（-ngl 下进显存），不锁页。
         {
             const int priv_layers = llama_moe_private_expert_layers();
             const int il_expert   = llama_moe_expert_layer(tn.str());
-            if (priv_layers <= 0 || llama_moe_expert_tensor(tn.str(), priv_layers)) {
+            if (priv_layers > 0 && llama_moe_expert_tensor(tn.str(), priv_layers)) {
                 if (moe_pin_bytes > 0) {
                     // fork: --moe-pin-mib N>0：锁页预算封顶。每层的专家独占一个 context（moe_shard = 层号），
                     // llama_moe_expert_host_buffer_type() 的 alloc_buffer 才有层粒度去判断预算是否用尽；
@@ -1356,12 +1356,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     return llama_moe_expert_host_buffer_type();
                 }
                 // fork: 预算 = 0：走原来的单一 context（行为不变），锁页字节数在这里按张量累加供日志使用。
-                // 注意 LLAMA_MOE_PRIVATE_EXPERTS=0 时这个分支对所有权重成立，不只是专家（见 fork 的既有语义）。
+                // 只有 LLAMA_MOE_PRIVATE_EXPERTS=N>0 的前 N 层专家会走到这里（unset / 0 不进这个分支）。
                 llama_moe_expert_host_add_pinned(ggml_nbytes(t_meta));
                 return llama_moe_pinned_host_buffer_type();
             }
             if (il_expert >= 0) {
-                // fork: 专家张量但不在 host（LLAMA_MOE_PRIVATE_EXPERTS 之外的层）：显存常驻。
+                // fork: 专家张量但不在 host（LLAMA_MOE_PRIVATE_EXPERTS 之外的层，或 env unset / 0）：显存常驻。
                 // 只做统计，供加载完成时的分布日志使用。
                 llama_moe_expert_host_add_resident(ggml_nbytes(t_meta));
             }

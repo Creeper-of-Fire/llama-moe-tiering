@@ -10,9 +10,11 @@ struct llama_model;
 
 // fork: the host memory of the experts must be page-locked for the dma uploads of the prefill.
 // the reliable way to get page-locked memory is to allocate it with cudaMallocHost (the buffer type
-// of the cuda backend for host memory): cudaHostRegister on an existing range does not really lock
-// it (39.97 GiB were "registered" in 0.6 ms) and the uploads then run at 5..16 GB/s instead of the
-// 28 GB/s of a real page-locked buffer. nullptr if the backend does not provide such a buffer type.
+// of the cuda backend for host memory). cudaHostRegister on an existing malloc range works too
+// (measured on an RTX 4080 SUPER with CUDA 13.5: lazy, 4 GiB in 0.2 ms, bit-exact reads through the
+// device pointer in a kernel, zero-copy 21.3 GB/s), but it competes with cudaMallocHost for the same
+// driver page-locking quota, so it cannot be used on top of a full page-locking budget.
+// nullptr if the backend does not provide such a buffer type.
 ggml_backend_buffer_type_t llama_moe_pinned_host_buffer_type();
 
 // fork: 锁页预算封顶（--moe-pin-mib）。专家张量的 host 内存由这个 buffer type 分配：预算内的部分走
@@ -29,8 +31,9 @@ void llama_moe_expert_host_add_pinned(size_t bytes);
 // 显存常驻的专家（LLAMA_MOE_PRIVATE_EXPERTS 之外的层）的字节数，只用于加载完成时的分布日志。
 void llama_moe_expert_host_add_resident(size_t bytes);
 // 加载完成时打印分布：host 权重的锁页 / pageable、显存常驻的专家，以及预算值。
-// 注意口径：LLAMA_MOE_PRIVATE_EXPERTS=0 时 fork 的既有语义是「全部权重进 host」（不只是专家），
-// 所以这里的锁页 / pageable 是所有走 host 的权重；专家口径见 pin_host_experts_for_model 的日志。
+// 注意口径：只有 LLAMA_MOE_PRIVATE_EXPERTS=N>0 的前 N 层专家走 host，所以这里的锁页 / pageable
+// 就是这些专家；env unset / 0 时专家按正常 buft 选择，一个字节都不进这里。
+// 专家口径的锁页 / pageable（按 register 的实际结果）见 pin_host_experts_for_model 的日志。
 void llama_moe_expert_host_log_stats();
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer
