@@ -199,6 +199,13 @@ llama_context::llama_context(
         }
     }
 
+    // fork: MTP draft context 与主模型共享同一批专家权重（speculative.cpp 的 llama_init_from_model(model_tgt, …)），
+    // 它的 graph 要引用主 context 的 MoE cache —— auto_resident buffer + slot map + host_ptr / host_arena 表 +
+    // wb_state 都只有主 context 那一份。所以 ctx_other 必须保留（上游只给 GEMMA4 / EAGLE3 / DFLASH 保留）。
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr) {
+        cparams.ctx_other = params.ctx_other;
+    }
+
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
         cparams.rope_scaling_type = hparams.rope_scaling_type_train;
     }
@@ -387,9 +394,38 @@ llama_context::llama_context(
     }
 
     if (!hparams.vocab_only) {
+        // fork: MTP draft context 的 GPU backend 必须与主 context 共享同一个 cuda context。draft 的 graph 引用
+        // 主 MoE cache 的 auto_resident device buffer，而两个独立的 backend 实例有两个 cuda context、两个地址
+        // 空间（ggml-cuda.cu 的 ggml_backend_cuda_shares_context 注释），跨过去读就是无效指针、静默产生垃圾。
+        // ggml_backend_init_upload 借主 backend 的 context、只用它的第二条 stream，正好是「同 context 的第二个
+        // 实例」。拿不到就退回独立实例（此时 draft 不能共享主 L1，会在 set_tensor_backend 处 fail loud）。
+        llama_context * ctx_share = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? cparams.ctx_other : nullptr;
+
         // GPU backends
         for (const auto & dev : model.devices) {
-            ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
+            ggml_backend_t backend = nullptr;
+            if (ctx_share != nullptr) {
+                ggml_backend_t main_b = nullptr;
+                for (const auto & b : ctx_share->backends) {
+                    if (ggml_backend_get_device(b.get()) == dev.dev) {
+                        main_b = b.get();
+                        break;
+                    }
+                }
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+                auto init_upload = reg != nullptr ?
+                    (ggml_backend_init_upload_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_init_upload") : nullptr;
+                if (main_b != nullptr && init_upload != nullptr) {
+                    backend = init_upload(dev.dev, main_b);
+                    if (backend != nullptr) {
+                        LLAMA_LOG_INFO("%s: the MTP draft backend shares the cuda context of the target's %s backend\n",
+                                __func__, ggml_backend_dev_name(dev.dev));
+                    }
+                }
+            }
+            if (backend == nullptr) {
+                backend = ggml_backend_dev_init(dev.dev, nullptr);
+            }
             if (backend == nullptr) {
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
             }
@@ -581,7 +617,15 @@ llama_context::llama_context(
         // fork: 模型有 host 专家就必须有 moe cache 对象（见 llama_model_has_host_experts 的说明）：
         // size 传 0 = 不建 auto_resident，行为与「这个 context 没开 cache」完全一致，只是让 staging ring 能查
         // per-expert host 指针表并从 GGUF 补读 L4。
-        if (cparams.moe_cache_size > 0 || llama_model_has_host_experts(model)) {
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.ctx_other != nullptr) {
+            // fork: draft（MTP）context 与主模型共享同一批专家权重：直接引用主 context 的 MoE cache，
+            // 不建自己的 —— 不占额外 VRAM、不建第二套 slot map / wb_state / L2 预留。
+            // 主 context 先于 draft 创建（speculative.cpp 拿 model_tgt / ctx_tgt 建 draft），所以这里拿得到。
+            moe_cache_shared = cparams.ctx_other->moe_cache.get();
+            LLAMA_LOG_INFO("%s: MTP draft context shares the target's MoE cache (auto_resident + slot map + "
+                           "host expert tables + write-back chain): %s\n", __func__,
+                    moe_cache_shared != nullptr ? "shared" : "the target has no MoE cache");
+        } else if (cparams.moe_cache_size > 0 || llama_model_has_host_experts(model)) {
             // fork: 启动期不建 auto_resident：warmup 的 decode 会把整块空闲显存吃成常驻 VRAM，第一个 prompt
             // 之前进程的 commit 会跳涨一个常驻区的大小。auto_resident 在第一次 prompt 之后才建（见 decode 里
             // 的 sched_shrink / moe_cache_fit_to_free）。
@@ -2423,6 +2467,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         static const int ub_time_every = getenv("LLAMA_UBATCH_TIME") ? atoi(getenv("LLAMA_UBATCH_TIME")) : 0;
         const int64_t t_ub0 = ub_time_every > 0 ? ggml_time_us() : 0;
+        // fork: 只有拥有 cache 的 context 推进 wb_state。draft（MTP）共享主 context 的 cache，但它的 ident 层
+        // 零拷贝读 host、不换入 L1（见 build_moe_cache_slots 的 ident 早退），所以它的 forward 不产生 L1 变化，
+        // 不该触发主 context 的写回 / block_and_reap。
         if (moe_cache) {
             moe_cache->begin_forward();
         }
@@ -3558,7 +3605,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_cache   =*/ moe_cache_ref(),
         /*.ple_lookahead =*/ ple_lookahead.get(),
         /*.prec_policy =*/ &model.prec_policy,
         /*.samplers    =*/ sampling.samplers,
@@ -3592,8 +3639,8 @@ ggml_status llama_context::graph_compute(
     // fork: prefill 热度统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。reset 清空本 forward 的已统计标记，
     // 真正的读回在 sched_copy_experts 里做（那里的 ids 才有效），flush 在 forward 末尾按需打印。
     // 关闭时三者都只有一次空指针判断，不分配、不加任何同步点。
-    if (moe_cache) {
-        moe_cache->heat_prefill_reset();
+    if (llama_moe_cache * mc = moe_cache_ref()) {
+        mc->heat_prefill_reset();
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -3608,7 +3655,8 @@ ggml_status llama_context::graph_compute(
     //   e*nb[2] 这个算术就是无效的（host slot 按热度顺序填、只装一部分专家）。默认关闭：遍历整张图不便宜，
     //   它是验证手段而不是生产路径。
     static const bool verify_staging = getenv("LLAMA_MOE_VERIFY_STAGING") != nullptr;
-    if (verify_staging && moe_cache && gf != nullptr) {
+    llama_moe_cache * mc_verify = moe_cache_ref();
+    if (verify_staging && mc_verify != nullptr && gf != nullptr) {
         for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
             ggml_tensor * node = ggml_graph_node(gf, i);
             if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] == nullptr) {
@@ -3622,7 +3670,7 @@ ggml_status llama_context::graph_compute(
             if (sscanf(w->name, "blk.%d.", &il_v) != 1 || il_v < 0) {
                 continue;
             }
-            if (moe_cache->host_layout_identity(il_v)) {
+            if (mc_verify->host_layout_identity(il_v)) {
                 continue; // ident 层（draft / MTP）按设计零拷贝读 host
             }
             ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), node);
@@ -3636,8 +3684,8 @@ ggml_status llama_context::graph_compute(
         }
     }
 
-    if (moe_cache) {
-        moe_cache->heat_prefill_flush();
+    if (llama_moe_cache * mc = moe_cache_ref()) {
+        mc->heat_prefill_flush();
     }
 
     return status;
@@ -3647,7 +3695,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     auto * lctx = static_cast<llama_context *>(user_data);
 
     // the slot maps of the MoE cache
-    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+    if (llama_moe_cache * mc = lctx->moe_cache_ref(); mc != nullptr && mc->copy(backend, src, dst, graph)) {
         return true;
     }
 
@@ -3982,7 +4030,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             // upload. the destination buffer of the split is reused by a later split, so all the writes
             // into it must be ordered with respect to each other: the upload of this split and the
             // device to device copy of the next split that reuses the buffer would otherwise race.
-            const int64_t n = (!decoy && lctx->moe_cache) ? lctx->moe_cache->copy_experts(up, src, dst, e, n_expert - 1) : 0;
+            const int64_t n = (!decoy && lctx->moe_cache_ref() != nullptr) ? lctx->moe_cache_ref()->copy_experts(up, src, dst, e, n_expert - 1) : 0;
             if (n == 0) {
                 e++;
                 continue;
@@ -4252,7 +4300,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         // the experts in the MoE cache are copied from device memory, the others are uploaded
         int64_t next = first;
         for (int64_t e = first; e <= last && lctx->moe_cache; ) {
-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+            const int64_t n = lctx->moe_cache_ref() != nullptr ? lctx->moe_cache_ref()->copy_experts(backend, src, dst, e, last) : 0;
             if (n == 0) {
                 e++;
                 continue;

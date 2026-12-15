@@ -69,15 +69,6 @@ struct llama_moe_expert_layer_info {
 void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_t host_total_bytes, size_t expert_bytes_max,
                                  const llama_moe_expert_layer_info * layers, size_t n_layers, size_t l1_bytes, int32_t n_layer_model,
                                  int32_t il_draft_first);
-// fork: 写回 L2 预留空位的分配与交接。L2 预留是 cudaMemcpyAsync D2H 的目标，必须 page-locked
-// （D2H 到 pageable 会退化成同步拷贝、挡住 decode），所以它和专家 arena 一起在 model load 阶段分配，
-// 趁锁页配额最空的时候。alloc 在所有专家层分配之前调用；owner 是这次加载的 model 指针。
-//   plan  返回 L2 预留的字节数（0 = 不预留：写回关闭 / LLAMA_MOE_WB_PIN=0 / R2 = 0）
-//   alloc 真正 cudaMallocHost 出来，失败返回 nullptr（调用方退回 pageable 的延迟分配）
-//   take  moe cache 按 model 指针取走这块 buffer，所有权转移给 wb_state；没有则返回 nullptr
-size_t llama_moe_expert_l2_reserve_plan(size_t expert_bytes_max, bool force);
-ggml_backend_buffer_t llama_moe_expert_l2_reserve_alloc(const void * owner, size_t bytes, int32_t n_slots);
-ggml_backend_buffer_t llama_moe_expert_l2_reserve_take(const void * owner, int32_t * n_slots);
 // 分配一层 context 的全部专家 slot 并登记。ctx 里是该层的专家张量（gate/up/down），il 是层号。
 llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_context * ctx, int32_t il);
 // 该张量的 per-expert host 指针表（[ne[2]]），nullptr = 不在表里（no_alloc / 非 host 专家层）
@@ -273,6 +264,14 @@ private:
     std::vector<const uint8_t *> slot_ptr;   // [(il*slot_cap + s)*host_ptr_stride + w]
     std::vector<uint8_t>          slot_pin;   // 同布局，1 = 锁页 arena 段（有 device address，零拷贝），0 = pageable
     std::vector<int32_t>          slot_owner; // 同布局，il*n_expert + e，-1 = 空闲
+    // fork: 同布局，该 slot 的专家进入 host 的序号（找最冷的 host 专家用），0 = 空闲。排他式下一个专家在
+    // L1 之外只有一份落脚点，它要变热只有一个办法 —— 被换入 L1 然后离开 host；所以 host 里谁最冷就等于
+    // 谁在这儿待得最久 = 序号最小。FIFO 就是 LRU，不需要热度统计。
+    std::vector<uint64_t>         slot_seq;
+    // fork: 同布局，1 = in-flight：host 锁页 -> pageable 的 memcpy 正在读它（源）或写它（目标）。
+    // in-flight 的 slot 谁也不能分配、不能覆盖 —— 这让「memcpy 在锁外跑」成为结构上的性质。
+    std::vector<uint8_t>          slot_busy;
+    uint64_t slot_clock = 0;
     std::vector<int32_t>          key_slot;   // [il*n_expert + e] 该专家当前占的 slot，-1 = 不占任何 slot
     // 每层的空闲栈。锁页与 pageable 分开：写回是 cudaMemcpyAsync D2H，目标是 pageable 会退化成同步拷贝，
     // 所以先找锁页 slot，找不到再考虑 pageable slot（L3，box memcpy 182 us/专家）。

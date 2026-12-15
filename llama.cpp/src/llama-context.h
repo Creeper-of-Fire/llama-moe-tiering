@@ -319,6 +319,14 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    // fork: draft（MTP）context 借用主 context 的 MoE cache（不拥有）：auto_resident buffer、slot map、
+    // host_ptr / host_arena 表与 wb_state 都只有主 context 那一份，draft 的 graph 直接引用它，
+    // 命中就读主 L1，miss 走同一条换入 / 降级链。不占额外 VRAM，不建第二套写回链。
+    llama_moe_cache * moe_cache_shared = nullptr;
+    // 本 context 的 MoE cache：自己的，或者（draft）借来的
+    llama_moe_cache * moe_cache_ref() const {
+        return moe_cache ? moe_cache.get() : moe_cache_shared;
+    }
     // fork: prepares the PLE n-gram rows of the next ubatch on a worker thread, so the 20 GiB table
     // is never gathered on the GPU critical path between two ubatches
     std::unique_ptr<llama_ple_lookahead> ple_lookahead;

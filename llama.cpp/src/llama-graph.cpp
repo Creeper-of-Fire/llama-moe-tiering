@@ -1587,6 +1587,31 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+// fork: moe cache 的 backend 属于主 context。draft（MTP）context 的 sched 是另一批 backend 实例（同 device、
+// 同一个 cuda context，但指针不同），而 ggml_backend_sched_set_tensor_backend 按指针查 backend
+// （ggml_backend_sched_backend_id），直接传主 cache 的 backend 会 assert。这里映射到本 sched 里同 device
+// 的那个实例；找不到就返回 nullptr，调用方 fail loud。
+static ggml_backend_t llama_moe_backend_in_sched(ggml_backend_sched_t sched, ggml_backend_t want) {
+    if (want == nullptr || sched == nullptr) {
+        return nullptr;
+    }
+    const int n = ggml_backend_sched_get_n_backends(sched);
+    for (int i = 0; i < n; ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (b == want) {
+            return b;
+        }
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(want);
+    for (int i = 0; i < n; ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(b) == dev) {
+            return b;
+        }
+    }
+    return nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
@@ -1609,7 +1634,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     //   不警告。所以这里显式钉在 GPU 上，钉不住就 abort：自动回退在这里等于静默失败，CPU 算 MoE 层不是这个
     //   fork 的选项（LLAMA_MOE_CPU 那条 lane 已被否决）。运行期的另一半校验见 LLAMA_MOE_VERIFY_STAGING。
     if (slots == nullptr && moe_cache != nullptr && il >= 0 && !moe_cache->host_layout_identity(il)) {
-        ggml_backend_t gpu = moe_cache->device_backend();
+        ggml_backend_t gpu = llama_moe_backend_in_sched(sched, moe_cache->device_backend());
         if (gpu == nullptr) {
             GGML_ABORT("layer %d: the exclusive layout needs a GPU backend to stage the host experts, "
                        "this context has none", il);
@@ -2496,6 +2521,14 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         return nullptr;
     }
 
+    // fork: ident 层（draft / MTP context 会跑的层：物理 slot 号 = 专家编号、全部专家都在 host 且锁页）按设计
+    // 零拷贝读 host，不进 L1。draft 与主模型共享同一个 cache，让这些层也走 slot map 会把 MTP 层的专家换进
+    // 共享 L1、与主模型的专家抢 slot（实测 VRAM +427 MiB 且 L1 free pool 反复打空），而零拷贝读锁页 host
+    // 本来就够快。所以这里早退，交给 build_lora_mm_id 的 ggml_mul_mat_id(ctx0, w, cur, ids) 直接读 host。
+    if (il >= 0 && moe_cache->host_layout_identity(il)) {
+        return nullptr;
+    }
+
     // GPU-side lookup: no host slot map, so no split and no copy callback for this layer
     if (moe_cache->fetch_enabled(il, selected_experts->ne[1])) {
         for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
@@ -2512,7 +2545,7 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         if (cpu_used) {
             *cpu_used = x != nullptr && slots->src[4] == x;
         }
-        ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+        ggml_backend_sched_set_tensor_backend(sched, slots, llama_moe_backend_in_sched(sched, moe_cache->backend(il)));
         cb(slots, "ffn_moe_fetch", il);
         return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
     }
@@ -2545,10 +2578,10 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
-    if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
+    if (!ggml_backend_supports_op(llama_moe_backend_in_sched(sched, moe_cache->backend(il)), slots)) {
         return nullptr;
     }
-    ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+    ggml_backend_sched_set_tensor_backend(sched, slots, llama_moe_backend_in_sched(sched, moe_cache->backend(il)));
     cb(slots, "ffn_moe_slots", il);
 
     return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]); // [n_expert_used, n_tokens]

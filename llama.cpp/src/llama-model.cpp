@@ -1954,11 +1954,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // 的 moe_cache_fit_to_free() 才知道，所以加载期只能按上限预排，运行时再对账（见 init_wb 的日志）。
             const char * excl_env = getenv("LLAMA_MOE_EXCL");
             const bool   excl     = ml.moe_cache_bytes > 0 && (excl_env == nullptr || atoi(excl_env) != 0);
-            // fork: 锁页预算在专家 arena 与写回的 L2 预留之间划分：L2 预留先划走（page-locked，cudaMemcpyAsync
-            // D2H 的目标必须是锁页内存，否则退化成同步拷贝、挡住 decode），剩下的给 arena，总量守恒不扩容。
-            // L2 预留在这里就分配出来 —— 趁锁页配额还是空的；专家 arena 随后会少分配同样多的字节。
-            // 排他式下 host 不装全集，淘汰必须写回，所以写回不能被 LLAMA_MOE_WB=0 关掉（force）。
-            const size_t l2_bytes = llama_moe_expert_l2_reserve_plan(leb_max, excl);
             // fork: MTP（draft）context 会跑的层。它没有 auto_resident（speculative.cpp 把 moe_cache_size 设成 0），
             // MoE 层走普通 mul_mat_id 零拷贝读 t->data + e*nb[2]，排他式下这个算术只在「物理 slot 号 = 专家编号」
             // 且「全部专家都在 host」时成立，所以这些层按编号顺序填、全部进 host 且全部锁页。
@@ -1968,9 +1963,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard, host_total, leb_max,
                     moe_layers.data(), moe_layers.size(), excl ? ml.moe_cache_bytes : 0, (int32_t) hparams.n_layer(),
                     il_draft_first);
-            if (!ml.no_alloc && l2_bytes > 0 && leb_max > 0) {
-                llama_moe_expert_l2_reserve_alloc(static_cast<const llama_model *>(this), l2_bytes, (int32_t) (l2_bytes/leb_max));
-            }
         }
     }
 

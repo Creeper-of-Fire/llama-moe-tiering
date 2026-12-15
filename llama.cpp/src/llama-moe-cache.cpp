@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cstdarg>
+#include <set>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -645,15 +646,20 @@ struct moe_cache_lru {
     // indexed by the slot of the whole group: lru = local + part_base[part]
     std::vector<int32_t>   part_base;    // [n_part] first slot of each partition
 
-    // doubly linked list of the slots of each partition, its head is the least recently used slot of the
-    // partition. a slot can only serve the layers of its own type layout, so the eviction order of a slot
-    // is the order of its own partition: the lists are per partition, the hot experts of the layers of a
-    // type layout share the budget of their partition.
-    std::vector<int32_t> prev;
-    std::vector<int32_t> next;
-    std::vector<int32_t> part_head;   // [n_part] least recently used slot of the partition
-    std::vector<int32_t> part_tail;   // [n_part] most recently used slot of the partition
-    std::vector<int32_t> n_trans_of;  // [n_part] transient slots of the partition (not in the list)
+    // fork: 空 slot 的唯一真相：每个 partition 一个空闲栈（与 wb_state 的 l2_free / l3_free 同构）。
+    // 空 slot 不进任何 LRU 结构 —— 取空 slot 就是栈顶，O(1)，不可能找不到。
+    std::vector<std::vector<int32_t>> free_slots; // [n_part] 空 slot 栈
+    std::vector<int32_t> free_pos;                // [n_slots] 在 free_slots[part_of[s]] 里的下标，-1 = 不在
+    // fork: 有专家的 slot 按「最后使用序号」排最冷 —— 数组 + 扫描，不是有序容器。touch 是高频操作
+    //（每 forward 几十上百次），必须 O(1) 一次写、零分配；coldest 只在要淘汰时用，扫描一遍连续数组
+    //（16 GB 档 6167 slots 约 10 us）远比让每次 touch 去 erase + insert 一棵 std::set 便宜
+    //（实测 std::set 让 16 GB 档 decode 掉约 23%）。
+    // 侵入式双向链表把「slot 在不在结构里」和「slot 是不是空」耦合在一起，unlink 之后忘 relink 就会让
+    // slot 永久消失而 key_of 仍是 -1（实测「free L1 slots 64 却报 pool empty」）。两个真相分开就不会。
+    std::vector<uint64_t> last_used;   // [n_slots] 最后使用序号
+    std::vector<uint8_t>  in_lru;      // [n_slots] 1 = 参与 LRU 排序（有专家且不在写回 / admission 锁里）
+    uint64_t clock = 0;
+    std::vector<int32_t> n_trans_of;  // [n_part] transient slots of the partition (GPU 侧专用，两个结构都不进)
 
     std::vector<uint32_t> seen; // [n_expert]
     uint32_t seen_gen = 0;
@@ -667,11 +673,12 @@ struct moe_cache_lru {
         part_of.assign(n_slots, -1);
         n_part_slots.clear();
         part_base.clear();
-        part_head.clear();
-        part_tail.clear();
         n_trans_of.clear();
-        prev.assign(n_slots, -1);
-        next.assign(n_slots, -1);
+        free_slots.clear();
+        free_pos.assign(n_slots, -1);
+        last_used.assign(n_slots, 0);
+        in_lru.assign(n_slots, 0);
+        clock = 0;
         seen.assign(n_expert, 0);
     }
 
@@ -695,63 +702,64 @@ struct moe_cache_lru {
         rebuild_list();
     }
 
-    // rebuild the LRU list of every partition without the transient slots of the GPU-side lookup
-    // (they are never offered to the host side)
+    // fork: 空闲栈的 O(1) 压栈 / 出栈（swap-and-pop：栈顺序不重要，最冷由 cold 集合管）
+    void free_push(int32_t s) {
+        const int32_t ip = part_of[(size_t) s];
+        if (ip < 0 || free_pos[(size_t) s] >= 0) {
+            return;
+        }
+        free_pos[(size_t) s] = (int32_t) free_slots[(size_t) ip].size();
+        free_slots[(size_t) ip].push_back(s);
+    }
+
+    void free_remove(int32_t s) {
+        const int32_t ip = part_of[(size_t) s];
+        const int32_t i  = free_pos[(size_t) s];
+        if (ip < 0 || i < 0) {
+            return;
+        }
+        auto & st = free_slots[(size_t) ip];
+        const int32_t last = st.back();
+        st[(size_t) i] = last;
+        free_pos[(size_t) last] = i;
+        st.pop_back();
+        free_pos[(size_t) s] = -1;
+    }
+
+    // fork: 重建每个 partition 的空闲栈与 cold 集合。transient slot（GPU 侧 lookup 专用）两个结构都不进。
     void rebuild_list() {
-        part_head.assign(n_part_slots.size(), -1);
-        part_tail.assign(n_part_slots.size(), -1);
+        free_slots.assign(n_part_slots.size(), std::vector<int32_t>());
+        free_pos.assign((size_t) n_slots, -1);
+        last_used.assign((size_t) n_slots, 0);
+        in_lru.assign((size_t) n_slots, 0);
+        clock = 0;
         int32_t base = 0;
         for (size_t ip = 0; ip < n_part_slots.size(); ++ip) {
-            const int32_t n     = n_part_slots[ip];
-            const int32_t n_tr  = n_trans_of.empty() ? 0 : n_trans_of[ip];
+            const int32_t n    = n_part_slots[ip];
+            const int32_t n_tr = n_trans_of.empty() ? 0 : n_trans_of[ip];
             for (int32_t i = 0; i < n; ++i) {
                 const int32_t s = base + i;
                 if (i >= n - n_tr) {
-                    prev[s] = next[s] = -1;
-                    continue;
+                    continue; // transient：GPU 侧专用，既不空闲也不参与 LRU
                 }
-                prev[s] = part_tail[ip];
-                next[s] = -1;
-                if (part_tail[ip] >= 0) {
-                    next[part_tail[ip]] = s;
+                if (key_of[(size_t) s] < 0) {
+                    free_push(s);
                 } else {
-                    part_head[ip] = s;
+                    last_used[(size_t) s] = ++clock;
+                    in_lru[(size_t) s]   = 1;
                 }
-                part_tail[ip] = s;
             }
             base += n;
         }
     }
 
-    // move slot s to the tail of its partition (most recently used)
+    // fork: 有专家的 slot 被用到：更新最后使用序号 —— O(1) 一次写、零分配（高频路径）。
+    // 空 slot / 写回中 / admission 锁住的 slot 不参与 LRU（in_lru = 0），touch 是 no-op。
     void touch(int32_t s) {
-        const int32_t ip = part_of[s];
-        if (ip < 0 || s == part_tail[ip]) {
+        if (s < 0 || s >= n_slots || !in_lru[(size_t) s]) {
             return;
         }
-        // fork: a slot that is not in the list (transient) cannot be moved
-        if (prev[s] < 0 && next[s] < 0) {
-            return;
-        }
-        if (prev[s] >= 0) {
-            next[prev[s]] = next[s];
-        } else {
-            part_head[ip] = next[s];
-        }
-        if (next[s] >= 0) {
-            prev[next[s]] = prev[s];
-        } else {
-            part_tail[ip] = prev[s];
-        }
-
-        prev[s] = part_tail[ip];
-        next[s] = -1;
-        if (part_tail[ip] >= 0) {
-            next[part_tail[ip]] = s;
-        } else {
-            part_head[ip] = s;
-        }
-        part_tail[ip] = s;
+        last_used[(size_t) s] = ++clock;
     }
 
     struct fill {
@@ -767,84 +775,141 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
-    // fork: slot 是否在它所在 partition 的链表里（pinned / transient / 写回中的 slot 不在）
-    bool in_list(int32_t s) const {
-        const int32_t ip = part_of[s];
-        if (ip < 0 || s < 0 || s >= n_slots) {
-            return false;
-        }
-        return prev[s] >= 0 || next[s] >= 0 || part_head[ip] == s;
-    }
-
-    // fork: 把 slot 从链表中摘掉。写回中的 slot 必须摘掉：host-side lookup 的 plan() 直接从 part_head 取
-    // 最冷的 slot 淘汰，没有 free pool 挡住它，不摘掉就会把正在被 DMA 读的源覆盖掉。
-    void unlink(int32_t s) {
-        if (!in_list(s)) {
-            return;
-        }
-        const int32_t ip = part_of[s];
-        if (prev[s] >= 0) {
-            next[prev[s]] = next[s];
-        } else {
-            part_head[ip] = next[s];
-        }
-        if (next[s] >= 0) {
-            prev[next[s]] = prev[s];
-        } else {
-            part_tail[ip] = prev[s];
-        }
-        prev[s] = next[s] = -1;
-    }
-
-    // fork: 放回链表尾部（最近使用）。写回被本轮的 L1 命中中止时用：专家继续留在 L1。
-    void relink_tail(int32_t s) {
-        if (part_of[s] < 0 || s < 0 || s >= n_slots) {
-            return;
-        }
-        const int32_t ip = part_of[s];
-        prev[s] = part_tail[ip];
-        next[s] = -1;
-        if (part_tail[ip] >= 0) {
-            next[part_tail[ip]] = s;
-        } else {
-            part_head[ip] = s;
-        }
-        part_tail[ip] = s;
-    }
-
-    // fork: 放回链表头部（最久未用）。写回转正后 L1 slot 释放用：free slot 排在最前面，下一次 miss 优先
-    // 取到它，不再淘汰别人。
-    void relink_head(int32_t s) {
-        if (part_of[s] < 0 || s < 0 || s >= n_slots) {
-            return;
-        }
-        const int32_t ip = part_of[s];
-        prev[s] = -1;
-        next[s] = part_head[ip];
-        if (part_head[ip] >= 0) {
-            prev[part_head[ip]] = s;
-        } else {
-            part_tail[ip] = s;
-        }
-        part_head[ip] = s;
-    }
-
-    // give a slot to each expert selected by ids in layer il, the misses evict the least recently used experts
-    // returns false if the ids select more distinct experts than there are slots
-    // fork: evicts（可选）记录被淘汰的 (il, e, slot)，排他式写回要按它把 L1 的专家同步写回 L2
-    // fork: 该 partition 里一个已经写回完成的空 slot（key_of < 0），没有则 -1。
-    // 遍历链表而不是只看头部：空 slot 不一定在头部，而且不能 touch 有专家的 slot —— 那会破坏 submit_round
-    // 的 LRU 顺序（它从 part_head 取最冷的去写回）。skip 用来跳过本轮已经被别的层取走的 slot。
-    int32_t find_free(int32_t part, const std::vector<uint8_t> * skip = nullptr) const {
-        for (int32_t v = part_head[part]; v >= 0; v = next[v]) {
-            if (key_of[v] < 0 && (skip == nullptr || !(*skip)[(size_t) v])) {
+    // fork: 该 partition 里一个空 slot（key_of < 0），没有则 -1。空 slot 的唯一真相是 free_slots 栈，
+    // 栈里的 slot 一定 key_of < 0 —— 不可能像侵入式链表那样「有 64 个空 slot 却一个都找不到」。
+    // skip 用来跳过本轮已经被别的层 / 别的 pool 预定的 slot。
+    int32_t find_free(int32_t part, const std::vector<uint8_t> * skip = nullptr) {
+        auto & st = free_slots[(size_t) part];
+        for (size_t i = st.size(); i > 0; --i) {
+            const int32_t v = st[i - 1];
+            if (skip == nullptr || !(*skip)[(size_t) v]) {
                 return v;
+            }
+            // fork: 被跳过的 slot 换到栈底 —— 它下一轮可能不再被 skip，留在栈顶会让每次 find_free 都遍历
+            // 整条栈（8 GB 档 pool 保留的 slot 多，实测 decode 从 48 t/s 掉到 5 t/s）。
+            if (i - 1 != 0) {
+                const int32_t bottom = st[0];
+                st[0]     = v;
+                st[i - 1] = bottom;
+                free_pos[(size_t) v]      = 0;
+                free_pos[(size_t) bottom] = (int32_t) (i - 1);
             }
         }
         return -1;
     }
 
-    bool plan(int32_t il, int32_t part, const int32_t * ids, size_t n_ids, std::vector<fill> & fills, size_t & n_hit) {
+    // fork: slot 归 key 所有：从空闲栈移除，开始参与 LRU 排序
+    void occupy(int32_t s, int32_t key) {
+        free_remove(s);
+        key_of[(size_t) s]    = key;
+        last_used[(size_t) s] = ++clock;
+        in_lru[(size_t) s]    = 1;
+    }
+
+    // fork: slot 变空：进空闲栈（空 slot 的唯一真相）
+    void release(int32_t s) {
+        key_of[(size_t) s] = -1;
+        in_lru[(size_t) s] = 0;
+        free_push(s);
+    }
+
+    // fork: slot 的专家被淘汰、但 slot 本身被外部锁住（admission 的 DMA 拷贝中）：从 cold 移除、
+    // key_of 置 -1，但**不进空闲栈** —— 锁住期间谁也不能分配它。解锁时由调用方 release()（放回栈）
+    // 或 occupy()（给新专家）。
+    void evict_locked(int32_t s) {
+        key_of[(size_t) s] = -1;
+        in_lru[(size_t) s] = 0;
+        free_remove(s);
+    }
+
+    // fork: 该 partition 里最久没被用到的有专家 slot，没有则 -1。扫描该 partition 的连续 slot 段
+    //（part_base..part_base+n_part_slots），只在要淘汰时用 —— 换来 touch 的 O(1) 零分配。
+    int32_t coldest(int32_t part) const {
+        if (part < 0 || part >= (int32_t) n_part_slots.size()) {
+            return -1;
+        }
+        const int32_t base = part_base[(size_t) part];
+        const int32_t n    = n_part_slots[(size_t) part];
+        int32_t  best   = -1;
+        uint64_t best_t = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            const int32_t s = base + i;
+            if (!in_lru[(size_t) s]) {
+                continue;
+            }
+            const uint64_t t = last_used[(size_t) s];
+            if (best < 0 || t < best_t) {
+                best   = s;
+                best_t = t;
+            }
+        }
+        return best;
+    }
+
+    // fork: 写回中的 slot 从 cold 摘掉（key_of 不变：slot 仍然有效，本轮命中照常用），但不再参与 LRU ——
+    // 否则 submit_round 会把正在被 DMA 读的源当成最冷的淘汰掉。
+    void detach(int32_t s) {
+        if (s < 0 || s >= n_slots) {
+            return;
+        }
+        in_lru[(size_t) s] = 0;
+    }
+
+    // fork: 写回结束（转正 / 中止）：slot 放回 cold，key_of 不变
+    void reattach(int32_t s) {
+        if (s < 0 || s >= n_slots || key_of[(size_t) s] < 0) {
+            return;
+        }
+        last_used[(size_t) s] = ++clock;
+        in_lru[(size_t) s]    = 1;
+    }
+
+    // fork: 不变量校验（LLAMA_MOE_LRU_CHECK=1 时在 plan() 末尾调用）：空 slot 的唯一真相是 free_slots，
+    // 有专家的 slot 的唯一真相是 cold，两者互斥、不重复，且与 key_of / free_pos / last_used 一致。
+    // 不校验「每个 slot 都在某个结构里」：写回 pending / GPU pool 保留 / adm_lock 的 slot 被外部持有，
+    // 本来就不在两个结构里。真正要防的是「free_slots 里的 slot 其实有专家」和「cold 里的 slot 其实是空的」
+    // —— 旧链表出的就是这类事（unlink 之后忘 relink，key_of 仍是 -1 而 slot 已从结构里消失）。
+    bool check_invariant() const {
+        std::vector<int32_t> cnt((size_t) n_slots, 0);
+        for (size_t ip = 0; ip < free_slots.size(); ++ip) {
+            for (size_t i = 0; i < free_slots[ip].size(); ++i) {
+                const int32_t s = free_slots[ip][i];
+                if (s < 0 || s >= n_slots || cnt[(size_t) s]++ != 0 || key_of[(size_t) s] >= 0 ||
+                        in_lru[(size_t) s] != 0 || free_pos[(size_t) s] != (int32_t) i) {
+                    return false;
+                }
+            }
+        }
+        // 参与 LRU 排序的 slot 必须有专家；反之 key_of >= 0 的 slot 要么 in_lru、要么被外部持有
+        //（写回中 detach / admission 锁 evict_locked），这两种都不在 free_slots 里。
+        for (int32_t s = 0; s < n_slots; ++s) {
+            if (in_lru[(size_t) s] && key_of[(size_t) s] < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // fork: 诊断用：这个 LRU 里有多少空 slot（= free_slots 的大小之和）。它与 find_free 能不能取到 slot
+    // 必然一致，因为两者读的是同一个栈。
+    int32_t n_free() const {
+        int32_t n = 0;
+        for (const auto & st : free_slots) {
+            n += (int32_t) st.size();
+        }
+        return n;
+    }
+
+    // fork: 诊断用：某个 partition 的空闲栈大小。plan() / fetch 只查自己那一层的 partition，所以「全部
+    // partition 的空闲数」和「这一层能不能拿到 slot」不是一回事 —— 两个数都报出来才不会互相矛盾。
+    int32_t n_free_part(int32_t part) const {
+        return part >= 0 && part < (int32_t) free_slots.size() ? (int32_t) free_slots[(size_t) part].size() : -1;
+    }
+
+    // fork: skip = 本轮被 GPU 侧 pool 保留的 slot（f_reserved[row]）。它们仍然空着、仍在空闲栈里，但这一轮
+    // 归 pool 所有，host-side 的 plan() 不能抢 —— 不传的话 plan() 会把 pool 正在用的 slot 分配出去。
+    bool plan(int32_t il, int32_t part, const int32_t * ids, size_t n_ids, std::vector<fill> & fills, size_t & n_hit,
+              const std::vector<uint8_t> * skip = nullptr) {
         fills.clear();
         n_hit = 0;
 
@@ -887,14 +952,20 @@ struct moe_cache_lru {
             // 后台的事：submit_round 把最冷的 slot 写回下去，reap 在 event 完成后转正并把 slot 放回链表。
             // 所以 free pool 只包含「写回已完成」的 slot，取它零等待、不碰 LRU。
             // 取不到（free pool 空了）就返回 false：调用方负责阻塞等后台写回（异常路径）+ 打诊断。
-            const int32_t s = find_free(part);
+            const int32_t s = find_free(part, skip);
             if (s < 0) {
                 return false;
             }
-            key_of[s] = il*n_expert + e;
+            occupy(s, il*n_expert + e);
             slots[e] = s - pb;
-            touch(s);
             fills.push_back({ e, s - pb });
+        }
+        // fork: 不变量校验（LLAMA_MOE_LRU_CHECK=1，默认关闭）：空 slot 只在 free_slots、有专家的 slot 只在
+        // cold，两者不重复且与 key_of 一致。它保证「free L1 slots 的诊断数字」与「find_free 能不能取到 slot」
+        // 必然一致 —— 旧的侵入式链表就是在这里出的事（unlink 之后忘 relink，slot 永久消失而 key_of 仍是 -1）。
+        static const bool lru_check = getenv("LLAMA_MOE_LRU_CHECK") != nullptr;
+        if (lru_check && !check_invariant()) {
+            GGML_ABORT("moe_cache_lru: the free_slots / cold invariant is broken after plan() on layer %d", il);
         }
         return true;
     }
@@ -1027,8 +1098,7 @@ struct llama_moe_cache::wb_state {
     int32_t n_expert = 0;
     int32_t stride = 0;
 
-    int32_t r1 = 64;    // 一轮写回量的上限
-    int32_t r2 = 256;   // L2 预留空位的目标个数；实际拿到多少以 l2_owner.size() 为准（锁页预算不够就少给）
+    int32_t r1 = 64;    // L1 free slot 的目标水位：低于它就把最冷的降级下去
     size_t  slot_bytes = 0; // 单个专家的字节数（各层量化类型不同，取最大）
 
     // fork: 排他式：host_ptr / host_arena 是外层的权威表。L2 / L3 预留空位里的副本是这些专家在 host 的
@@ -1054,31 +1124,35 @@ struct llama_moe_cache::wb_state {
     uint64_t n_flush_l4 = 0;    // 其中直接丢到 L4 的专家数（L2 / L3 都满了）
     std::vector<int32_t> deferred; // 预取换入 L1 的专家：落脚点已作废，预留空位等下一轮开头再还
 
-    // ---- L2 预留空位（永远锁页：cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝）----
-    // L2 的定义就是锁页。拿不到锁页预算时 L2 的容量相应减少（l2_owner 为空 = 0 个预留空位），
-    // 绝不退化成 pageable —— 一块 pageable 的内存叫它 L2，它就是 L3 了。
-    ggml_backend_buffer_ptr l2_buf;
-    uint8_t * l2_base = nullptr;
-    std::vector<int32_t> l2_owner; // [n_l2] il*n_expert+e，-1 = 空，-2 = worker 正在读它（在途）
-    std::vector<int32_t> l2_free;  // 空闲 slot 栈
-    // fork: 进入 L2 的先后（force_l3 选最早的 = 最冷的）。排他式下一个专家在 L1 之外只有一份落脚点，
-    // 它要变热只有一个办法 —— 被换入 L1，然后就离开 host 了；所以 host 各级里的专家全是「没被换入的」，
-    // 谁最冷就等于谁在这儿待得最久 = 最早进入本级的那批，FIFO 就是 LRU，不需要热度统计。
-    std::vector<int32_t> l2_order;
-    size_t l2_head = 0;
+    // ---- host 侧只有 host arena 的 slot：锁页的与 pageable 的，没有中间池 ----
+    // 写回是 DMA，目标必须锁页（cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝），所以写回只能落锁页 slot。
+    // 锁页空位不够时把最冷的锁页专家 memcpy 到 pageable slot（182 us），而不是丢 L4（下次换入要读文件
+    // 1-3 ms）；pageable 也满了才丢 L4。
+    // L1 的最冷专家直接 DMA 到 host arena 的锁页 slot，L2 的最冷专家直接 memcpy 到 pageable slot ——
+    // 一次降级只搬一次，没有「先落中转块再挪进去」。「在途」只有一个含义：那个 L1 slot 的 DMA 还没读完，
+    // 暂不可复用。
+    std::vector<uint64_t> * slot_seq   = nullptr; // 外层的表，[il*slot_cap + s] 进入 host 的序号
+    uint64_t *             slot_clock = nullptr; // 外层的序号计数器
+    std::vector<uint8_t> *  slot_busy  = nullptr; // 外层的表，[il*slot_cap + s] 1 = in-flight
 
-    // ---- L3（pageable malloc，按需增长：不预留，用多少分配多少；超预算就把最早进入的 free 掉丢 L4）----
-    // 每个 slot 一块独立的 buffer（slot_bytes），不再是一次性预分配的连续块 —— 按需增长没法预先知道要多少。
-    std::vector<ggml_backend_buffer_ptr> l3_bufs; // [slot] 该 slot 的 pageable buffer，nullptr = 空槽（已 free）
-    std::vector<uint8_t *> l3_ptr;                // [slot] 该 slot 的起始地址
-    std::vector<int32_t> l3_owner;                // [slot] il*n_expert+e，-1 = 空
-    std::vector<int32_t> l3_order;                // 进入 L3 的先后（丢 L4 时丢最早的 = 最冷的）
-    std::vector<uint8_t> l3_busy;                 // [slot] worker 正在往这个 slot 里 memcpy（排他式下不能被丢到 L4）
-    size_t   l3_head   = 0;
-    size_t   l3_bytes  = 0;      // 当前实际占用的 pageable 字节（按需增长后这才是真实占用）
-    size_t   l3_budget = 0;      // 字节预算，0 = L3 禁用
-    uint64_t l3_peak_bytes = 0;  // 实际占用峰值（log_stats 报告用）
-    uint64_t l3_alloc_fail  = 0; // 分配失败次数（fail loud）
+    // ---- host 锁页 -> pageable 的后台 memcpy ----
+    // CPU memcpy（182 us/专家）没有 DMA 的异步性，放在前向路径上每 forward 就是几毫秒（实测 decode 从 112 掉到
+    // 33 t/s）。主线程只做「选源 + 取目标 + 标 in-flight + 投递」，memcpy 在这个线程里跑，转正由主线程收。
+    struct demote_job {
+        int32_t key;
+        int32_t il;
+        int32_t s_old; // 锁页 slot（源）
+        int32_t s_new; // pageable slot（目标）
+    };
+    std::mutex              demote_mtx;
+    std::condition_variable demote_cv;
+    std::vector<demote_job> demote_jobs;
+    std::vector<demote_job> demote_done;
+    std::thread             demote_th;
+    bool                    demote_stop = false;
+    // fork: 在途降级被打断的 key（它被换入 L1 了）：源和目标都作废，等 memcpy 结束再释放。
+    // 只在主线程访问，不需要锁。
+    std::vector<int32_t>    demote_abort;
 
     // ---- 写回 stream（同一 device 的第二个 backend 实例，独立 stream，不和计算抢）----
     ggml_backend_t       wb_backend = nullptr;
@@ -1090,22 +1164,15 @@ struct llama_moe_cache::wb_state {
         int32_t il;
         int32_t e;
         int32_t s;       // L1 slot（group 内）
-        int32_t l2;      // L2 预留空位
-        int32_t hslot;   // fork: 写回目标是 host arena slot（>= 0）还是 L2 预留空位（-1）
-        bool    aborted; // 本轮被 L1 命中 -> L2 的暂存作废
+        int32_t hslot;   // 写回的目标：host arena 的锁页 slot
+        bool    aborted; // 本轮被 L1 命中 -> host 那份作废，L1 slot 继续归它
     };
     std::vector<pend> pending;
     bool pend_active = false;
 
-    // fork: 作废的 host 暂存。abort 之后 L1 slot 立即可以给别的专家用 —— DMA 读的是这个 slot 的源，H2D 覆盖它之后
-    // DMA 读到的是新专家的数据、写进这份暂存，而暂存本来就要作废，读到什么都无害。但暂存本身还在被 DMA 写，
-    // 提前释放给别人会污染，所以进这个队列，等 event 完成再还回空闲栈。
-    struct quar {
-        int32_t key;
-        int32_t hslot; // >= 0 = host arena slot，-1 = L2 预留空位
-        int32_t l2;
-    };
-    std::vector<quar> quarantine;
+    // fork: 作废的 host 暂存（key）。它还在被 DMA 写，提前释放给别人会污染，等 event 完成再还回空闲栈。
+    // L1 slot 那边不需要等：abort 之后源继续归那个专家（它本轮被需要），DMA 读到的写进这份作废的暂存，无害。
+    std::vector<int32_t> quarantine;
 
     // fork: 非阻塞查 event：true = 记录在它之前的工作已完成。拿不到 ggml 层的 query 接口时保守地返回 false
     // （当作未完成），调用方走阻塞路径 —— 宁可多等一次，也不要在 DMA 还在飞的时候复用它的目标。
@@ -1123,19 +1190,16 @@ struct llama_moe_cache::wb_state {
         return fn != nullptr && fn(dev, wb_event);
     }
 
-    // ---- L2 -> L3 的 worker（182 us/专家的 memcpy 不能挡住 decode）----
-    struct l3_job {
-        int32_t l2;
-        int32_t l3;
-        uint8_t * dst; // fork: 目标地址在提交时取好 —— worker 线程不碰 l3_ptr（主线程 push_back 会触发 realloc）
-    };
+    // ---- 后台降级线程：维持 L1 的 free slot 水位，前向路径不碰降级决策 ----
     std::mutex              mtx;
     std::condition_variable cv_work;
-    std::condition_variable cv_done;
-    std::vector<l3_job>     jobs; // 待做
-    std::vector<l3_job>     done; // 已完成，等主线程 apply
     std::thread             th;
     bool                    stop = false;
+    bool                    wake = false;
+
+    // fork: submit_round 的候选缓冲：一次扫描收集所有参与 LRU 的 slot，按 last_used 排序后依次提交最冷的。
+    // 放在成员里复用内存 —— submit_round 每 forward 都调，不能每次分配 6167 x 16 字节。
+    std::vector<std::pair<uint64_t, int32_t>> cand_buf;
 
     // ---- 统计 ----
     uint64_t n_round    = 0;
@@ -1162,72 +1226,24 @@ struct llama_moe_cache::wb_state {
     int64_t  log_every  = 0; // LLAMA_MOE_WB_LOG=N：每 N 轮打印一次统计（诊断用，默认关闭）
 
 
-    // fork: L2 预留空位的分配延迟到第一次真正写回时再做，用 cudaMallocHost（llama_moe_pinned_host_buffer_type）。
-    // 两条都是实测定的：
-    //   * 延迟：moe cache 构造时就锁 498 MiB 会抢光驱动锁页配额，prefill 的 staging ring 随后
-    //     cudaMallocHost 193 MiB 直接 OOM（CUDA_Host 的 alloc_buffer 失败是 GGML_ABORT，进程崩）。
-    //     staging 在 moe cache 之后才分配，推迟到第一次写回时它已经就位。
-    //   * cudaMallocHost 而不是 malloc + cudaHostRegister：register 一块 malloc 内存之后，
-    //     cudaMemcpyAsync D2H 到它报 "invalid argument"（实测），cudaMallocHost 的内存没有这个问题。
-    // fork: 接管 model load 阶段从锁页预算里划出来的 L2 预留（见 llama_moe_expert_l2_reserve_*）。
-    // 接管之后 L2 的预留空位就是这块锁页 buffer；没接管到就是 0 个预留空位（不退化成 pageable）。
-    // 预留的 slot 数以 buffer 的实际大小为准（它决定 l2_base + slot*slot_bytes 的上界），不用 r2。
-    bool l2_adopt(ggml_backend_buffer_t buf, int32_t n_slots) {
-        if (buf == nullptr || n_slots <= 0) {
-            return false;
-        }
-        l2_buf.reset(buf);
-        l2_base = (uint8_t *) ggml_backend_buffer_get_base(buf);
-        r2      = n_slots;
-        l2_owner.assign((size_t) n_slots, -1);
-        l2_free.reserve((size_t) n_slots);
-        for (int32_t i = n_slots - 1; i >= 0; --i) {
-            l2_free.push_back(i);
-        }
-        return l2_base != nullptr;
-    }
-
-    // fork: L3 按需增长：需要一个新 slot 时才分配它那一块（slot_bytes），用多少分配多少，不预留。
-    // 优先复用已经 free 掉的空槽索引，避免 l3_owner / l3_ptr 无限增长。返回 slot 索引，-1 = 分配失败（fail loud）。
-    int32_t l3_new_slot() {
-        int32_t s = -1;
-        for (int32_t i = 0; i < (int32_t) l3_owner.size(); ++i) {
-            if (l3_owner[(size_t) i] < 0 && !l3_busy[(size_t) i]) {
-                s = i;
-                break;
-            }
-        }
-        if (s < 0) {
-            s = (int32_t) l3_owner.size();
-            l3_owner.push_back(-1);
-            l3_busy.push_back(0);
-            l3_bufs.emplace_back();
-            l3_ptr.push_back(nullptr);
-        }
-        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_private_type(), slot_bytes);
-        if (buf == nullptr) {
-            l3_alloc_fail++;
-            LLAMA_LOG_WARN("moe write-back: L3 could not allocate one slot (%.2f MiB): the demotion chain stops here\n",
-                           slot_bytes/1048576.0);
-            return -1;
-        }
-        l3_bufs[(size_t) s].reset(buf);
-        l3_ptr[(size_t) s] = (uint8_t *) ggml_backend_buffer_get_base(buf);
-        l3_bytes += slot_bytes;
-        l3_peak_bytes = std::max<uint64_t>(l3_peak_bytes, l3_bytes);
-        return s;
-    }
-
     ~wb_state() {
+        {
+            std::lock_guard<std::mutex> lk(demote_mtx);
+            demote_stop = true;
+        }
+        demote_cv.notify_all();
+        if (demote_th.joinable()) {
+            demote_th.join();
+        }
         {
             std::lock_guard<std::mutex> lk(mtx);
             stop = true;
+            wake = true;
         }
         cv_work.notify_all();
         if (th.joinable()) {
             th.join();
         }
-        l2_base = nullptr;
         if (wb_event) {
             ggml_backend_event_free(wb_event);
         }
@@ -1237,76 +1253,147 @@ struct llama_moe_cache::wb_state {
         }
     }
 
-    int32_t l2_alloc() {
-        if (l2_free.empty()) {
+    // fork: 该层第 w 个专家张量的字节数（w_off 与 submit 的拼装顺序一致，等于 experts[w]->nb[2]）。
+    size_t tensor_size(int32_t il, int32_t w) const {
+        const size_t  base = (size_t) il*(size_t) stride + (size_t) w;
+        const int32_t nw   = n_w.empty() ? 0 : n_w[(size_t) il];
+        if (w + 1 < nw) {
+            return w_off[base + 1] - w_off[base];
+        }
+        return slot_bytes - w_off[base];
+    }
+
+    // fork: 直接取该层一个 pageable slot。给「把锁页专家降级到 pageable」用 —— 那个 key 已经占着一个锁页 slot，
+    // 走 slot_alloc 会被 key_slot 的占用检查挡回来。
+    int32_t page_slot_take(int32_t il) {
+        if (slot_free_page == nullptr || il < 0 || il >= (int32_t) slot_free_page->size()) {
             return -1;
         }
-        const int32_t s = l2_free.back();
-        l2_free.pop_back();
+        auto & fr = (*slot_free_page)[(size_t) il];
+        if (fr.empty()) {
+            return -1;
+        }
+        const int32_t s = fr.back();
+        fr.pop_back();
         return s;
     }
 
-
-    void l2_release(int32_t s) {
-        if (s < 0 || s >= (int32_t) l2_owner.size()) {
-            return;
+    // fork: 后台线程：做 host 锁页 -> pageable 的 memcpy。源和目标都已经标了 in-flight，这里只碰数据。
+    void demote_loop() {
+        for (;;) {
+            demote_job job;
+            {
+                std::unique_lock<std::mutex> lk(demote_mtx);
+                demote_cv.wait(lk, [&] { return demote_stop || !demote_jobs.empty(); });
+                if (demote_stop) {
+                    return;
+                }
+                job = demote_jobs.back();
+                demote_jobs.pop_back();
+            }
+            const int32_t nw = n_w.empty() ? 0 : n_w[(size_t) job.il];
+            for (int32_t w = 0; w < nw && w < stride; ++w) {
+                memcpy((uint8_t *) (uintptr_t) slot_ptr_of(job.key, job.s_new, w),
+                       slot_ptr_of(job.key, job.s_old, w), tensor_size(job.il, w));
+            }
+            {
+                std::lock_guard<std::mutex> lk(demote_mtx);
+                demote_done.push_back(job);
+            }
         }
-        l2_owner[(size_t) s] = -1;
-        l2_free.push_back(s);
-        l2_order_erase(s);
     }
 
-    // fork: L2 的进入顺序队列。转正（副本归 key 所有）时入队，释放时摘掉 —— 摘掉是必须的：同一个 slot 会被复用，
-    // 留在队列里的旧项会让 force_l3 把「刚转正的」当成「最早进入的」选走。
-    void l2_order_push(int32_t s) {
-        if (s >= 0) {
-            l2_order.push_back(s);
-        }
-    }
-
-    void l2_order_erase(int32_t s) {
-        for (size_t i = l2_head; i < l2_order.size(); ++i) {
-            if (l2_order[i] == s) {
-                l2_order.erase(l2_order.begin() + (long) i);
+    // fork: 收已完成的降级：源 slot 释放回锁页空闲栈（写回可以用它了），目标的落脚点转正。
+    void poll_demote() {
+        std::vector<demote_job> d;
+        {
+            std::lock_guard<std::mutex> lk(demote_mtx);
+            if (demote_done.empty()) {
                 return;
             }
+            d.swap(demote_done);
+        }
+        for (const demote_job & j : d) {
+            const size_t j_old = (size_t) j.il*(size_t) slot_cap + (size_t) j.s_old;
+            const size_t j_new = (size_t) j.il*(size_t) slot_cap + (size_t) j.s_new;
+            if (slot_busy != nullptr) {
+                (*slot_busy)[j_old] = 0;
+                (*slot_busy)[j_new] = 0;
+            }
+            if (std::find(demote_abort.begin(), demote_abort.end(), j.key) != demote_abort.end()) {
+                // fork: 打断：这个 key 在降级途中被换入 L1 了。源和目标都作废（slot_release 已经清了源的 owner），
+                // memcpy 已结束，现在可以还回空闲栈。
+                (*slot_owner)[j_old] = -1;
+                (*slot_seq)[j_old]   = 0;
+                (*slot_owner)[j_new] = -1;
+                (*slot_seq)[j_new]   = 0;
+                (*slot_free_pin)[(size_t) j.il].push_back(j.s_old);
+                (*slot_free_page)[(size_t) j.il].push_back(j.s_new);
+                n_abort++;
+                continue;
+            }
+            (*slot_owner)[j_old]      = -1;
+            (*slot_seq)[j_old]        = 0;
+            (*slot_owner)[j_new]      = j.key;
+            if (slot_seq != nullptr && slot_clock != nullptr) {
+                (*slot_seq)[j_new] = ++(*slot_clock);
+            }
+            (*key_slot)[(size_t) j.key] = j.s_new;
+            set_home_slot(j.key, j.s_new);
+            (*slot_free_pin)[(size_t) j.il].push_back(j.s_old);
+            swap_bytes += slot_bytes;
+            n_l3++;
         }
     }
 
-    // fork: 最早进入 L2 的已转正副本（l2_owner >= 0；-1 = 空，-2 = worker 正在读它，都不能动）。没有则 -1。
-    int32_t l2_oldest() {
-        while (l2_head < l2_order.size()) {
-            const int32_t c = l2_order[l2_head++];
-            if (c >= 0 && c < (int32_t) l2_owner.size() && l2_owner[(size_t) c] >= 0) {
-                return c;
+    // fork: host 侧的降级：把该层最冷的锁页专家 memcpy 到 pageable slot（182 us），腾出一个锁页空位给写回用。
+    // pageable 没有空位时丢 L4（GGUF 有全集，下次换入读文件 1-3 ms）。返回腾出来的锁页 slot，-1 = 腾不出来。
+    int32_t demote_pinned(int32_t il) {
+        if (slot_seq == nullptr || slot_owner == nullptr || slot_pin == nullptr || key_slot == nullptr ||
+                slot_free_pin == nullptr || slot_clock == nullptr || il < 0) {
+            return -1;
+        }
+        int32_t  s_old  = -1;
+        uint64_t best_t = 0;
+        for (int32_t s = 0; s < slot_cap; ++s) {
+            const size_t j = (size_t) il*(size_t) slot_cap + (size_t) s;
+            if (j >= slot_owner->size() || (*slot_owner)[j] < 0 || (*slot_pin)[j] == 0 ||
+                    (slot_busy != nullptr && (*slot_busy)[j])) {
+                continue;
+            }
+            const uint64_t t = (*slot_seq)[j];
+            if (s_old < 0 || t < best_t) {
+                s_old  = s;
+                best_t = t;
             }
         }
-        if (l2_head > 4096) {
-            l2_order.erase(l2_order.begin(), l2_order.begin() + (long) l2_head);
-            l2_head = 0;
+        if (s_old < 0) {
+            return -1;
         }
-        // 队列用完（或全是在途）之后退回线性扫描：这一条只在队列与 owner 不一致时兜底，稳态下走不到。
-        for (int32_t i = 0; i < (int32_t) l2_owner.size(); ++i) {
-            if (l2_owner[(size_t) i] >= 0) {
-                return i;
-            }
+        const size_t  j_old = (size_t) il*(size_t) slot_cap + (size_t) s_old;
+        const int32_t key   = (*slot_owner)[j_old];
+        const int32_t s_new = page_slot_take(il);
+        if (s_new < 0) {
+            // pageable 也满了：丢 L4（GGUF 有全集，下次换入读文件）
+            clear_home(key);
+            (*slot_owner)[j_old]      = -1;
+            (*slot_seq)[j_old]        = 0;
+            (*key_slot)[(size_t) key] = -1;
+            (*slot_free_pin)[(size_t) il].push_back(s_old);
+            n_l4++;
+            return 0;
         }
-        return -1;
-    }
-
-    // fork: 排他式：把专家 key 的 host 落脚点设成 base（一个 L2 / L3 预留空位的起始地址）。
-    // 预留空位里的布局与 submit 的拼装一致：按该层专家张量的顺序首尾相接。
-    void set_home(int32_t key, const uint8_t * base, bool pinned) {
-        if (!exclusive || host_ptr == nullptr || host_arena == nullptr || key < 0) {
-            return;
+        // fork: 源和目标都标 in-flight，memcpy 投递给后台线程。源 slot 现在还不能用 —— 它要等 memcpy 完成、
+        // poll_demote() 转正之后才回到锁页空闲栈。
+        const size_t j_new = (size_t) il*(size_t) slot_cap + (size_t) s_new;
+        (*slot_busy)[j_old] = 1;
+        (*slot_busy)[j_new] = 1;
+        {
+            std::lock_guard<std::mutex> lk(demote_mtx);
+            demote_jobs.push_back({ key, il, s_old, s_new });
         }
-        const int32_t il = key / n_expert;
-        const int32_t nw = n_w.empty() ? 0 : n_w[(size_t) il];
-        for (int32_t w = 0; w < nw && w < stride; ++w) {
-            const size_t k = (size_t) key*(size_t) stride + (size_t) w;
-            (*host_ptr)[k]   = base + w_off[(size_t) il*(size_t) stride + (size_t) w];
-            (*host_arena)[k] = pinned ? 1 : 0;
-        }
+        demote_cv.notify_one();
+        return 0;
     }
 
     // fork: 排他式：专家进了 L1（auto_resident），host 的副本作废 —— 一个专家只有一份。
@@ -1335,18 +1422,6 @@ struct llama_moe_cache::wb_state {
     // 反过来，一个 slot 被写回 DMA 当目标期间归 key 所有（slot_alloc 立刻写 slot_owner / key_slot），
     // 转正 / 作废都在 ggml_backend_event_synchronize(wb_event) 之后，DMA 不会踩到别人的数据。
     void release_slot(int32_t key) {
-        for (int32_t i = 0; i < (int32_t) l2_owner.size(); ++i) {
-            if (l2_owner[(size_t) i] == key) {
-                l2_release(i);
-                break;
-            }
-        }
-        for (int32_t i = 0; i < (int32_t) l3_owner.size(); ++i) {
-            if (l3_owner[(size_t) i] == key) {
-                l3_release(i);
-                break;
-            }
-        }
         slot_release(key);
     }
 
@@ -1364,6 +1439,13 @@ struct llama_moe_cache::wb_state {
         const size_t j = (size_t) il*(size_t) slot_cap + (size_t) s;
         (*key_slot)[(size_t) key]   = -1;
         (*slot_owner)[j]            = -1;
+        if (slot_busy != nullptr && (*slot_busy)[j]) {
+            // fork: 这个 slot 正在被后台 memcpy 读（它是某次 host 锁页 -> pageable 降级的源）。key 已经离开
+            // host（被换入 L1），这次降级打断：目标那份可能只写了一半、源也用不上了 —— 两个都等 memcpy 结束
+            // 再释放（poll_demote 负责）。现在就放进空闲栈会被下一次写回 DMA 覆盖。
+            demote_abort.push_back(key);
+            return;
+        }
         if (slot_pin != nullptr && (*slot_pin)[j] && slot_free_pin != nullptr) {
             (*slot_free_pin)[(size_t) il].push_back(s);
         } else if (slot_free_page != nullptr) {
@@ -1444,181 +1526,8 @@ struct llama_moe_cache::wb_state {
         deferred.push_back(key);
     }
 
-    // fork: 释放一个 L3 slot：free 掉它那一块，字节计数归零。排他式下这个专家已经不在 L3 了（换入 L1 或被挤到
-    // L4），L3 里不该留着它的内存 —— 这是「用多少分配多少」的另一半。
-    // 在途（l3_busy：worker 正在往这块里 memcpy）的 slot 不能现在 free，那是 use-after-free：buffer 留给
-    // poll_l3() 在 job 完成时释放（那时 memcpy 已经结束）。
-    void l3_release(int32_t s) {
-        if (s < 0 || s >= (int32_t) l3_owner.size()) {
-            return;
-        }
-        l3_owner[(size_t) s] = -1;
-        l3_ptr[(size_t) s]   = nullptr;
-        if (!l3_busy[(size_t) s]) {
-            l3_free_buffer(s);
-        }
-        // 从 FIFO 里摘掉：不然 l3_alloc 丢 L4 时会再次拿到这个 slot（那时它可能已经分给了别人）
-        for (size_t i = l3_head; i < l3_order.size(); ++i) {
-            if (l3_order[i] == s) {
-                l3_order.erase(l3_order.begin() + (long) i);
-                break;
-            }
-        }
-    }
-
-    // fork: free 掉一个 slot 的 buffer 并把字节计数归零（buffer 已经为空时是 no-op）。
-    void l3_free_buffer(int32_t s) {
-        if (s < 0 || s >= (int32_t) l3_bufs.size() || !l3_bufs[(size_t) s]) {
-            return;
-        }
-        l3_bufs[(size_t) s].reset();
-        l3_bytes -= std::min(l3_bytes, slot_bytes);
-    }
-
-    // fork: L3 还能不能再收一个专家（不丢任何人的前提下）。整体写回时用它决定「还写不写得动」。
-    bool l3_has_room() {
-        return l3_budget >= slot_bytes && l3_bytes + slot_bytes <= l3_budget;
-    }
-
-    // fork: L3 的一个空位。预算用完了就丢最早进入 L3 的那个专家到 L4 —— GGUF 一定有它，free + 字节计数归零，
-    // 下次从文件 read_at_unbuffered 读。返回 slot 索引，-1 = 拿不到（L3 禁用 / 全部在途 / 分配失败），调用方
-    // 按 fail loud 计数。
-    int32_t l3_alloc(int32_t key) {
-        // L3 禁用（--moe-pageable-ram-mib 0）或预算装不下一个 slot：L2 满了直接把最冷的丢 L4，不经过 L3。
-        if (l3_budget < slot_bytes) {
-            n_cold_fail++;
-            if (l3_budget == 0) {
-                LLAMA_LOG_WARN("moe write-back: L3 is disabled (--moe-pageable-ram-mib 0): the demotion chain drops "
-                               "straight to L4 (the GGUF file has every expert)\n");
-            } else {
-                LLAMA_LOG_WARN("moe write-back: the L3 budget (%.2f MiB) is smaller than one slot (%.2f MiB): the "
-                               "demotion chain drops straight to L4\n", l3_budget/1048576.0, slot_bytes/1048576.0);
-            }
-            return -1;
-        }
-        // 超预算：丢最早进入 L3 的那个专家到 L4（FIFO 就是 LRU，见 l2_order 的说明）。排他式下在途（worker 正在
-        // memcpy 进去，l3_busy）的 slot 不能丢：那个专家的 host 落脚点还是它的 L2 空位，丢它会把别人的数据
-        // 当成它的 —— 在途的挪到 FIFO 尾巴。
-        while (l3_bytes + slot_bytes > l3_budget) {
-            int32_t v = -1;
-            for (size_t guard = 0; guard < l3_order.size() && v < 0; ++guard) {
-                if (l3_head >= l3_order.size()) {
-                    break;
-                }
-                const int32_t c = l3_order[l3_head++];
-                if (l3_busy[(size_t) c]) {
-                    l3_order.push_back(c);
-                    continue;
-                }
-                v = c;
-            }
-            if (v < 0) {
-                // fail loud：L3 满了又找不到可丢的专家（全部在途），降级链断在这里 —— 发生的那一刻就打诊断，
-                // 不只是计数器 +1。
-                n_cold_fail++;
-                LLAMA_LOG_WARN("moe write-back: the demotion chain is stuck: L3 holds %.2f MiB in %zu slot(s) and every "
-                               "expert in it is in flight -- raise --moe-pageable-ram-mib\n",
-                               l3_bytes/1048576.0, l3_owner.size());
-                return -1;
-            }
-            const int32_t old = l3_owner[(size_t) v];
-            if (old >= 0) {
-                clear_home(old); // 排他式：它现在只在 L4（GGUF 文件）里
-            }
-            l3_release(v);      // free + 字节计数归零
-            n_l4++;
-            if (l3_head > 4096) {
-                l3_order.erase(l3_order.begin(), l3_order.begin() + (long) l3_head);
-                l3_head = 0;
-            }
-        }
-        const int32_t s = l3_new_slot();
-        if (s < 0) {
-            n_cold_fail++;
-            return -1;
-        }
-        l3_owner[(size_t) s] = key;
-        l3_order.push_back(s);
-        if (!th.joinable()) {
-            th = std::thread(&wb_state::worker_loop, this);
-        }
-        return s;
-    }
-
-    void worker_loop() {
-        for (;;) {
-            l3_job job;
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                cv_work.wait(lk, [&] { return stop || !jobs.empty(); });
-                if (stop) {
-                    return;
-                }
-                job = jobs.back();
-                jobs.pop_back();
-            }
-            memcpy(job.dst, l2_base + (size_t) job.l2*slot_bytes, slot_bytes);
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                done.push_back(job);
-            }
-            cv_done.notify_all();
-        }
-    }
-
-    // 把已完成的 L2 -> L3 拷贝 apply：L2 的那个预留空位回到空闲池。
-    void poll_l3() {
-        std::vector<l3_job> d;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            if (done.empty()) {
-                return;
-            }
-            d.swap(done);
-        }
-        for (const l3_job & j : d) {
-            l3_busy[(size_t) j.l3] = 0;
-            const int32_t key = l3_owner[(size_t) j.l3];
-            if (key >= 0) {
-                if (exclusive) {
-                    // 排他式：拷贝完成，这个专家的 host 落脚点从 L2 空位换成 L3 空位（L3 是 pageable）
-                    set_home(key, j.dst, false);
-                }
-            } else {
-                // 这个 slot 在 worker 拷贝期间被 release 了（专家被换入 L1）：memcpy 已经结束，现在才能 free
-                l3_free_buffer(j.l3);
-            }
-            l2_release(j.l2);
-            n_l3++;
-        }
-    }
-
-    // 同步推一个 L2 预留空位到 L3（flush_all 拿不到空位时用）。返回腾出来的 L2 slot，-1 = 推不动。
-    int32_t force_l3(int32_t key) {
-        // 找最早进入 L2 的已转正副本（owner >= 0；-2 = worker 正在读它，不能动），把它挪到 L3
-        const int32_t l2 = l2_oldest();
-        if (l2 < 0) {
-            return -1;
-        }
-        const int32_t old_key = l2_owner[(size_t) l2];
-        const int32_t l3 = l3_alloc(old_key);
-        if (l3 < 0) {
-            return -1;
-        }
-        memcpy(l3_ptr[(size_t) l3], l2_base + (size_t) l2*slot_bytes, slot_bytes);
-        if (exclusive && old_key >= 0) {
-            // 排他式：同步拷贝，这个专家的 host 落脚点从 L2 空位换成 L3 空位
-            set_home(old_key, l3_ptr[(size_t) l3], false);
-        }
-        n_l3++;
-        // 只清 owner，不放回空闲栈：调用方（flush_all）立刻就要占用这个 slot 做 DMA 的目标。
-        // 放回空闲栈的话，下一次 l2_alloc() 会取到它并把它刚写好的副本覆盖掉（实测就是这样）。
-        l2_owner[(size_t) l2] = -1;
-        return l2;
-    }
-
     // 一轮的入口（定义在 impl 之后：要用 impl 的 bank / LRU）
-    void submit(impl * im, int32_t ig, int32_t il, int32_t e, int32_t s, int32_t l2, int32_t hslot);
+    void submit(impl * im, int32_t ig, int32_t il, int32_t e, int32_t s, int32_t hslot);
     void begin_round(impl * im);
     // fork: 收尾 pending 的写回。blocking = false 时只处理不需要等 event 的部分（abort 的 L1 slot 立即回链表），
     // commit 的转正与 quarantine 的释放等 event：非阻塞查一次，没完成就原样留着。blocking = true 是异常路径
@@ -1626,9 +1535,9 @@ struct llama_moe_cache::wb_state {
     void reap(impl * im, bool blocking);
     // fork: 异常路径：L1 free pool 空了（异步队列堆满），阻塞等后台写回完成。发生的那一刻就打诊断，不只是
     // 计数器 +1 —— 正常情况下 free pool 的水位由 submit_round 维持在 R1，不可能空。
-    void block_and_reap(impl * im, int32_t need);
+    void block_and_reap(impl * im, int32_t need, int32_t part = -1);
     void note_used(impl * im, int32_t il, const int32_t * ids, size_t n_ids);
-    void submit_round(impl * im, int32_t force_n = -1);
+    void submit_round(impl * im, int32_t force_n = -1, int32_t force_part = -1);
     // fork: 排他式：auto_resident 即将消失（resize 重建 / 显式 release_auto_resident）之前，把 L1 的全部专家写回 L2 / L3
     void flush_all(impl * im);
     void log_stats() const;
@@ -2353,12 +2262,6 @@ struct llama_moe_cache::impl {
     void    * f_addr_dev    = nullptr; // 整张表的 device 基址（fetch_slots 按层加偏移）
     int32_t   f_addr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
 
-    // fork: L2 预留空位的 device 基址（cudaMallocHost 分配，拿得到 device address）。排他式下专家写回之后
-    //   host 的落脚点就是 L2 的一个预留空位，GPU 侧零拷贝读的就是它 —— dev_of 必须认得这块内存。
-    const uint8_t * l2_host  = nullptr;
-    size_t          l2_bytes = 0;
-    uintptr_t       l2_dev   = 0;
-
     // fork: 每个 pinned range 的 device 基址（init_fetch 填），dev_of 用它把 host 指针换成 device address
     std::vector<uintptr_t> dev_base;
     uintptr_t dev_of(const void * p) const {
@@ -2370,11 +2273,6 @@ struct llama_moe_cache::impl {
             if ((uintptr_t) p >= a && (uintptr_t) p < a + pinned[i].size && dev_base[i] != 0) {
                 return dev_base[i] + ((uintptr_t) p - a);
             }
-        }
-        // fork: L2 预留空位（排他式写回的落点），见 l2_host 的说明
-        if (l2_host != nullptr && l2_dev != 0 && (uintptr_t) p >= (uintptr_t) l2_host &&
-                (uintptr_t) p < (uintptr_t) l2_host + l2_bytes) {
-            return l2_dev + ((uintptr_t) p - (uintptr_t) l2_host);
         }
         return 0;
     }
@@ -2900,19 +2798,6 @@ struct llama_moe_cache::impl {
         if (!f_addr_host) {
             return;
         }
-        // fork: L2 预留空位可能一个都没有（没拿到锁页预算），每轮重新取一次
-        if (wb != nullptr && wb->l2_base != nullptr) {
-            l2_host  = wb->l2_base;
-            l2_bytes = (size_t) wb->l2_owner.size()*wb->slot_bytes;
-            if (l2_dev == 0) {
-                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
-                typedef void * (*dev_ptr_t)(void *);
-                auto dev_ptr = (dev_ptr_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_buffer_device_ptr");
-                if (dev_ptr) {
-                    l2_dev = (uintptr_t) dev_ptr(wb->l2_base);
-                }
-            }
-        }
         for (size_t il = 0; il < layers.size(); ++il) {
             if (layers[il].ig < 0) {
                 continue;
@@ -2949,12 +2834,16 @@ struct llama_moe_cache::impl {
                 group & g = groups[a.ig];
                 adm_lock[a.row][a.s] = 0;
                 if (g.lru.slot_map[a.il][a.e] >= 0 || g.lru.key_of[a.s] >= 0) {
-                    f_admit_dup++; // cached meanwhile (copied by the GPU), the slot stays free
+                    // 期间被别的路径用了。key_of < 0 说明它还空着（admission 没成功占住它），放回空闲栈；
+                    // 旧代码这里只写了一句注释「the slot stays free」却什么都没做，slot 就永久消失了。
+                    f_admit_dup++;
+                    if (g.lru.key_of[a.s] < 0) {
+                        g.lru.free_push(a.s);
+                    }
                     continue;
                 }
-                g.lru.key_of[a.s]         = a.il*NE + a.e;
                 g.lru.slot_map[a.il][a.e] = a.s;
-                g.lru.touch(a.s);
+                g.lru.occupy(a.s, a.il*NE + a.e);
                 f_admit++;
             }
             adm_pending.clear();
@@ -3027,11 +2916,17 @@ struct llama_moe_cache::impl {
                     }
                     const int32_t old = g.lru.slot_map[il][e];
                     if (old >= 0 && old < pt.n_slots && old != s) {
-                        g.lru.key_of[old + pb] = -1;
+                        // fork: 这个专家之前占的另一个 slot 变空，必须进空闲栈 —— 只清 key_of 会让它从空闲栈
+                        //   和 in_lru 两边都消失（实测 partition 1 的 3014 个 slot 全部泄漏，free 0 / live 0）。
+                        g.lru.release(old + pb);
                     }
-                    g.lru.key_of[sg]      = key;
+                    // fork: 必须走 occupy()：它同时做 free_remove + key_of + last_used + in_lru = 1。旧代码手写
+                    //   key_of + touch()，而 touch 在 in_lru == 0 时是 no-op（pool 独占的 slot 已经被 free_remove
+                    //   出空闲栈），于是 slot 变成 key_of >= 0 / in_lru = 0 / free_pos = -1 的三不管状态：
+                    //   submit_round 扫 in_lru 找不到它（写回无米下锅），find_free 也取不到它（pool 换不进新专家）。
+                    //   实测 new 恒为 0、transient 暴涨、evicted 恒为 0，BLOCKED 6873 次。
+                    g.lru.occupy(sg, key);
                     g.lru.slot_map[il][e] = s;
-                    g.lru.touch(sg);
                     f_new++;
                     // fork: 排他式：专家被 GPU 换进 L1，host 的落脚点作废、L2 / L3 预留空位归还（一个专家只有一份）。
                     //   begin_forward_impl(read=true) 开头已经 ggml_backend_synchronize(be)，copy kernel 读完了落脚点，
@@ -3066,18 +2961,34 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 auto & reserved = f_reserved[p.pool_row];
-                std::fill(reserved.begin(), reserved.end(), 0);
                 int32_t * pl = &f_pool_host[(size_t) (1 + f_pool)*p.pool_row];
                 int32_t n = 0;
                 const int32_t left = read ? std::min(std::max(pl[0], 0), f_pool) : 0;
                 // fork: the pool holds the index of the slot inside the partition (the kernel uses it as the row
                 // of the bank), the LRU lists are indexed by the slot of the whole group
                 const int32_t pb = p.base;
+                // fork: 上一轮 pool 独占的 slot（free_remove 出了空闲栈）里，GPU 没用上的那些必须放回去 ——
+                // 不放就是每轮泄漏一批：实测 partition 1 的 3014 个 slot 全部消失（free 0 / live 0），于是
+                // 「降级最冷的」无米下锅，每轮都 BLOCKED。admission 锁住的不还（它的 DMA 还在飞）。
                 for (int32_t i = 0; i < left; ++i) {
-                    const int32_t s = pl[1 + i];
-                    if (s >= 0 && s < p.n_slots && g.lru.key_of[s + pb] < 0 &&
-                            !reserved[s + pb] && !(!adm_lock.empty() && adm_lock[p.pool_row][s + pb])) {
-                        reserved[s + pb] = 1;
+                    const int32_t s  = pl[1 + i];
+                    const int32_t sg = s + pb;
+                    if (s >= 0 && s < p.n_slots && g.lru.key_of[sg] < 0 && g.lru.free_pos[sg] < 0 &&
+                            !(!adm_lock.empty() && adm_lock[p.pool_row][sg])) {
+                        g.lru.free_push(sg);
+                    }
+                }
+                std::fill(reserved.begin(), reserved.end(), 0);
+                for (int32_t i = 0; i < left; ++i) {
+                    const int32_t s  = pl[1 + i];
+                    const int32_t sg = s + pb;
+                    if (s >= 0 && s < p.n_slots && g.lru.key_of[sg] < 0 &&
+                            !(!adm_lock.empty() && adm_lock[p.pool_row][sg])) {
+                        // fork: pool 独占：从空闲栈取出。留在栈里靠 reserved 挡 plan() 会让 find_free 每次遍历整条栈
+                        //（8 GB 档 pool 保留的 slot 多，实测 decode 从 48 t/s 掉到 5 t/s）。独占的代价是 plan() 在这一层
+                        // 拿不到 slot 时要走 block_and_reap —— 那是真实的资源不足，诊断里报的是本 partition 的空闲数。
+                        g.lru.free_remove(sg);
+                        reserved[sg] = 1;
                         pl[1 + n++] = s;
                     }
                 }
@@ -3096,7 +3007,7 @@ struct llama_moe_cache::impl {
                         // 少给的 slot 会让这一层的 miss 全部落到 transient（每次都要走 box / staging），实测 8 GB 档
                         // transient 从 0..23 涨到 694..877、命中率从 85..91% 掉到 64..71%。
                         if (wb != nullptr) {
-                            wb->block_and_reap(this, want - n);
+                            wb->block_and_reap(this, want - n, (int32_t) k);
                             v = g.lru.find_free(k, &reserved);
                         }
                         if (v < 0) {
@@ -3107,7 +3018,8 @@ struct llama_moe_cache::impl {
                         reserved[v] = 1; // 本轮不可用，标记后继续找下一个
                         continue;
                     }
-                    g.lru.touch(v);
+                    // fork: pool 独占：从空闲栈取出（空 slot 不在 cold 里，touch 对它是 no-op）
+                    g.lru.free_remove(v);
                     reserved[v] = 1;
                     pl[1 + n++] = v - pb;
                 }
@@ -3145,16 +3057,30 @@ struct llama_moe_cache::impl {
                 const layer & l = layers[il];
                 const group::part & p = g.parts[l.ip];
                 const int32_t row = p.pool_row;
-                int32_t v = -1;
-                for (int32_t guard = 0; guard < g.lru.n_slots; ++guard) {
-                    const int32_t c = g.lru.part_head[l.ip];
-                    if (c < 0) {
-                        break;
+                // fork: 扫描该 partition 的 slot 段，找最冷且未被 reserved / adm_lock 的有专家 slot。旧链表用
+                // touch 轮转（把跳过的移到尾部，改变 LRU 顺序），新结构按 last_used 找最小，不改顺序。
+                int32_t  v      = -1;
+                uint64_t best_t = 0;
+                {
+                    const int32_t pbase = g.lru.part_base[(size_t) l.ip];
+                    const int32_t pn    = g.lru.n_part_slots[(size_t) l.ip];
+                    for (int32_t i = 0; i < pn; ++i) {
+                        const int32_t c = pbase + i;
+                        if (!g.lru.in_lru[(size_t) c] || f_reserved[row][c] || adm_lock[row][c]) {
+                            continue;
+                        }
+                        const uint64_t t = g.lru.last_used[(size_t) c];
+                        if (v < 0 || t < best_t) {
+                            v      = c;
+                            best_t = t;
+                        }
                     }
-                    g.lru.touch(c);
-                    if (!f_reserved[row][c] && !adm_lock[row][c]) {
-                        v = c;
-                        break;
+                }
+                if (v < 0) {
+                    // cold 里没有可用的：退而取空闲栈里的空 slot（它没有专家要淘汰，admission 直接用它）
+                    v = g.lru.find_free(l.ip, &f_reserved[row]);
+                    if (v >= 0 && !adm_lock.empty() && adm_lock[row][v]) {
+                        v = -1;
                     }
                 }
                 if (v < 0) {
@@ -3163,9 +3089,10 @@ struct llama_moe_cache::impl {
                 const int32_t key = g.lru.key_of[v];
                 if (key >= 0) {
                     g.lru.slot_map[key / NE][key % NE] = -1;
-                    g.lru.key_of[v] = -1;
                     f_evict++;
                 }
+                // fork: 锁住期间谁也不能分配它 —— 从 cold 移除、key_of 置 -1，但**不进空闲栈**
+                g.lru.evict_locked(v);
                 adm_lock[row][v] = 1;
                 // fork: the auto_resident storage of the partition, the slots are indexed from p.base
                 for (size_t ipx = 0; ipx < l.experts.size(); ++ipx) {
@@ -3484,16 +3411,22 @@ struct llama_moe_cache::impl {
         // fork: 排他式写回。本轮被需要的专家如果正在写回 -> L1 命中继续用，host 的暂存作废（先于 plan()）。
         // plan() 只从 free pool 取空 slot，不再淘汰有专家的 slot：正常淘汰的 host 副本必须等它的写回 event 完成
         // 才能被 H2D 覆盖（否则 host 副本里混进新专家的数据），那是后台的事（submit_round / reap）。
-        if (wb) {
-            wb->note_used(this, il, ids.data(), ids.size());
+
+        // fork: 本轮被 GPU 侧 pool 保留的 slot：它们仍然空着、仍在空闲栈里，但这一轮归 pool 所有，plan() 不能抢。
+        const std::vector<uint8_t> * plan_skip = nullptr;
+        if (!f_reserved.empty()) {
+            const int32_t prow = g.parts[(size_t) l.ip].pool_row;
+            if (prow >= 0 && prow < (int32_t) f_reserved.size()) {
+                plan_skip = &f_reserved[(size_t) prow];
+            }
         }
-        if (!g.lru.plan(il, l.ip, ids.data(), ids.size(), fills, n_hit)) {
+        if (!g.lru.plan(il, l.ip, ids.data(), ids.size(), fills, n_hit, plan_skip)) {
             // fork: free pool 空了 —— 阻塞等后台写回（异常路径：异步队列堆满）。正常情况下 free pool 的水位由
             // submit_round 维持在 R1，取不到只可能是写回的 event 还没完成。
             if (wb != nullptr) {
-                wb->block_and_reap(this, 8);
+                wb->block_and_reap(this, 8, l.ip);
             }
-            if (!g.lru.plan(il, l.ip, ids.data(), ids.size(), fills, n_hit)) {
+            if (!g.lru.plan(il, l.ip, ids.data(), ids.size(), fills, n_hit, plan_skip)) {
                 GGML_ABORT("the MoE cache has no free slot for the experts selected in layer %d even after waiting "
                            "for the write-back", il);
             }
@@ -3595,9 +3528,16 @@ struct llama_moe_cache::impl {
             group & gn = groups[ln.ig];
             const group::part & pn = gn.parts[ln.ip];
             size_t n_hit_pf = 0;
-            if (!gn.lru.plan(il + 1, ln.ip, pf_ids.data(), pf_ids.size(), pf_fills, n_hit_pf) && wb != nullptr) {
-                wb->block_and_reap(this, 8); // fork: free pool 空了，阻塞等后台写回（异常路径）
-                gn.lru.plan(il + 1, ln.ip, pf_ids.data(), pf_ids.size(), pf_fills, n_hit_pf);
+            const std::vector<uint8_t> * pf_skip = nullptr;
+            if (!f_reserved.empty()) {
+                const int32_t prow = pn.pool_row;
+                if (prow >= 0 && prow < (int32_t) f_reserved.size()) {
+                    pf_skip = &f_reserved[(size_t) prow];
+                }
+            }
+            if (!gn.lru.plan(il + 1, ln.ip, pf_ids.data(), pf_ids.size(), pf_fills, n_hit_pf, pf_skip) && wb != nullptr) {
+                wb->block_and_reap(this, 8, ln.ip); // fork: free pool 空了，阻塞等后台写回（异常路径）
+                gn.lru.plan(il + 1, ln.ip, pf_ids.data(), pf_ids.size(), pf_fills, n_hit_pf, pf_skip);
             }
             if (!pf_fills.empty()) {
                 // fork: prefetch 的淘汰同样不写回（与 host-side 路径一致）：写回只有异步一条路，淘汰即回 L4。
@@ -3720,31 +3660,29 @@ struct llama_moe_cache::impl {
 };
 
 // fork: 排他式写回的一个专家：L1 slot -> L2 预留空位，DMA 引擎（cudaMemcpyAsync D2H）。
-// L1 的 slot 立刻从 LRU 链表里摘掉：host-side lookup 的 plan() 直接从 part_head 取最冷的 slot 淘汰，
-// 没有 free pool 挡住它，不摘掉就会把正在被 DMA 读的源覆盖掉。摘掉之后 slot 仍然有效（key_of 不变），
-// 本轮命中照常用。
-void llama_moe_cache::wb_state::submit(impl * im, int32_t ig, int32_t il, int32_t e, int32_t s, int32_t l2, int32_t hslot) {
+// L1 的 slot 立刻从 cold 集合里摘掉（detach）：submit_round 从 coldest() 取最冷的有专家 slot 去写回，
+// 不摘掉就会把正在被 DMA 读的源当成最冷的再淘汰一次。摘掉之后 slot 仍然有效（key_of 不变），本轮命中
+// 照常用；写回结束由 reap / abort_all 的 reattach（中止）或 release（转正）放回去。
+void llama_moe_cache::wb_state::submit(impl * im, int32_t ig, int32_t il, int32_t e, int32_t s, int32_t hslot) {
     impl::group & g = im->groups[(size_t) ig];
     const impl::layer & l = im->layers[(size_t) il];
     const impl::group::part & p = g.parts[(size_t) l.ip];
-    // fork: 写回目标要么是一个复用的 host arena slot（hslot >= 0），要么是 L2 的预留空位（hslot < 0）
+    // fork: 写回目标就是一个 host arena 的锁页 slot —— 没有中转池，一次降级只搬一次。
     const int32_t key = il*n_expert + e;
     size_t off = 0;
     GGML_ASSERT(s >= p.base && s < p.base + p.n_slots);
     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
         const size_t es = (size_t) l.experts[ip]->nb[2];
         GGML_ASSERT(ip < p.auto_resident.size());
-        // fork: 复用的 host slot 按 (slot, 张量) 查地址；L2 预留空位是 slot 内首尾相接的布局
-        uint8_t * dst = hslot >= 0 ? (uint8_t *) (uintptr_t) slot_ptr_of(key, hslot, (int32_t) ip)
-                                   : l2_base + (size_t) l2*slot_bytes + off;
+        uint8_t * dst = (uint8_t *) (uintptr_t) slot_ptr_of(key, hslot, (int32_t) ip);
         ggml_backend_tensor_get_async(wb_backend, p.auto_resident[ip], dst, (size_t) (s - p.base)*es, es);
         off += es;
     }
     GGML_ASSERT(off <= slot_bytes);
     bytes += off;
     n_submit++;
-    g.lru.unlink(s);
-    pending.push_back({ ig, il, e, s, l2, hslot, false });
+    g.lru.detach(s); // 写回中：DMA 还在读这个 slot 的源，暂不可复用；key_of 不变（本轮命中照常用）
+    pending.push_back({ ig, il, e, s, hslot, false });
 }
 
 // fork: 一轮的开头（begin_forward）。等上一轮的写回 event，按事务语义收尾：
@@ -3762,7 +3700,6 @@ void llama_moe_cache::wb_state::begin_round(impl * im) {
     if (log_every > 0 && n_round % (uint64_t) log_every == 0) {
         log_stats();
     }
-    poll_l3();
     // fork: 不再每轮开头 event_synchronize + 批量转正 —— 异步写回之所以照样阻塞关键路径，就是因为这里每轮
     // 都要等上一轮的全部 pending。转正推迟：非阻塞查一次 event，没完成就原样留着（它们的 L1 slot 摘在 LRU
     // 之外、本轮命中照常用 L1 那份），等真正需要 free slot 时再收尾（reap(blocking = true)，异常路径）。
@@ -3786,8 +3723,8 @@ void llama_moe_cache::wb_state::reap(impl * im, bool blocking) {
             pending[keep++] = p;
             continue;
         }
-        im->groups[(size_t) p.ig].lru.relink_tail(p.s);
-        quarantine.push_back({ p.il*n_expert + p.e, p.hslot, p.l2 });
+        im->groups[(size_t) p.ig].lru.reattach(p.s); // 源继续归那个专家（它本轮被需要），DMA 读到的写进作废的暂存
+        quarantine.push_back(p.il*n_expert + p.e);
         n_abort++;
     }
     pending.resize(keep);
@@ -3806,27 +3743,19 @@ void llama_moe_cache::wb_state::reap(impl * im, bool blocking) {
         const int32_t key = p.il*n_expert + p.e;
         if (p.s >= 0 && p.s < lru.n_slots && lru.key_of[(size_t) p.s] == key) {
             lru.slot_map[(size_t) p.il][(size_t) p.e] = -1;
-            lru.key_of[(size_t) p.s] = -1;
+            lru.release(p.s); // 转正：slot 变空，进空闲栈
+        } else {
+            lru.reattach(p.s); // 仍归 key 或已被别人占用：放回 cold
         }
-        lru.relink_head(p.s);
-        if (p.hslot >= 0) {
-            // fork: 复用的 host arena slot 转正 —— 这个专家在 host 的落脚点就是它
-            set_home_slot(key, p.hslot);
-        } else if (p.l2 >= 0 && p.l2 < (int32_t) l2_owner.size()) {
-            l2_owner[(size_t) p.l2] = key; // L2 的副本转正
-            l2_order_push(p.l2);            // 进入 L2 的顺序（force_l3 选最早的）
-            // fork: 排他式：L1 的 slot 已经释放，这个专家在 host 的落脚点就是 L2 的这个空位
-            set_home(key, l2_base + (size_t) p.l2*slot_bytes, /*pinned =*/ true);
+        set_home_slot(key, p.hslot); // 排他式：L1 的 slot 已经释放，这个专家在 host 的落脚点就是它
+        if (slot_seq != nullptr && slot_clock != nullptr && p.hslot >= 0) {
+            (*slot_seq)[((size_t) key/(size_t) n_expert)*(size_t) slot_cap + (size_t) p.hslot] = ++(*slot_clock);
         }
         n_commit++;
     }
     pending.clear();
-    for (const quar & q : quarantine) {
-        if (q.hslot >= 0) {
-            slot_release(q.key);
-        } else {
-            l2_release(q.l2);
-        }
+    for (const int32_t key : quarantine) {
+        slot_release(key);
     }
     quarantine.clear();
     pend_active = false;
@@ -3835,23 +3764,43 @@ void llama_moe_cache::wb_state::reap(impl * im, bool blocking) {
 // fork: 异常路径：L1 free pool 空了（异步队列堆满），阻塞等后台写回完成。发生的那一刻就打诊断。
 // need 是本层本轮还缺多少个 slot：在途写回不够时主动把最冷的 L1 slot 写回下去（不受 R1 水位限制），
 // 否则「等」是等不到的 —— 实测 8 GB 档阻塞时 in-flight write-backs 为 0。
-void llama_moe_cache::wb_state::block_and_reap(impl * im, int32_t need) {
+void llama_moe_cache::wb_state::block_and_reap(impl * im, int32_t need, int32_t part) {
     n_block++;
-    int32_t n_free_l1 = 0;
+    // fork: 两个数都报：这一层 partition 的空闲数（决定 plan() / fetch 能不能拿到 slot）与全部 partition 的
+    // 空闲数（只是全局水位）。旧链表下只报后者、而且数的是 key_of < 0 的 slot（含已经从链表消失的），
+    // 于是出现「free L1 slots 64 却报 pool empty」这种自相矛盾。
+    int32_t n_free_l1   = 0;
+    int32_t n_free_part = -1;
     for (const impl::group & g : im->groups) {
-        for (int32_t s = 0; s < g.lru.n_slots; ++s) {
-            if (g.lru.key_of[(size_t) s] < 0) {
-                n_free_l1++;
+        n_free_l1 += g.lru.n_free();
+        if (n_free_part < 0 && part >= 0) {
+            n_free_part = g.lru.n_free_part(part);
+        }
+    }
+    // fork: 该 partition 的 slot 都在哪：live（可降级）/ 空 / 写回中。free 是 0 而 live 也是 0 就说明它们被
+    // admission 锁住或被 GPU pool 保留 —— 那种情况下「降级最冷的」根本无米下锅。
+    int32_t n_live_part = 0, n_slots_part = 0;
+    for (const impl::group & g : im->groups) {
+        if (part < 0 || part >= (int32_t) g.lru.n_part_slots.size()) {
+            continue;
+        }
+        const int32_t base = g.lru.part_base[(size_t) part];
+        const int32_t n    = g.lru.n_part_slots[(size_t) part];
+        n_slots_part += n;
+        for (int32_t i = 0; i < n; ++i) {
+            if (g.lru.in_lru[(size_t) (base + i)]) {
+                n_live_part++;
             }
         }
     }
-    LLAMA_LOG_WARN("moe write-back: BLOCKED: the L1 free pool is empty (in-flight write-backs %zu, quarantined host "
-                   "stagings %zu, free L1 slots %d, free L2 reserve %zu): waiting for the DMA to finish -- raise "
-                   "LLAMA_MOE_WB_R1 if this is not a transient burst\n",
-            pending.size(), quarantine.size(), n_free_l1, l2_free.size());
+    LLAMA_LOG_WARN("moe write-back: BLOCKED: the L1 free pool of partition %d is empty (in-flight write-backs %zu, "
+                   "quarantined host stagings %zu, free L1 slots %d in this partition, %d in all partitions, "
+                   "live %d of %d slots in this partition): waiting for the DMA to finish -- raise LLAMA_MOE_WB_R1 if "
+                   "this is not a transient burst\n",
+            part, pending.size(), quarantine.size(), n_free_part, n_free_l1, n_live_part, n_slots_part);
     const int32_t inflight = (int32_t) pending.size();
     if (inflight < need) {
-        submit_round(im, need - inflight);
+        submit_round(im, need - inflight, part);
     }
     reap(im, /*blocking =*/ true);
 }
@@ -3878,94 +3827,63 @@ void llama_moe_cache::wb_state::note_used(impl * im, int32_t il, const int32_t *
 
 // fork: 提交本轮的批量写回。写回量按 L1 free slot 的富余程度负反馈：pool 空了就多写回，pool 满（没人要）
 // 就少写回 —— 写回是为了提前清空 slot，量应该跟 pool 的富余挂钩，不跟「这轮 miss 多少」挂钩。
-void llama_moe_cache::wb_state::submit_round(impl * im, int32_t force_n) {
+void llama_moe_cache::wb_state::submit_round(impl * im, int32_t force_n, int32_t force_part) {
     if (!enabled || wb_backend == nullptr || im == nullptr) {
         return;
     }
-    // fork: L2 预留空位为 0 是合法状态（没拿到锁页预算）：写回优先落 host arena 的锁页 slot，
-    // 装不下的由降级链自动推到 L3 / L4。所以这里不能早退。
-    int32_t n_free = 0;
+    // fork: L1 的分配是 per-partition 的（find_free(part)），水位口径必须一致 —— 全局找最冷会让某个 partition
+    // 一直空着（实测 partition 1 的 free 是 0、全局有 343 个，每轮都 BLOCKED）。所以每个 partition 各看各的
+    // free 水位，各降级各的最冷 live slot。
+    // force_n >= 0 时只在 force_part 上强制降级 force_n 个 —— free pool 在 forward 中间被耗尽时的补救
+    // （block_and_reap）：这时在途写回往往为 0，光等没用。
+    int32_t n_parts = 0;
     for (const impl::group & g : im->groups) {
-        for (int32_t s = 0; s < g.lru.n_slots; ++s) {
-            if (g.lru.key_of[(size_t) s] < 0) {
-                n_free++;
-            }
-        }
+        n_parts += (int32_t) g.parts.size();
     }
-    // 水位 = R1：free slot 低于 R1 就补到 R1，高于 R1 说明没人要，不写回。
-    // force_n >= 0 时按调用方给的数量强制写回 —— free pool 在 forward 中间被耗尽时的补救（block_and_reap）：
-    // 这时在途写回往往为 0，光等没用；R1 的水位是按「补到 R1」算的，8 GB 档每 forward 要换入几十个专家，
-    // 补到 R1 的差额远不够。
-    const int32_t want = force_n >= 0 ? force_n : std::min(r1, std::max(0, r1 - n_free));
-    if (want <= 0) {
-        return;
-    }
+    // fork: 每个 partition 的 free 水位：fetch 路径每轮至少要 max(8, 1.5*peak+4) 个 slot，所以水位不能低于 8。
+    const int32_t level = std::max(8, r1 / std::max(1, n_parts));
     int32_t submitted = 0;
-    bool pool_empty = false;
-    std::vector<int32_t> skipped; // 本轮为了往下看而 touch 走的空 slot，结束时放回链表头部
-    for (size_t ig = 0; ig < im->groups.size() && submitted < want && !pool_empty; ++ig) {
+    for (size_t ig = 0; ig < im->groups.size(); ++ig) {
         impl::group & g = im->groups[ig];
-        if (g.n_slots == 0) {
-            continue;
-        }
-        skipped.clear();
-        // guard：touch 对「partition 链表里只有它一个」的 slot 是 no-op（prev = next = -1），不加计数会死循环
-        for (int32_t guard = 0; guard < g.lru.n_slots && submitted < want && !pool_empty; ++guard) {
-            bool any = false;
-            for (size_t k = 0; k < g.parts.size() && submitted < want && !pool_empty; ++k) {
-                const int32_t v = g.lru.part_head[k];
-                if (v < 0) {
-                    continue;
+        for (size_t ip = 0; ip < g.parts.size(); ++ip) {
+            const int32_t part = (int32_t) ip;
+            const int32_t want = force_n >= 0
+                    ? (part == force_part ? force_n : 0)
+                    : std::min(level, std::max(0, level - g.lru.n_free_part(part)));
+            if (want <= 0) {
+                continue;
+            }
+            // fork: 该 partition 的 live slot 按 last_used 升序（最冷在前），提交最冷的 want 个。
+            // partial_sort 是 O(n log want)，want 小时接近 O(n)。
+            cand_buf.clear();
+            const int32_t base = g.lru.part_base[ip];
+            const int32_t n    = g.lru.n_part_slots[ip];
+            for (int32_t i = 0; i < n; ++i) {
+                const int32_t s = base + i;
+                if (g.lru.in_lru[(size_t) s]) {
+                    cand_buf.push_back({g.lru.last_used[(size_t) s], s});
                 }
-                if (g.lru.key_of[(size_t) v] < 0) {
-                    // 已经是空 slot：不用写回。touch 到尾部才能看到下一个候选，结束时放回头部（miss 优先取空 slot）
-                    skipped.push_back(v);
-                    g.lru.touch(v);
-                    any = true;
-                    continue;
-                }
+            }
+            const size_t n_cand = std::min((size_t) want, cand_buf.size());
+            std::partial_sort(cand_buf.begin(), cand_buf.begin() + (long) n_cand, cand_buf.end());
+            for (size_t ci = 0; ci < n_cand; ++ci) {
+                const int32_t v   = cand_buf[ci].second;
                 const int32_t key = g.lru.key_of[(size_t) v];
-                // fork: 异步写回用 host arena 的锁页 slot（16 GB 档有 4322 个），不被 L2 预留那 256 个空位限制；
-                // 拿不到再要 L2 预留空位。两个池子都空才是异常路径：先把 pending / quarantine 收尾（等 DMA，
-                // 计数 + 打诊断），收尾之后还拿不到就 fail loud 计数，本轮不再写回。
-                int32_t hslot = slot_alloc(key, /*want_pin =*/ true);
-                int32_t l2    = hslot < 0 ? l2_alloc() : -1;
-                if (hslot < 0 && l2 < 0) {
-                    // 异常路径：host 暂存池空了。正常情况下不可能（4322 个锁页 slot，在途最多 R2 个），所以发生的
-                    // 那一刻就打诊断，不只是计数器 +1。
-                    n_block++;
-                    int32_t n_free_l1 = 0;
-                    for (const impl::group & gg : im->groups) {
-                        for (int32_t s = 0; s < gg.lru.n_slots; ++s) {
-                            if (gg.lru.key_of[(size_t) s] < 0) {
-                                n_free_l1++;
-                            }
-                        }
-                    }
-                    LLAMA_LOG_WARN("moe write-back: BLOCKED: the host staging pool is empty (in-flight write-backs %zu, "
-                                   "quarantined stagings %zu, free L1 slots %d, free L2 reserve %zu): waiting for the DMA "
-                                   "to finish -- raise LLAMA_MOE_WB_R2 / --moe-pin-ram-mib if this is not a transient burst\n",
-                            pending.size(), quarantine.size(), n_free_l1, l2_free.size());
-                    reap(im, /*blocking =*/ true);
-                    hslot = slot_alloc(key, /*want_pin =*/ true);
-                    l2    = hslot < 0 ? l2_alloc() : -1;
-                    if (hslot < 0 && l2 < 0) {
-                        n_pool_fail++;
-                        pool_empty = true;
-                        break;
-                    }
+                const int32_t il  = key / n_expert;
+                // fork: 写回只能落锁页 slot（cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝）。锁页空位不够就停 ——
+                // 水位由下面 host 那一步独立维持，L1 的降级不替 host 做决定。扔不进去是「什么东西没调试好」的信号。
+                const int32_t hslot = slot_alloc(key, /*want_pin =*/ true);
+                if (hslot < 0) {
+                    n_pool_fail++;
+                    LLAMA_LOG_WARN("moe write-back: no page-locked host slot for layer %d (free %zu): the L1 demotion "
+                                   "stops here this round -- the host page-locked level is maintained by the step below "
+                                   "and should always have room\n",
+                            il, slot_free_pin == nullptr ? (size_t) 0 : (*slot_free_pin)[(size_t) il].size());
+                    break;
                 }
-                submit(im, (int32_t) ig, key / n_expert, key % n_expert, v, l2, hslot);
+                submit(im, (int32_t) ig, il, key % n_expert, v, hslot);
                 submitted++;
-                any = true;
             }
-            if (!any) {
-                break;
-            }
-        }
-        for (int32_t v : skipped) {
-            g.lru.unlink(v);
-            g.lru.relink_head(v);
         }
     }
     if (submitted > 0) {
@@ -3974,28 +3892,32 @@ void llama_moe_cache::wb_state::submit_round(impl * im, int32_t force_n) {
         rounds_with_wb++;
     }
 
-    // fork: L2 的空闲空位低于一半 -> 把 L2 里最冷的已转正副本交给 worker，memcpy 到 L3 的预留空位
-    // （182 us/专家，不挡 decode）。拷贝完成前 L2 的那个 slot 标记 -2（在途），apply 在下一轮开头的 poll_l3()。
-    // L3 也满了 -> l3_alloc 丢最早进入 L3 的那个专家到 L4（free + 计数归零）。
-    // 每次调用只推一个专家（每 forward 一次 submit_round），量不随选择策略变。flush_all 的 force_l3 不受这个
-    // 量限制 —— 它是级联链的一环，限流会让写回无处可落。
-    // fork: 阈值按 L2 的实际容量算（l2_owner.size()），不按配置值 r2 —— 锁页预算不够时 L2 容量减少，
-    // 按 r2/2 算的话阈值会永远高于实际空闲数，每轮都无条件往 L3 推一个。
-    if ((int32_t) l2_free.size() < (int32_t) l2_owner.size()/2) {
-        const int32_t l2 = l2_oldest();
-        if (l2 >= 0) {
-            const int32_t l3 = l3_alloc(l2_owner[(size_t) l2]);
-            if (l3 >= 0) {
-                l2_owner[(size_t) l2] = -2; // 在途：worker 正在读它
-                if (!l3_busy.empty()) {
-                    l3_busy[(size_t) l3] = 1; // 在途：worker 正在写它，排他式下不能被丢到 L4
+    // fork: host 锁页空位的独立水位：每层低于水位就把该层最冷的锁页专家扔到 pageable 空位。各管各的 ——
+    // 这一步不看 L1，L1 的降级也不看它；级联是自动的（往下一级扔，下一级自己感应到水位上升）。
+    // 扔不进去就停 + 打诊断：那是「什么东西没调试好」的信号，不是正常路径。
+    // 先收已完成的降级（源 slot 回到锁页空闲栈），再看水位。
+    poll_demote();
+    if (slot_free_pin != nullptr && slot_free_page != nullptr) {
+        const int32_t level = std::max(2, r1 / std::max(1, n_layer));
+        for (int32_t il = 0; il < (int32_t) slot_free_pin->size(); ++il) {
+            const int32_t n_pin_free = (int32_t) (*slot_free_pin)[(size_t) il].size();
+            // 在途的降级也算了（一次降级占源 + 目标两个 in-flight slot），否则每轮都会重复发起
+            int32_t in_flight = 0;
+            if (slot_busy != nullptr) {
+                for (int32_t s = 0; s < slot_cap; ++s) {
+                    const size_t j = (size_t) il*(size_t) slot_cap + (size_t) s;
+                    if (j < slot_busy->size() && (*slot_busy)[j]) {
+                        in_flight++;
+                    }
                 }
-                {
-                    std::lock_guard<std::mutex> lk(mtx);
-                    jobs.push_back({ l2, l3, l3_ptr[(size_t) l3] });
+            }
+            for (int32_t i = n_pin_free + in_flight/2; i < level; ++i) {
+                if (demote_pinned(il) < 0) {
+                    LLAMA_LOG_WARN("moe write-back: layer %d has no page-locked slot to demote to pageable (free "
+                                   "pageable %zu): the host page-locked level stays low\n",
+                            il, (*slot_free_page)[(size_t) il].size());
+                    break;
                 }
-                cv_work.notify_one();
-                swap_bytes += slot_bytes;
             }
         }
     }
@@ -4009,69 +3931,37 @@ void llama_moe_cache::wb_state::abort_all(impl * im) {
         ggml_backend_event_synchronize(wb_event);
     }
     for (const pend & p : pending) {
-        if (!exclusive) {
-            l2_release(p.l2);
-            continue;
-        }
         const int32_t key = p.il*n_expert + p.e;
         if (p.aborted) {
-            if (p.hslot >= 0) {
-                slot_release(key);
-            } else {
-                l2_release(p.l2);
+            // 写回被本轮的 L1 命中中止：专家继续留在 L1，slot 放回 LRU；host 那份作废
+            slot_release(key);
+            if (im != nullptr && p.ig >= 0 && p.ig < (int32_t) im->groups.size()) {
+                im->groups[(size_t) p.ig].lru.reattach(p.s);
             }
             n_abort++;
             continue;
         }
-        if (p.hslot >= 0) {
-            set_home_slot(key, p.hslot);
-        } else {
-            if (p.l2 < 0 || p.l2 >= (int32_t) l2_owner.size()) {
-                continue;
-            }
-            l2_owner[(size_t) p.l2] = key;
-            l2_order_push(p.l2);
-            set_home(key, l2_base + (size_t) p.l2*slot_bytes, /*pinned =*/ true);
+        set_home_slot(key, p.hslot);
+        if (slot_seq != nullptr && slot_clock != nullptr && p.hslot >= 0) {
+            (*slot_seq)[(size_t) p.il*(size_t) slot_cap + (size_t) p.hslot] = ++(*slot_clock);
         }
         if (im != nullptr && p.ig >= 0 && p.ig < (int32_t) im->groups.size()) {
             moe_cache_lru & lru = im->groups[(size_t) p.ig].lru;
             if (p.s >= 0 && p.s < lru.n_slots && lru.key_of[(size_t) p.s] == key) {
                 lru.slot_map[(size_t) p.il][(size_t) p.e] = -1;
-                lru.key_of[(size_t) p.s] = -1;
+                lru.release(p.s);
+            } else {
+                lru.reattach(p.s);
             }
         }
         n_commit++;
     }
     pending.clear();
-    // fork: quarantine 里的作废暂存：event 已经同步完成，可以还回空闲栈
-    for (const quar & q : quarantine) {
-        if (q.hslot >= 0) {
-            slot_release(q.key);
-        } else {
-            l2_release(q.l2);
-        }
+    for (const int32_t key : quarantine) {
+        slot_release(key);
     }
     quarantine.clear();
     pend_active = false;
-    if (exclusive) {
-        return;
-    }
-    // 已转正的 L2 副本和 L3 里的副本同样作废：它们的来源（L1 的 slot）已经随 auto_resident 消失。
-    // 包含式下 host 仍装全集，L2 的全集 slot 才是权威副本。
-    for (int32_t i = 0; i < (int32_t) l2_owner.size(); ++i) {
-        if (l2_owner[(size_t) i] >= 0) {
-            l2_release(i);
-        }
-    }
-    for (int32_t i = 0; i < (int32_t) l3_owner.size(); ++i) {
-        if (l3_owner[(size_t) i] >= 0) {
-            l3_release(i); // free + 字节计数归零
-        }
-    }
-    l3_order.clear();
-    l3_head = 0;
-    l2_order.clear();
-    l2_head = 0;
 }
 
 // fork: 排他式：auto_resident 即将消失（resize 重建 / 显式 release_auto_resident）之前，把 L1 的全部专家写回 L2 / L3。
@@ -4108,25 +3998,15 @@ void llama_moe_cache::wb_state::flush_all(impl * im) {
             if (key < 0) {
                 continue;
             }
-            // fork: 优先复用 host arena 的空闲 slot。删掉原来的 `if (!l3_has_room())` 前置检查：
-            // L3 满时 l3_alloc() 自己会挤掉 FIFO 最早的那个专家（那个专家回 L4），前置检查把它挡在门外
-            // 等于绕过「挤掉最早」这条逻辑、L3 一满就全部丢 L4。
+            // fork: 写回只能落锁页 slot。拿不到就丢 L4 —— L4 是 GGUF 文件，全集永远在，不会丢数据。
+            // 不在这里替 host 做降级：锁页水位是 submit_round 里独立的一步。
             const int32_t hslot = slot_alloc(key, /*want_pin =*/ true);
-            int32_t l2 = -1;
             if (hslot < 0) {
-                l2 = l2_alloc();
-                if (l2 < 0) {
-                    // L2 的空位用完了：先把在途的写回收尾（转正），force_l3 才有已转正的 L2 空位可以往 L3 推
-                    settle(im);
-                    l2 = force_l3(key);
-                    if (l2 < 0) {
-                        n_drop++;
-                        n_l4++;
-                        continue;
-                    }
-                }
+                n_drop++;
+                n_l4++;
+                continue;
             }
-            submit(im, (int32_t) ig, key / n_expert, key % n_expert, s, l2, hslot);
+            submit(im, (int32_t) ig, key / n_expert, key % n_expert, s, hslot);
             n_wb++;
         }
     }
@@ -4138,7 +4018,7 @@ void llama_moe_cache::wb_state::flush_all(impl * im) {
     n_flush++;
     n_flush_wb += (uint64_t) n_wb;
     n_flush_l4 += (uint64_t) n_drop;
-    LLAMA_LOG_WARN("moe write-back: flush before the auto_resident goes away: %d expert(s) written back to L2/L3, "
+    LLAMA_LOG_WARN("moe write-back: flush before the auto_resident goes away: %d expert(s) written back to host, "
                    "%d dropped to L4 (the GGUF file has them)\n", n_wb, n_drop);
 }
 
@@ -4147,32 +4027,24 @@ void llama_moe_cache::wb_state::log_stats() const {
         return;
     }
     if (n_flush > 0) {
-        LLAMA_LOG_WARN("moe write-back: %llu flush(es) before the auto_resident went away: %llu expert(s) written back to L2/L3, "
-                       "%llu dropped to L4\n", (unsigned long long) n_flush, (unsigned long long) n_flush_wb,
+        LLAMA_LOG_WARN("moe write-back: %llu flush(es) before the auto_resident went away: %llu expert(s) written back to "
+                       "host, %llu dropped to L4\n", (unsigned long long) n_flush, (unsigned long long) n_flush_wb,
                 (unsigned long long) n_flush_l4);
     }
     LLAMA_LOG_WARN("moe write-back: %llu rounds (%llu with a batch), submitted %llu, committed %llu, aborted by an L1 hit %llu, "
-                   "L2->L3 %llu, L3->L4 %llu, lost %llu, %.2f MiB (%.1f experts per round, %.1f MiB per round)\n",
+                   "pinned->pageable %llu, dropped to L4 %llu, lost %llu, %.2f MiB (%.1f experts per round, %.1f MiB per round)\n",
             (unsigned long long) n_round, (unsigned long long) rounds_with_wb,
             (unsigned long long) n_submit, (unsigned long long) n_commit, (unsigned long long) n_abort,
             (unsigned long long) n_l3, (unsigned long long) n_l4, (unsigned long long) n_lost,
             bytes/1048576.0, (double) n_submit/std::max<uint64_t>(1, n_round), bytes/1048576.0/std::max<uint64_t>(1, n_round));
-    // fork: 阻塞是异常路径（异步队列满，被迫等 DMA），稳态下应该是 0 —— 一眼可查。
-    LLAMA_LOG_WARN("moe write-back: blocked %llu time(s) for %.2f ms in total (the host staging pool was empty and the async "
-                   "queue had to wait for the DMA), %llu time(s) it still could not get a staging after the wait%s\n",
+    // fork: 阻塞是异常路径（L1 的 free pool 空了，被迫等 DMA），稳态下应该是 0 —— 一眼可查。
+    LLAMA_LOG_WARN("moe write-back: blocked %llu time(s) for %.2f ms in total (the L1 free pool was empty and the async queue "
+                   "had to wait for the DMA), %llu time(s) it still could not get a host slot after the wait%s\n",
             (unsigned long long) n_block, block_us/1000.0, (unsigned long long) n_pool_fail,
-            n_block > 0 ? " -- raise LLAMA_MOE_WB_R2 / --moe-pin-ram-mib" : " (as expected: the async path never blocks)");
-    // fork: L3 按需增长后的实际占用 —— 改动前是一次性预分配 R3 个 slot 的整块（498 MiB），现在用多少分配多少。
-    LLAMA_LOG_WARN("moe write-back: L3 (pageable, on demand): %.2f MiB in use at the end (peak %.2f MiB) of a %.2f MiB "
-                   "budget, %llu allocation failure(s)%s\n",
-            l3_bytes/1048576.0, l3_peak_bytes/1048576.0, l3_budget/1048576.0, (unsigned long long) l3_alloc_fail,
-            l3_budget == 0 ? " (L3 disabled)" : "");
-    // fork: fail loud —— 降级链拿不到空位必须报出来，不许静默：n_cold_fail > 0 说明 L3 满了又找不到可丢的专家
-    // （全部在途），这条路径断了之后 L2 的空位就再也腾不出来。
-    LLAMA_LOG_WARN("moe write-back: heat-driven demotion L1->L2->L3->L4: %.2f MiB of memcpy, %llu time(s) the demotion chain "
-                   "could not get a free slot (L3 full with every expert in flight)%s\n",
-            swap_bytes/1048576.0, (unsigned long long) n_cold_fail, n_cold_fail > 0 ? " -- the chain is stuck, raise --moe-pageable-ram-mib" : "");
+            n_block > 0 ? " -- raise LLAMA_MOE_WB_R1" : " (as expected: the async path never blocks)");
+    LLAMA_LOG_WARN("moe write-back: host demotion (pinned -> pageable): %.2f MiB of memcpy\n", swap_bytes/1048576.0);
 }
+
 
 // fork: the buffer type of the cuda backend for host memory: it allocates page-locked memory
 // (cudaMallocHost), so the memory is page-locked by construction and the dma of the experts runs
@@ -4251,11 +4123,6 @@ size_t llama_moe_expert_host_pageable_budget() {
     return g_moe_pageable_budget;
 }
 
-// fork: L2 预留的全局量与释放函数定义在下面（要用到 slot 表的类型），这里是前置声明。
-// MSVC 下命名空间作用域的 static 变量只能有一处定义，所以定义放在这里。
-static size_t g_moe_l2_reserve_bytes = 0; // 本次加载划给 L2 预留的字节数
-static void llama_moe_expert_l2_reserve_release_all();
-
 void llama_moe_expert_host_set_budget(size_t bytes) {
     g_moe_pin_budget     = bytes;
     g_moe_pinned_bytes   = 0;
@@ -4264,9 +4131,6 @@ void llama_moe_expert_host_set_budget(size_t bytes) {
     // fork: -fit 的 memory-fit 预演与真实加载是两次 llama_model_load，两次分配的张量指针不同：
     // 上一次登记的 slot 表必须清掉，否则预演留下的悬空指针会被当成真实 slot。
     llama_moe_expert_slots_reset();
-    // 同理：上一次加载留下的、没被 moe cache take 走的 L2 预留要放掉，否则这次加载会叠一块。
-    llama_moe_expert_l2_reserve_release_all();
-    g_moe_l2_reserve_bytes = 0;
 }
 
 void llama_moe_expert_host_add_pinned(size_t bytes) {
@@ -4315,11 +4179,6 @@ static bool    g_moe_arena_capped      = false; // 预算有限（--moe-pin-mib 
 //   pageable 内存没有 device address，draft 的零拷贝读拿不到 —— 实测不预留时 blk.40 只锁到 141/256 个专家，
 //   剩下 115 个落 pageable，一开 MTP 就 0xC0000005。
 static size_t  g_moe_ident_reserve     = 0;
-// g_moe_l2_reserve_bytes 的定义在上面（set_budget 之前）
-// 按 model 指针登记：一次加载一块。moe cache 构造时按自己的 model 指针 take 走。
-static std::unordered_map<const void *, ggml_backend_buffer_t> g_moe_l2_reserve_bufs;
-static std::unordered_map<const void *, int32_t>               g_moe_l2_reserve_slots;
-
 // fork: 排他式的加载期分级（见 llama_moe_expert_slots_plan）。只在加载期用，moe cache 构造时读走结果。
 //   L1 = auto_resident（显存）：计划内的专家不读进 host，等 auto_resident 换入
 //   L2 = 锁页 arena 段：按热度顺序的前 n_arena 个 host 专家
@@ -4367,10 +4226,10 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
     g_moe_page_experts  = 0;
     g_moe_arena_min     = -1;
     g_moe_arena_max     = 0;
-    // 专家 arena 的预算 = 锁页预算 - L2 预留（预算 = 0 时锁页预算就是全部 host 专家字节）。
+    // 专家 arena 的预算 = 锁页预算（预算 = 0 时锁页预算就是全部 host 专家字节）。
     const size_t total = arena_bytes > 0 ? arena_bytes : host_total_bytes;
-    g_moe_arena_capped      = arena_bytes > 0 || g_moe_l2_reserve_bytes > 0;
-    g_moe_arena_left        = total > g_moe_l2_reserve_bytes ? total - g_moe_l2_reserve_bytes : 0;
+    g_moe_arena_capped      = arena_bytes > 0;
+    g_moe_arena_left        = total;
     g_moe_arena_left_layers = g_moe_arena_layers;
 
     // fork: ident 层必须全部锁页，先把它们需要的字节从预算里划出来，非 ident 层只均分剩下的。
@@ -4431,97 +4290,6 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
 
 // fork: L2 预留要多少字节。写回关闭（LLAMA_MOE_WB=0）、显式不要锁页（LLAMA_MOE_WB_PIN=0）或 R2 = 0 时
 // 返回 0（不预留，专家 arena 拿全部预算）。R2 的默认值与 init_wb 里的一致（256）。
-size_t llama_moe_expert_l2_reserve_plan(size_t expert_bytes_max, bool force) {
-    g_moe_l2_reserve_bytes = 0;
-    if (expert_bytes_max == 0) {
-        return 0;
-    }
-    // fork: 排他式下 host 不装全集，L1 淘汰的专家必须先在 L2 落一份副本，所以写回不能被关掉（force）。
-    if (!force) {
-        const char * wb_env = getenv("LLAMA_MOE_WB");
-        if (wb_env != nullptr && atoi(wb_env) == 0) {
-            return 0;
-        }
-        // LLAMA_MOE_WB_PIN=0：不要 L2 预留（0 个预留空位，写回改落 host arena 的锁页 slot，装不下的走 L3 / L4）
-        const char * pin_env = getenv("LLAMA_MOE_WB_PIN");
-        if (pin_env != nullptr && atoi(pin_env) == 0) {
-            return 0;
-        }
-    }
-    int32_t r2 = 256;
-    if (const char * s = getenv("LLAMA_MOE_WB_R2")) {
-        r2 = std::max(0, atoi(s));
-    }
-    if (r2 <= 0) {
-        return 0;
-    }
-    // fork: L2 的定义就是锁页。锁页预算装不下 R2 个 slot 时 L2 的容量相应减少（少掉的部分由降级链自动落到
-    // L3），不去挤爆驱动配额 —— CUDA_Host 的 alloc_buffer 失败是 GGML_ABORT。预算 0 = 不限，不 cap。
-    if (g_moe_pin_budget > 0) {
-        const size_t cap = g_moe_pin_budget / expert_bytes_max;
-        if ((size_t) r2 > cap) {
-            r2 = (int32_t) cap;
-        }
-    }
-    if (r2 <= 0) {
-        return 0;
-    }
-    g_moe_l2_reserve_bytes = (size_t) r2*expert_bytes_max;
-    return g_moe_l2_reserve_bytes;
-}
-
-// fork: 真正分配 L2 预留（cudaMallocHost）。在所有专家层分配之前调用：此时锁页配额还是空的，
-// 而专家 arena 随后会少分配同样多的字节，所以总量与之前实测能成功的配置相同。
-ggml_backend_buffer_t llama_moe_expert_l2_reserve_alloc(const void * owner, size_t bytes, int32_t n_slots) {
-    if (owner == nullptr || bytes == 0) {
-        return nullptr;
-    }
-    ggml_backend_buffer_type_t pinned = llama_moe_pinned_host_buffer_type();
-    if (pinned == nullptr) {
-        return nullptr;
-    }
-    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(pinned, bytes);
-    if (buf == nullptr) {
-        return nullptr;
-    }
-    g_moe_l2_reserve_bufs[owner]  = buf;
-    g_moe_l2_reserve_slots[owner] = n_slots;
-    // 不计入 g_moe_log_pinned：那是 host 专家权重的账（一个专家一份），L2 预留是写回副本的落点，
-    // 单独一行报告，否则 host weights 的 page-locked + pageable 会虚增 498 MiB。
-    LLAMA_LOG_WARN("%s: the write-back L2 reserve: %d slots x %.2f MiB = %.2f MiB page-locked (cudaMallocHost), "
-                   "carved out of the --moe-pin-mib budget\n",
-            __func__, n_slots, bytes/(double) std::max<int32_t>(1, n_slots)/1048576.0, bytes/1048576.0);
-    return buf;
-}
-
-// fork: moe cache 取走属于自己那次加载的 L2 预留 buffer（所有权转移，调用方负责释放）。
-ggml_backend_buffer_t llama_moe_expert_l2_reserve_take(const void * owner, int32_t * n_slots) {
-    const auto it = g_moe_l2_reserve_bufs.find(owner);
-    if (it == g_moe_l2_reserve_bufs.end()) {
-        return nullptr;
-    }
-    ggml_backend_buffer_t buf = it->second;
-    g_moe_l2_reserve_bufs.erase(it);
-    if (n_slots != nullptr) {
-        const auto is = g_moe_l2_reserve_slots.find(owner);
-        *n_slots = is == g_moe_l2_reserve_slots.end() ? 0 : is->second;
-    }
-    g_moe_l2_reserve_slots.erase(owner);
-    return buf;
-}
-
-// fork: 释放没有被 take 走的 L2 预留（no_alloc 预演、或那个 model 根本没有建 moe cache）。
-static void llama_moe_expert_l2_reserve_release_all() {
-    for (auto & [owner, buf] : g_moe_l2_reserve_bufs) {
-        GGML_UNUSED(owner);
-        if (buf != nullptr) {
-            ggml_backend_buffer_free(buf);
-        }
-    }
-    g_moe_l2_reserve_bufs.clear();
-    g_moe_l2_reserve_slots.clear();
-}
-
 void llama_moe_expert_slots_reset() {
     g_moe_slots.clear();
     g_moe_slot_layers.clear();
@@ -5575,7 +5343,7 @@ void llama_moe_cache::init_host_ptr(const llama_model & model) {
     // fork: 锁页预算与已锁页字节的快照（late 区的预算判断用）。已锁页 = host 专家的锁页段 + 写回的 L2 预留：
     // 后者同样是 cudaMallocHost 分配的，占同一个驱动锁页配额，只是单独记账、不进 g_moe_log_pinned。
     host_pin_budget     = g_moe_pin_budget;
-    host_pin_used       = g_moe_log_pinned + g_moe_l2_reserve_bytes;
+    host_pin_used       = g_moe_log_pinned;
     host_ptr_stride = 0;
     for (size_t il = 0; il < model.layers.size(); ++il) {
         host_ptr_stride = std::max(host_ptr_stride, (int32_t) llama_moe_cache_layer_experts(model.layers[il]).size());
@@ -5629,6 +5397,9 @@ void llama_moe_cache::init_slots(const llama_model & model) {
     slot_ptr.clear();
     slot_pin.clear();
     slot_owner.clear();
+    slot_seq.clear();
+    slot_busy.clear();
+    slot_clock = 0;
     key_slot.clear();
     slot_free_pin.clear();
     slot_free_page.clear();
@@ -5658,6 +5429,8 @@ void llama_moe_cache::init_slots(const llama_model & model) {
     slot_ptr.assign(n_tab*(size_t) host_ptr_stride, nullptr);
     slot_pin.assign(n_tab, 0);
     slot_owner.assign(n_tab, -1);
+    slot_seq.assign(n_tab, 0);
+    slot_busy.assign(n_tab, 0);
     key_slot.assign(n_layer*(size_t) host_n_expert, -1);
     slot_free_pin.assign(n_layer, std::vector<int32_t>());
     slot_free_page.assign(n_layer, std::vector<int32_t>());
@@ -5681,6 +5454,7 @@ void llama_moe_cache::init_slots(const llama_model & model) {
             }
             slot_pin[j]   = host_arena[k];
             slot_owner[j] = (int32_t) (il*(size_t) host_n_expert + (size_t) e);
+            slot_seq[j]   = ++slot_clock;
             key_slot[il*(size_t) host_n_expert + (size_t) e] = s;
             n_pin  += host_arena[k] ? 1 : 0;
             n_page += host_arena[k] ? 0 : 1;
@@ -6108,6 +5882,9 @@ void llama_moe_cache::init_wb(const llama_model & model) {
         t->slot_free_pin  = &slot_free_pin;
         t->slot_free_page = &slot_free_page;
         t->slot_cap       = slot_cap;
+        t->slot_seq       = &slot_seq;
+        t->slot_clock     = &slot_clock;
+        t->slot_busy      = &slot_busy;
     }
     if (excl) {
         const int32_t st = std::max(1, t->stride);
@@ -6126,15 +5903,8 @@ void llama_moe_cache::init_wb(const llama_model & model) {
     if (const char * s = getenv("LLAMA_MOE_WB_R1")) {
         t->r1 = std::max(0, atoi(s));
     }
-    if (const char * s = getenv("LLAMA_MOE_WB_R2")) {
-        t->r2 = std::max(0, atoi(s));
-    }
-    // fork: L3 的字节预算就是 --moe-pageable-ram-mib。默认 0 = 不给 pageable 内存 = L3 禁用（L2 满了直接把最冷的
-    // 丢 L4）。不管哪种，L3 都按需增长 —— 这里只定上限，不分配一个字节。L3 是 pageable，不占锁页配额，
-    // 所以主模型与 draft 各自独立按这个值分配，没有共享预算的问题。
-    t->l3_budget = llama_moe_expert_host_pageable_budget();
-    if (t->r1 <= 0 || t->r2 <= 0) {
-        LLAMA_LOG_WARN("%s: LLAMA_MOE_WB_R1=%d / LLAMA_MOE_WB_R2=%d, the write-back needs both > 0\n", __func__, t->r1, t->r2);
+    if (t->r1 <= 0) {
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_WB_R1=%d, the write-back needs it > 0\n", __func__, t->r1);
         return;
     }
     if (const char * s = getenv("LLAMA_MOE_WB_LOG")) {
@@ -6142,27 +5912,6 @@ void llama_moe_cache::init_wb(const llama_model & model) {
     }
 
     ggml_backend_dev_t dev = ggml_backend_get_device(be);
-
-    // fork: L2 预留用 loader 从 --moe-pin-mib 预算里划出来的那块 page-locked buffer（cudaMallocHost）。
-    // cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝，写回因此挡住 decode（实测 -19.0%），所以这块必须
-    // 锁页；而锁页配额装不下「专家 arena + 额外的 498 MiB」，所以它是从 arena 的预算里划出来的，总量守恒。
-    // 拿不到（锁页预算被先到的主模型吃掉 / LLAMA_MOE_WB_PIN=0 / R2 在两次读取之间变了）时 L2 的容量就是 0 个
-    // 预留空位 —— 绝不退化成 pageable 的 L2，写回改落 host arena 的锁页 slot，装不下的由降级链自动推到 L3 / L4。
-    bool l2_adopted = false;
-    {
-        int32_t n_slots = 0;
-        ggml_backend_buffer_t buf = llama_moe_expert_l2_reserve_take(&model, &n_slots);
-        if (buf != nullptr) {
-            const size_t got = ggml_backend_buffer_get_size(buf);
-            if (n_slots > 0 && (size_t) n_slots*slot_bytes == got) {
-                l2_adopted = t->l2_adopt(buf, n_slots);
-            }
-            if (!l2_adopted) {
-                // 大小对不上（env 变了 / 单专家字节数与 loader 扫到的不一致）：放掉，不泄漏；L2 保持 0 个预留空位
-                ggml_backend_buffer_free(buf);
-            }
-        }
-    }
 
     // 写回走同一 device 的第二个 backend 实例（独立 stream）：DMA 引擎不占 SM，也不排在计算的 stream 上，
     // 所以写回能藏在计算里（实测 burn + D2H 300.137 ms vs burn 300.163 ms，零拖慢）。
@@ -6173,17 +5922,11 @@ void llama_moe_cache::init_wb(const llama_model & model) {
         return;
     }
     t->enabled = true;
-    const size_t l2_got = (size_t) t->l2_owner.size()*slot_bytes;
-    LLAMA_LOG_WARN("%s: exclusive write-back on: R1=%d (batch per round), L2 = %zu of %d slots (%.2f MiB, page-locked, "
-                   "carved out of the --moe-pin-mib budget%s), L3 budget %.2f MiB (%s, grows on demand: nothing is "
-                   "reserved), one slot = %.2f MiB\n",
-            __func__, t->r1, t->l2_owner.size(), t->r2, l2_got/1048576.0,
-            l2_adopted ? "" : "; this context got no page-locked reserve (the budget was taken first), so the demotion "
-                             "chain drops straight to L3 / L4",
-            t->l3_budget/1048576.0,
-            t->l3_budget == 0 ? "default / --moe-pageable-ram-mib 0: L3 disabled, a full L2 drops straight to L4"
-                              : "--moe-pageable-ram-mib",
-            slot_bytes/1048576.0);
+    t->demote_th = std::thread(&wb_state::demote_loop, t.get());
+    LLAMA_LOG_WARN("%s: exclusive write-back on: R1=%d (the L1 free slot level), the write-back lands directly in a "
+                   "page-locked host arena slot (no staging pool), a layer whose page-locked slots are full demotes "
+                   "its coldest page-locked expert to a pageable slot, one slot = %.2f MiB\n",
+            __func__, t->r1, slot_bytes/1048576.0);
     wb = std::move(t);
 }
 
