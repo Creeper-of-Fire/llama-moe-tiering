@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -301,6 +302,9 @@ private:
     std::vector<std::string> l4_paths;
     std::vector<std::unique_ptr<llama_direct_reader>> l4_readers;
     std::vector<uint8_t> l4_stage; // 单次 L4 读入的 staging，按需扩容；读与上传都同步，所以可以立刻复用
+    // fork: L4 读入的互斥锁。box 路径的 CPU worker 线程（moe_box_worker）也会调 l4_read，与主线程的
+    //   l4_upload_at / l4_read 共用 l4_readers（懒打开会 push_back）和 l4_stage，不加锁会竞争。
+    std::mutex l4_mtx;
     uint64_t l4_reads = 0;
     uint64_t l4_bytes = 0;
     llama_direct_reader * l4_reader(const std::string & path);

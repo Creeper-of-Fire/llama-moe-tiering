@@ -2713,9 +2713,12 @@ extern "C" {
             int                   n_transient);
 
     // number of I32 in a state row: slot map [n_expert], n_trace, trace [2*n_trace], n_miss, miss [2*n_trace],
-    // then (CPU help) the jobs of this layer's lookup and the bell's sequence number, both in device memory
+    // then (fork) the 6 I32 of the box path (box address, staging address table, capacity / flags, layer), then
+    // (CPU help) the jobs of this layer's lookup and the bell's sequence number, both in device memory.
+    // the box parameters live here and not in op_params because op_params holds only GGML_MAX_OP_PARAMS bytes
+    // (16 I32) and the existing CPU help already uses p[4..12]; the 64-bit addresses of the box do not fit.
     static inline int ggml_moe_fetch_state_size(int n_expert, int n_trace) {
-        return n_expert + 1 + 2*n_trace + 1 + 2*n_trace + 2;
+        return n_expert + 1 + 2*n_trace + 1 + 2*n_trace + 6 + 2;
     }
 
     // MoE expert cache with CPU help (fork, CUDA only). The fetch of a layer may leave some of its misses to a CPU worker instead of

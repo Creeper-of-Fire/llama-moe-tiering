@@ -489,6 +489,143 @@ struct moe_cpu_worker {
     }
 };
 
+// fork: box 路径的 CPU worker：把 GPU 端地址表为 0 的专家（L3 pageable / L4 GGUF）搬进 staging。
+//   握手协议与 moe_cpu_worker 完全一样（轮询 box->req，处理完写 box->ack），但做的事完全不同：这里不计算
+//   专家，只做 memcpy —— GPU 侧 k_moe_box_wait 在 copy kernel 之前自旋等这个 ack。
+//   一个 job = 一个 (层, 专家) -> 一个 staging slot：job_i[j] 是 staging slot，job_e[j] 是专家号。
+//   staging 的一个 slot 归一个 job 独占，memcpy 与 GPU 的零拷贝读之间由 ack 排序，不需要额外同步。
+struct moe_box_worker {
+    ggml_moe_cpu_box * box = nullptr;
+    uint8_t  * stage      = nullptr; // staging 的 host 基址（page-locked）
+    size_t     slot_bytes = 0;       // 单个 staging slot 的字节数（单专家最大字节）
+    int32_t    cap        = 0;       // staging 容量（专家个数）
+
+    const uint8_t * const * h_ptr = nullptr; // per-expert host 指针表，nullptr 项 = 不在 host（L4）
+    int32_t h_ptr_stride = 0;
+    int32_t h_n_expert   = 0;
+
+    int32_t n_layer = 0;
+    int32_t stride  = 0;
+    std::vector<int32_t> n_w;       // [n_layer] 该层的专家张量数
+    std::vector<size_t>  w_size;    // [n_layer*stride] 第 w 个张量的单专家字节数
+    // fork: staging 的布局是「每个专家张量一个区，区内 cap 个 slot」，与层无关 —— 各层张量大小不同，
+    //   按 slot 连续排的话第 w 个张量在 slot 里的偏移是 per-layer 的，GPU 侧那张全局地址表装不下。
+    std::vector<size_t>  area_off;  // [stride] 第 w 个张量的区在 staging 里的字节偏移
+    std::vector<size_t>  max_size;  // [stride] 第 w 个张量单专家字节数的最大值（区里每个 slot 的步长）
+
+    llama_moe_cache * owner = nullptr; // L4 读入（l4_read）
+
+    std::thread th;
+    std::atomic<bool> quit{false};
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<int64_t> active_until{0};
+    int64_t idle_us = 200000;
+
+    // stats
+    std::atomic<uint64_t> st_req{0}, st_jobs{0}, st_us{0}, st_max_us{0}, st_l4{0};
+
+    static int64_t now_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void wake() {
+        const int64_t until = now_us() + idle_us;
+        if (active_until.exchange(until) < now_us()) {
+            std::lock_guard<std::mutex> lk(mtx);
+            cv.notify_all();
+        } else {
+            cv.notify_all();
+        }
+    }
+
+    bool awake() const {
+        return now_us() < active_until.load(std::memory_order_relaxed);
+    }
+
+    void sleep_until_awake() {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait_for(lk, std::chrono::milliseconds(100), [this] { return quit.load() || awake(); });
+    }
+
+    ~moe_box_worker() {
+        stop();
+    }
+
+    void start() {
+        th = std::thread([this] { loop(); });
+    }
+
+    void stop() {
+        quit = true;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+        }
+        cv.notify_all();
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+
+    void loop() {
+        volatile ggml_moe_cpu_box * b = box;
+        uint32_t last = b->req;
+        while (!quit) {
+            const uint32_t r = b->req;
+            if (r == last) {
+                if (awake()) {
+                    _mm_pause();
+                } else {
+                    sleep_until_awake();
+                }
+                continue;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const int64_t t0 = now_us();
+            process();
+            std::atomic_thread_fence(std::memory_order_release);
+            b->ack = r;
+            last   = r;
+            const uint64_t us = (uint64_t) (now_us() - t0);
+            st_req++;
+            st_us += us;
+            if (us > st_max_us) {
+                st_max_us = us;
+            }
+            active_until.store(std::max(active_until.load(), now_us() + idle_us));
+        }
+    }
+
+    void process() {
+        const int il = box->il;
+        const int nj = std::min(box->n_jobs, GGML_MOE_CPU_MAX_JOBS);
+        if (il < 0 || il >= n_layer || nj <= 0) {
+            return;
+        }
+        const int nw = n_w[(size_t) il];
+        st_jobs += (uint64_t) nj;
+        for (int j = 0; j < nj; ++j) {
+            const int e = box->job_e[j];
+            const int k = box->job_i[j];
+            if (e < 0 || e >= h_n_expert || k < 0 || k >= cap) {
+                continue;
+            }
+            for (int w = 0; w < nw; ++w) {
+                const size_t es  = w_size[(size_t) il*(size_t) stride + (size_t) w];
+                uint8_t * dst    = stage + area_off[(size_t) w] + (size_t) k*max_size[(size_t) w];
+                const uint8_t * src = h_ptr ? h_ptr[((size_t) il*(size_t) h_n_expert + (size_t) e)*(size_t) h_ptr_stride + (size_t) w] : nullptr;
+                if (src != nullptr) {
+                    memcpy(dst, src, es);
+                } else if (owner != nullptr) {
+                    // fork: L4 —— 这个专家不在 host，从 GGUF 文件读（同步读；staging 的 slot 归这个 job 独占）
+                    owner->l4_read(il, w, e, 0, es, dst);
+                    st_l4++;
+                }
+            }
+        }
+    }
+};
+
 // LRU of the experts of a group of layers, the slot of each expert is kept in the slot map of its layer
 struct moe_cache_lru {
     int32_t n_expert = 0;
@@ -1693,15 +1830,19 @@ struct llama_moe_cache::impl {
         // experts back and synchronizes the stream once per layer, which is 48 round trips per token.
         // it is on by default, LLAMA_MOE_CACHE_FETCH=0 turns it off.
         {
-            // fork: 这一步把 GPU-side lookup 全局关掉（中间态）。专家按层分到锁页 arena 段和 pageable 段之后，
-            // pageable 段的 slot 没有 device address，k_moe_fetch_copy 读到 0 就是垃圾。decode 走 host-side
-            // slot_map 路径（每层一次同步，慢是预期的），恢复 fetch 是下一步的事。
+            // fork: GPU-side lookup 恢复。排他式下 L2（锁页 arena / L2 预留空位）的专家有 device address，
+            //   可以 zero-copy；L3（pageable）和 L4（GGUF）的没有，地址表项填 0 —— plan kernel 遇到表项为 0
+            //   的 miss 会把它交给 box 路径（CPU worker 搬进 staging，GPU 自旋等 ack），不是读垃圾。
+            //   详见 moe-fetch.cu 的 k_moe_fetch_plan 的 box 分叉。
             const char * fetch_env = getenv("LLAMA_MOE_CACHE_FETCH");
-            const bool fetch_want = fetch_env == nullptr || atoi(fetch_env) != 0;
-            if (fetch_want) {
-                LLAMA_LOG_WARN("%s: the GPU-side lookup is disabled: the pageable experts have no device address, the decode goes through the host-side slot map\n", __func__);
+            fetch = fetch_env == nullptr || atoi(fetch_env) != 0;
+            // fork: box 路径的开关，独立于 cpu（cpu.on 的前置条件是 x != nullptr，那是「CPU 算专家」）。
+            //   box 只搬字节，是排他式下 L3 / L4 专家能被 fetch 读到的前提，默认跟着 fetch 开。
+            //   LLAMA_MOE_BOX=0 关掉它（只用于对照：那时 L3 / L4 的专家会读地址 0 的垃圾）。
+            box = fetch && (!getenv("LLAMA_MOE_BOX") || atoi(getenv("LLAMA_MOE_BOX")) != 0);
+            if (getenv("LLAMA_MOE_BOX_JOBS")) {
+                box_jobs = std::max(0, atoi(getenv("LLAMA_MOE_BOX_JOBS")));
             }
-            fetch = false;
         }
         if (getenv("LLAMA_MOE_FETCH_POOL")) {
             f_pool = std::max(8, atoi(getenv("LLAMA_MOE_FETCH_POOL")));
@@ -1711,6 +1852,12 @@ struct llama_moe_cache::impl {
             fetch = false;
         }
         cpu = fetch && getenv("LLAMA_MOE_CPU") && atoi(getenv("LLAMA_MOE_CPU")) != 0;
+        // fork: box 与 CPU help 共用 state row 末尾的 dev_jobs（job 数 + bell 序号）和 box 的 req / ack，
+        //   两条路径必须互斥。目标配置下 cpu 是 false（用户否决了 CPU lane），这里只是防御。
+        if (cpu && box) {
+            LLAMA_LOG_WARN("%s: the CPU help and the box path share the bell of the box, the CPU help is disabled\n", __func__);
+            cpu = false;
+        }
         if (getenv("LLAMA_MOE_CPU_THREADS")) {
             cpu_threads = std::max(1, atoi(getenv("LLAMA_MOE_CPU_THREADS")));
         }
@@ -2352,6 +2499,26 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> cpu_layer_ok;
     uint64_t cpu_log_req = 0;
 
+    // fork: box 路径（L3 pageable / L4 GGUF -> staging -> L1）。独立开关，不挂在 cpu.on 下：
+    //   cpu.on 的前置条件是 x != nullptr（CPU 要拿 MoE 输入激活去算专家），box 只搬字节，不需要 x。
+    //   目标配置下 cpu.on 是 false，而排他式下 L3 / L4 的专家没有 device address，不搬就读垃圾，box 是必需的。
+    //   staging 是 decode 换入的中转：一块独立的 page-locked host memory，box_jobs 个专家（24 x 1.82 MiB = 43.7 MiB）。
+    //   与 prefill 的 staging ring（sched_copy_experts，一层 465.8 MiB）完全是两个机制，不要合并。
+    bool    box      = false;
+    int32_t box_jobs = 24;   // staging 容量（专家个数），默认 = f_trans
+    bool    force_box = false; // LLAMA_MOE_FORCE_BOX=1：所有 miss 都走 box，不管地址表有没有值（测试开关）
+    ggml_backend_buffer_ptr box_buf;
+    ggml_moe_cpu_box * box_h   = nullptr; // host address
+    void             * box_dev = nullptr; // device address
+    ggml_backend_buffer_ptr stage_buf;
+    uint8_t * stage_base = nullptr; // host
+    void    * stage_dev  = nullptr; // device
+    size_t    stage_slot_bytes = 0;
+    ggml_backend_buffer_ptr stage_tab_buf;
+    int64_t * stage_tab_host = nullptr;
+    void    * stage_tab_dev  = nullptr;
+    std::unique_ptr<moe_box_worker> box_worker;
+
     // admission of the CPU-computed misses by DMA (second stream)
     int32_t adm_max = 64;
     // adaptive admission (LLAMA_MOE_CPU_ADMIT_PCIE = experts' worth of PCIe per forward, default 0 = off): the admissions of a forward
@@ -2379,16 +2546,31 @@ struct llama_moe_cache::impl {
     //   host 侧（admission 的 copy list）通过 f_addr_host 直接读同一份内存 (same buffer)
     ggml_backend_buffer_ptr f_addr_buf;
     int64_t * f_addr_host   = nullptr;
+    void    * f_addr_dev    = nullptr; // 整张表的 device 基址（fetch_slots 按层加偏移）
     int32_t   f_addr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
+
+    // fork: L2 预留空位的 device 基址（cudaMallocHost 分配，拿得到 device address）。排他式下专家写回之后
+    //   host 的落脚点就是 L2 的一个预留空位，GPU 侧零拷贝读的就是它 —— dev_of 必须认得这块内存。
+    const uint8_t * l2_host  = nullptr;
+    size_t          l2_bytes = 0;
+    uintptr_t       l2_dev   = 0;
 
     // fork: 每个 pinned range 的 device 基址（init_fetch 填），dev_of 用它把 host 指针换成 device address
     std::vector<uintptr_t> dev_base;
     uintptr_t dev_of(const void * p) const {
+        if (p == nullptr) {
+            return 0;
+        }
         for (size_t i = 0; i < pinned.size() && i < dev_base.size(); ++i) {
             const uintptr_t a = (uintptr_t) pinned[i].addr;
             if ((uintptr_t) p >= a && (uintptr_t) p < a + pinned[i].size && dev_base[i] != 0) {
                 return dev_base[i] + ((uintptr_t) p - a);
             }
+        }
+        // fork: L2 预留空位（排他式写回的落点），见 l2_host 的说明
+        if (l2_host != nullptr && l2_dev != 0 && (uintptr_t) p >= (uintptr_t) l2_host &&
+                (uintptr_t) p < (uintptr_t) l2_host + l2_bytes) {
+            return l2_dev + ((uintptr_t) p - (uintptr_t) l2_host);
         }
         return 0;
     }
@@ -2607,6 +2789,120 @@ struct llama_moe_cache::impl {
         return ggml_moe_cpu_recv(ctx, experts, slots, cpu_box_dev, cpu_flags);
     }
 
+    // fork: 初始化 box 路径：分配 staging（独立小块 page-locked host memory）+ box 的 header + staging 的
+    //   device 地址表，启动 CPU worker。staging 的布局见 moe_box_worker 的 area_off 说明。
+    //   box 的 buffer 只有 header 那 4 KiB：box 只搬字节、不算专家，用不到 CPU help 那 852 KiB 的数据区
+    //   （x 的副本 + job 结果，GGML_MOE_CPU_HDR 之后的 [MAX_TOK*n_embd] + [MAX_JOBS*n_embd]）。
+    void init_box() {
+        if (!box) {
+            return;
+        }
+        ggml_backend_dev_t         dev = ggml_backend_get_device(devices[0].backend);
+        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        typedef void * (*dev_ptr_t)(void *);
+        auto dev_ptr = (dev_ptr_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_buffer_device_ptr");
+        if (!hbt || !dev_ptr) {
+            LLAMA_LOG_WARN("%s: no page-locked host buffer for the box path, disabled\n", __func__);
+            box = false;
+            return;
+        }
+        const int32_t n_layer = (int32_t) layers.size();
+        const int32_t stride  = f_addr_stride;
+        if (stride <= 0 || n_layer <= 0) {
+            box = false;
+            return;
+        }
+        // fork: staging 容量不超过 f_trans：fetch_enabled 保证一层的 distinct 专家数 <= n_tokens*n_expert_used
+        //   <= f_trans，所以「一层内 box job 超过 staging 容量」在正常配置下不会发生（plan kernel 里有兜底标志）。
+        box_jobs = std::min(box_jobs, f_trans);
+        if (box_jobs <= 0) {
+            box = false;
+            return;
+        }
+        std::vector<int32_t> n_w((size_t) n_layer, 0);
+        std::vector<size_t>  w_size((size_t) n_layer*(size_t) stride, 0);
+        std::vector<size_t>  max_size((size_t) stride, 0);
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if (layers[il].ig < 0) {
+                continue;
+            }
+            const int32_t nw = (int32_t) std::min<size_t>(layers[il].experts.size(), (size_t) stride);
+            n_w[(size_t) il] = nw;
+            for (int32_t w = 0; w < nw; ++w) {
+                const size_t es = (size_t) layers[il].experts[w]->nb[2];
+                w_size[(size_t) il*(size_t) stride + (size_t) w] = es;
+                max_size[(size_t) w] = std::max(max_size[(size_t) w], es);
+            }
+        }
+        size_t total = 0;
+        std::vector<size_t> area_off((size_t) stride, 0);
+        for (int32_t w = 0; w < stride; ++w) {
+            area_off[(size_t) w] = total;
+            total += (size_t) box_jobs*max_size[(size_t) w];
+        }
+        if (total == 0) {
+            box = false;
+            return;
+        }
+        stage_buf.reset(ggml_backend_buft_alloc_buffer(hbt, total));
+        box_buf.reset(ggml_backend_buft_alloc_buffer(hbt, GGML_MOE_CPU_HDR));
+        const size_t n_tab = (size_t) box_jobs*(size_t) stride;
+        stage_tab_buf.reset(ggml_backend_buft_alloc_buffer(hbt, n_tab*sizeof(int64_t)));
+        if (!stage_buf || !box_buf || !stage_tab_buf) {
+            LLAMA_LOG_WARN("%s: no page-locked memory for the staging of the box path, disabled\n", __func__);
+            box = false;
+            return;
+        }
+        stage_base     = (uint8_t *) ggml_backend_buffer_get_base(stage_buf.get());
+        stage_dev      = dev_ptr(stage_base);
+        box_h          = (ggml_moe_cpu_box *) ggml_backend_buffer_get_base(box_buf.get());
+        box_dev        = dev_ptr(box_h);
+        stage_tab_host = (int64_t *) ggml_backend_buffer_get_base(stage_tab_buf.get());
+        stage_tab_dev  = dev_ptr(stage_tab_host);
+        if (!stage_dev || !box_dev || !stage_tab_dev) {
+            LLAMA_LOG_WARN("%s: no device address for the staging of the box path, disabled\n", __func__);
+            box = false;
+            return;
+        }
+        memset(stage_base, 0, total);
+        memset((void *) box_h, 0, GGML_MOE_CPU_HDR);
+        for (int32_t k = 0; k < box_jobs; ++k) {
+            for (int32_t w = 0; w < stride; ++w) {
+                stage_tab_host[(size_t) k*(size_t) stride + (size_t) w] =
+                    (int64_t) ((uintptr_t) stage_dev + area_off[(size_t) w] + (size_t) k*max_size[(size_t) w]);
+            }
+        }
+        auto wk = std::make_unique<moe_box_worker>();
+        wk->box          = box_h;
+        wk->stage        = stage_base;
+        wk->cap          = box_jobs;
+        wk->h_ptr        = host_ptr && !host_ptr->empty() ? host_ptr->data() : nullptr;
+        wk->h_ptr_stride = host_ptr_stride;
+        wk->h_n_expert   = host_n_expert;
+        wk->n_layer      = n_layer;
+        wk->stride       = stride;
+        wk->n_w          = std::move(n_w);
+        wk->w_size       = std::move(w_size);
+        wk->area_off     = std::move(area_off);
+        wk->max_size     = std::move(max_size);
+        wk->owner        = owner;
+        box_worker = std::move(wk);
+        box_worker->start();
+        force_box = getenv("LLAMA_MOE_FORCE_BOX") != nullptr;
+        LLAMA_LOG_WARN("%s: box path for the experts without a device address: %d staging slots, %.2f MiB of page-locked memory%s\n",
+                __func__, box_jobs, total/1048576.0,
+                force_box ? ", LLAMA_MOE_FORCE_BOX (every miss goes through the box)" : "");
+    }
+
+    // fork: 外层 llama_moe_cache 在 impl 构造之后才设 owner（见 llama_moe_cache::resize），box worker 的 L4 读入要用它。
+    void set_owner(llama_moe_cache * o) {
+        owner = o;
+        if (box_worker) {
+            box_worker->owner = o;
+        }
+    }
+
     void init_fetch() {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
         typedef void * (*dev_ptr_t)(void *);
@@ -2643,6 +2939,7 @@ struct llama_moe_cache::impl {
         }
         memset(addr, 0, n_addr*sizeof(int64_t));
         f_addr_host   = addr;
+        f_addr_dev    = addr_dev;
         f_addr_stride = n_w_stride;
 
         std::vector<int64_t> desc(16*layers.size(), 0);
@@ -2709,6 +3006,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        init_box();
         const int64_t t_bf_us = ggml_time_us();
         begin_forward_impl(/*read =*/ false);
         LLAMA_LOG_INFO("%s: the first forward is prepared in %.2f ms\n", __func__,
@@ -2758,8 +3056,45 @@ struct llama_moe_cache::impl {
         if (worker) {
             worker->wake();
         }
+        if (box_worker) {
+            box_worker->wake();
+        }
         if (fetch) {
             begin_forward_impl(/*read =*/ true);
+        }
+    }
+
+    // fork: 重建 per-expert device 地址表。排他式下 host 的落脚点每轮都在变（换入 L1 -> 作废，写回 -> 指向
+    //   L2 预留空位，L2 -> L3 -> L4 丢弃），GPU 侧零拷贝读的地址必须跟着变。
+    //   表在 page-locked host memory 里，CPU 写零成本、GPU 零拷贝读；整张重填每轮一次
+    //   （41 层 x 256 专家 x 3 张量 = 31536 项），远小于一次 PCIe 往返。
+    void rebuild_addr_table() {
+        if (!f_addr_host) {
+            return;
+        }
+        // fork: L2 预留空位可能是延迟分配的（wb_state::l2_ensure），每轮重新取一次
+        if (wb != nullptr && wb->l2_base != nullptr) {
+            l2_host  = wb->l2_base;
+            l2_bytes = (size_t) wb->l2_owner.size()*wb->slot_bytes;
+            if (l2_dev == 0) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
+                typedef void * (*dev_ptr_t)(void *);
+                auto dev_ptr = (dev_ptr_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_buffer_device_ptr");
+                if (dev_ptr) {
+                    l2_dev = (uintptr_t) dev_ptr(wb->l2_base);
+                }
+            }
+        }
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].ig < 0) {
+                continue;
+            }
+            for (int32_t e = 0; e < f_n_expert; ++e) {
+                for (size_t ip = 0; ip < layers[il].experts.size(); ++ip) {
+                    const uint8_t * h = host_expert((int32_t) il, e, (int32_t) ip);
+                    f_addr_host[((size_t) il*(size_t) f_n_expert + (size_t) e)*(size_t) f_addr_stride + ip] = (int64_t) dev_of(h);
+                }
+            }
         }
     }
 
@@ -2871,6 +3206,12 @@ struct llama_moe_cache::impl {
                     g.lru.slot_map[il][e] = s;
                     g.lru.touch(sg);
                     f_new++;
+                    // fork: 排他式：专家被 GPU 换进 L1，host 的落脚点作废、L2 / L3 预留空位归还（一个专家只有一份）。
+                    //   begin_forward_impl(read=true) 开头已经 ggml_backend_synchronize(be)，copy kernel 读完了落脚点，
+                    //   现在归还空位不会覆盖在飞 DMA 的源；submit_round 在本函数之前已经跑完，下一轮才会用到这些空位。
+                    if (wb != nullptr && wb->exclusive) {
+                        wb->release_home(key);
+                    }
                 } else if (g.lru.slot_map[il][e] == s) {
                     g.lru.touch(sg);
                     f_hit++;
@@ -3025,7 +3366,24 @@ struct llama_moe_cache::impl {
             memcpy(row, groups[layers[il].ig].lru.slot_map[il], NE*sizeof(int32_t));
             row[o_nt] = 0;
             row[o_nm] = 0;
+            // fork: box 参数写进 state row 的尾部（见 ggml_moe_fetch_state_size），GPU 侧的 plan / box_wait /
+            //   copy 直接从 state 读。op_params 只有 GGML_MAX_OP_PARAMS 字节（16 个 I32），CPU help 已经用到
+            //   p[12]，box 的 64 位地址装不下 —— 放在这里，dev_jobs 紧跟其后，CPU help 的 i_jobs 不受影响。
+            int32_t * boxp = row + o_nm + 1 + 2*f_trace;
+            if (box && box_h != nullptr && stage_tab_dev != nullptr) {
+                const uint64_t b = (uint64_t) (uintptr_t) box_dev;
+                const uint64_t t = (uint64_t) (uintptr_t) stage_tab_dev;
+                boxp[0] = (int32_t) (b & 0xffffffffu);
+                boxp[1] = (int32_t) (b >> 32);
+                boxp[2] = (int32_t) (t & 0xffffffffu);
+                boxp[3] = (int32_t) (t >> 32);
+                boxp[4] = box_jobs | (force_box ? (1 << 30) : 0);
+                boxp[5] = (int32_t) il;
+            } else {
+                memset(boxp, 0, 6*sizeof(int32_t));
+            }
         }
+        rebuild_addr_table();
         ggml_backend_tensor_set_async(be, f_state, f_host.data(), 0, ggml_nbytes(f_state));
         ggml_backend_tensor_set_async(be, f_pools, f_pool_host.data(), 0, ggml_nbytes(f_pools));
 
@@ -4790,7 +5148,7 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
     const bool want_res = resident && llama_moe_cache_resident_configured();
     if (size > 0 || want_res) {
         pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get(), wb.get()));
-        pimpl->owner = this;
+        pimpl->set_owner(this);
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -5148,7 +5506,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
 
     try {
         pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get(), wb.get()));
-        pimpl->owner = this;
+        pimpl->set_owner(this);
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -5171,7 +5529,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
 
     try {
         pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get(), wb.get()));
-        pimpl->owner = this;
+        pimpl->set_owner(this);
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -5398,6 +5756,8 @@ llama_direct_reader * llama_moe_cache::l4_reader(const std::string & path) {
 
 // fork: 排他式：从 GGUF 读 (il, w) 第 e 个专家的 [off, off+len) 字节到 out（prefill 的 padding 用）
 bool llama_moe_cache::l4_read(int32_t il, int32_t w, int64_t e, size_t off, size_t len, void * out) {
+    // fork: box 路径的 worker 线程与主线程共用 l4_readers / l4_stage，见 l4_mtx 的说明
+    std::lock_guard<std::mutex> lk(l4_mtx);
     if (!excl || model == nullptr || out == nullptr || il < 0 || il >= (int32_t) model->layers.size()) {
         return false;
     }
@@ -5426,6 +5786,8 @@ bool llama_moe_cache::l4_read(int32_t il, int32_t w, int64_t e, size_t off, size
 // 读与上传都是同步的，所以 staging（l4_stage）在返回后可以立刻复用，不会有在飞的 DMA 读它。
 void llama_moe_cache::l4_upload_at(ggml_backend_t backend, const ggml_tensor * t, ggml_tensor * dst, int32_t il, int32_t w,
                                    const std::vector<int64_t> & experts, const std::vector<size_t> & dst_off) {
+    // fork: 与 box worker 线程的 l4_read 互斥，见 l4_mtx 的说明
+    std::lock_guard<std::mutex> lk(l4_mtx);
     if (!excl || t == nullptr || dst == nullptr || experts.empty() || experts.size() != dst_off.size()) {
         return;
     }

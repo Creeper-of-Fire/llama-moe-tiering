@@ -25,6 +25,12 @@ static __device__ __forceinline__ uint64_t moe_globaltimer() {
 static __device__ unsigned long long g_cp_t0, g_cp_ns, g_cp_n;
 static __device__ unsigned int g_cp_done;
 
+// fork: box 路径的 bell 序号，device 全局计数器（见 k_moe_fetch_plan 的 box 分支）.
+//   不能用 dev_jobs[1] 递增：dev_jobs 在 per-layer 的 state row 里，各层独立从 0 开始，而 box 的 ack
+//   是全局的 —— 上一层留下的 ack 恰好等于本层的第一个序号，k_moe_box_wait 会立刻返回，copy kernel
+//   读到 staging 里上一个层的专家. 一个全局计数器保证每次 ring bell 的序号都不同.
+static __device__ unsigned int g_box_seq;
+
 struct moe_fetch_cpu_args {
     bool                      on;
     int                       zero_slot;
@@ -37,11 +43,20 @@ struct moe_fetch_cpu_args {
     int                       n_embd;
     int                       n_tok;
     int                       il;
+    // fork: box 路径的参数不在这个结构体里，也不在 op_params 里：op_params 只有 GGML_MAX_OP_PARAMS 字.
+    //   (16 个 I32)，CPU help 已经用到 p[12]，box 的 64 位地址装不下。它们在 state row 的尾.
+    //   (见 ggml_moe_fetch_state_size)，plan kernel 直接从 state 读；地址表从 desc[14] 读.
 };
+
+// fork: box 参数在 state row 里的布局：boxp[0..1] box 的 device 地址，boxp[2..3] staging 地址表.
+//   device 地址，boxp[4] staging 容量 | (force_box << 30)，boxp[5] 层号。dev_jobs 紧跟其后.
+static __device__ __forceinline__ int32_t * moe_fetch_boxp(int32_t * st, const int n_expert, const int n_trace) {
+    return st + n_expert + 1 + 2*n_trace + 1 + 2*n_trace;
+}
 
 static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const int n_ids, int32_t * __restrict__ st,
         int32_t * __restrict__ pool, const int n_expert, const int n_trace, const int tbase, const int n_trans, int32_t * __restrict__ out,
-        const bool fixed, const int n_pre_max, const moe_fetch_cpu_args cpu) {
+        const bool fixed, const int n_pre_max, const moe_fetch_cpu_args cpu, const int64_t * __restrict__ desc) {
     extern __shared__ int32_t shm[];
     __shared__ uint64_t s_t0;
     __shared__ int32_t s_pre_e[MOE_FETCH_PLAN_PRE]; // thread 0 only: ids[i]
@@ -57,12 +72,28 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     __shared__ int s_nt, s_nm, s_tr, s_nmo, s_nj;
     __shared__ int s_mo[GGML_MOE_CPU_MAX_JOBS]; // the experts of the misses (CPU help only)
     __shared__ int s_cpu[GGML_MOE_CPU_MAX_JOBS];
+    // fork: box 路径的 job：s_box_e[j] 是第 j 个 box job 的专家号，j 本身就是它的 staging slot 号.
+    //   只在 thread 0 的串行主循环里写，不需要原子操作.
+    __shared__ int s_nbox;
+    __shared__ int s_box_e[GGML_MOE_CPU_MAX_JOBS];
 
     int32_t * map   = st;
     int32_t * p_nt  = st + n_expert;
     int32_t * trace = p_nt + 1;
     int32_t * p_nm  = trace + 2*n_trace;
     int32_t * miss  = p_nm + 1;
+
+    // fork: box 路径的参数（state row 尾部，见 moe_fetch_boxp）+ 该层的 per-expert device 地址表（desc[14]）.
+    //   表项 0 = 这个专家没有 device address（L3 pageable / L4 GGUF），copy kernel 读不到它.
+    const int32_t * boxp     = moe_fetch_boxp(st, n_expert, n_trace);
+    int32_t       * dev_jobs = (int32_t *) boxp + 6; // [0] jobs, [1] bell sequence
+    const bool      box_on   = (boxp[0] | boxp[1]) != 0;
+    ggml_moe_cpu_box * box_h = (ggml_moe_cpu_box *) (uintptr_t) (((uint64_t) (uint32_t) boxp[1] << 32) | (uint32_t) boxp[0]);
+    const int       box_max   = boxp[4] & 0x3fffffff;
+    const bool      force_box = (boxp[4] >> 30) != 0;
+    const int       box_il    = boxp[5];
+    const int64_t * addr      = (const int64_t *) desc[14];
+    const int       n_w       = (int) desc[0];
 
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         owner[e] = 0x7fffffff;
@@ -71,11 +102,12 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
         }
     }
     if (threadIdx.x == 0) {
-        s_nt  = 0;
-        s_nm  = 0;
-        s_tr  = 0;
-        s_nmo = 0;
-        s_nj  = 0;
+        s_nt   = 0;
+        s_nm   = 0;
+        s_tr   = 0;
+        s_nmo  = 0;
+        s_nj   = 0;
+        s_nbox = 0;
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
@@ -180,6 +212,23 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
                     s    = cpu.zero_slot;
                     flag = MOE_FETCH_CPU;
                 } else {
+                    // fork: 查 per-expert device 地址表。表项非 0 -> 现有的 copy 路径，语义不变（copy kernel
+                    //   读的地址一定有效）；表项为 0 -> 这个专家没有 device address（L3 pageable / L4 GGUF）,
+                    //   copy kernel 读不到它，必须由 CPU worker 搬进 staging、GPU 自旋等 ack（box 路径）.
+                    //   这不是「挑哪些给 CPU」（那套是 s_cpu 的三重条件，为「CPU 算专家」设计的），是「必须给 CPU」:
+                    //   不搬就读垃圾，没有选择余地。box 的 job 上限是 staging 容量，不沿用 cpu.max_jobs.
+                    int box_j = -1;
+                    if (box_on && (force_box || addr[(size_t) e*(size_t) n_w] == 0)) {
+                        if (s_nbox < box_max) {
+                            box_j = s_nbox++;
+                            s_box_e[box_j] = e;
+                        } else {
+                            // fork: staging 溢出。fetch_enabled 保证一层的 distinct 专家数 <= n_tokens*n_expert_used
+                            //   <= f_trans，而 box_max = f_trans，所以这条分支在正常配置下走不到.
+                            //   置标志位让 host 在下一轮开头 fail loud，而不是静默读地址 0 的垃圾.
+                            box_h->flags = box_h->flags | GGML_MOE_CPU_TIMEOUT;
+                        }
+                    }
                     if (pool_top > 0) {
                         const int f = --pool_top;
                         s      = n_take < n_pre ? s_pre_p[n_take] : pool[1 + f];
@@ -193,7 +242,8 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
                     }
                     const int m = s_nm++;
                     if (m < n_trace) {
-                        miss[2*m + 0] = e;
+                        // fork: 负的源索引 = staging slot（-1 - box_j），copy kernel 据此换源.
+                        miss[2*m + 0] = box_j >= 0 ? -(1 + box_j) : e;
                         miss[2*m + 1] = s;
                     }
                 }
@@ -232,6 +282,38 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
             pool[0] = 0;
         }
     }
+    // fork: box 路径：把本层的 (专家, staging slot) 写进 box，ring bell。CPU worker 收到后把专家.
+    //   L3 / L4 搬进 staging 的对应 slot，然后 ack；k_moe_box_wait 在 copy kernel 之前等这个 ack.
+    //   握手协议与 CPU help 完全一样（req / ack / il / n_jobs / job_e / job_i），数据区一个字节都不用:
+    //   box 只搬字节、不算专家，所以 box 的 buffer 只有 header 那 4 KiB（CPU help 的 box 要 852 KiB 的 x 副本 + 结果）.
+    //   dev_jobs（state row 末尾的两个 I32：job 数 + bell 序号）与 CPU help 共用，两条路径互斥.
+    if (box_on) {
+        if (threadIdx.x == 0) {
+            const int nb = min(s_nbox, box_max);
+            if (nb == 0) {
+                dev_jobs[0] = 0; // 本层没有 box job：k_moe_box_wait 读一次就返.
+            } else {
+                volatile ggml_moe_cpu_box * b = box_h;
+                for (int j = 0; j < nb; ++j) {
+                    b->job_i[j] = j;          // staging slot
+                    b->job_e[j] = s_box_e[j]; // expert
+                }
+                __threadfence_system();
+                // fork: 全局唯一的 bell 序号（见 g_box_seq）. 只有 thread 0 走到这里，原子加一.
+                const uint32_t seq = atomicAdd(&g_box_seq, 1u) + 1u;
+                dev_jobs[0] = nb;
+                dev_jobs[1] = (int32_t) seq;
+                b->il     = box_il;
+                b->n_jobs = nb;
+                b->n_used = 0;
+                b->n_tok  = 0;
+                b->n_embd = 0;
+                __threadfence_system();
+                b->req = seq;
+            }
+        }
+        return;
+    }
     if (!cpu.on) {
         return;
     }
@@ -244,7 +326,6 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
             bx[k] = cpu.x[k];
         }
     }
-    int32_t * dev_jobs = st + n_expert + 1 + 2*n_trace + 1 + 2*n_trace; // [0] jobs, [1] bell sequence
     if (nj == 0) {
         // no job: nothing crosses PCIe
         if (threadIdx.x == 0) {
@@ -304,7 +385,18 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     }
 }
 
-static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const int64_t * __restrict__ desc) {
+// fork: miss entry 的源地址。miss[2*m + 0] >= 0 是专家号，查该层的 per-expert device 地址表（desc[14]）;
+//   < 0 是 staging slot（plan kernel 写的 -(1 + box_j)），查 staging 的静态地址表.
+//   两张表分开：per-expert 表随 host 落脚点变化（forward 之间由 host 重建），staging 的表是静态的.
+static __device__ __forceinline__ const void * moe_fetch_src(const int64_t * addr, const int64_t * stage_tab,
+        const int k, const int n_w, const int w) {
+    const int64_t * tab = k < 0 ? stage_tab : addr;
+    const int      idx = k < 0 ? -1 - k : k;
+    return (const void *) tab[(size_t) idx*(size_t) n_w + (size_t) w];
+}
+
+static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const int64_t * __restrict__ desc,
+        const int32_t * __restrict__ st, const int n_expert, const int n_trace) {
     const int n_miss = p_nm[0];
     if (n_miss == 0) {
         return;
@@ -314,6 +406,9 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
     }
     const int32_t * miss = p_nm + 1;
     const int n_w = (int) desc[0];
+    // fork: staging 的 device 地址表在 state row 尾部（box 参数的第 2、3 个 I32），见 moe_fetch_boxp.
+    const int32_t * boxp = moe_fetch_boxp(const_cast<int32_t *>(st), n_expert, n_trace);
+    const int64_t * stage_tab = (const int64_t *) (uintptr_t) (((uint64_t) (uint32_t) boxp[3] << 32) | (uint32_t) boxp[2]);
     // fork: per-expert address table (desc[14]) replaces the old "base + e*size" arithmetic
     //   主机内存里第 e 个专家的地址不再用 base + e*size 算，因为那假设一层的专家在主机内存里连续存放 (contiguous)
     //   热专家放锁页内存、冷专家放 pageable 内存之后这个假设不成立，所以改为查 desc[14] 指向的地址表 (table lookup)
@@ -338,7 +433,7 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
             w++;
         }
         const int64_t size = desc[2 + 3*w];
-        const uint4 * src = (const uint4 *) addr[miss[2*m + 0]*n_w + w];
+        const uint4 * src = (const uint4 *) moe_fetch_src(addr, stage_tab, miss[2*m + 0], n_w, w);
         uint4       * dst = (uint4 *)       ((uint8_t *)       desc[3 + 3*w] + (int64_t) miss[2*m + 1]*size);
         dst[r] = src[r];
     }
@@ -356,13 +451,48 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
         for (int m = 0; m < n_miss; ++m) {
             for (int w = 0; w < n_w; ++w) {
                 const int64_t size = desc[2 + 3*w];
-                const uint8_t * src = (const uint8_t *) addr[miss[2*m + 0]*n_w + w];
+                const uint8_t * src = (const uint8_t *) moe_fetch_src(addr, stage_tab, miss[2*m + 0], n_w, w);
                 uint8_t       * dst = (uint8_t *)       desc[3 + 3*w] + (int64_t) miss[2*m + 1]*size;
                 for (int64_t i = (size/16)*16 + threadIdx.x; i < size; i += blockDim.x) {
                     dst[i] = src[i];
                 }
             }
         }
+    }
+}
+
+// fork: box 路径的等待：等 CPU worker 把本层的 box job 搬进 staging 之后 ack.
+//   只保留 k_moe_cpu_recv 的前半段（等 ack），不做任何数据搬运 —— box 的专家由 k_moe_fetch_copy 从 staging
+//   的 device 地址零拷贝读走，这个 kernel 只负责把流水线的顺序卡在 copy kernel 之前.
+//   2 s TDR 保护（Windows 在 2 秒后重置驱动）与 __nanosleep(200) 退避照抄 k_moe_cpu_recv.
+static __global__ void k_moe_box_wait(const int32_t * __restrict__ st, const int n_expert, const int n_trace) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const int32_t * boxp = moe_fetch_boxp(const_cast<int32_t *>(st), n_expert, n_trace);
+    if ((boxp[0] | boxp[1]) == 0) {
+        return; // box 路径没.
+    }
+    const int32_t * dev_jobs = boxp + 6;
+    const int nj = dev_jobs[0];
+    if (nj <= 0) {
+        return;
+    }
+    ggml_moe_cpu_box * box = (ggml_moe_cpu_box *) (uintptr_t) (((uint64_t) (uint32_t) boxp[1] << 32) | (uint32_t) boxp[0]);
+    volatile ggml_moe_cpu_box * b = box;
+    const uint32_t want = (uint32_t) dev_jobs[1];
+    const long long t0 = clock64();
+    for (;;) {
+        if (b->ack == want) {
+            __threadfence_system();
+            return;
+        }
+        // about 1-2 s at the GPU clock: never hang the GPU (Windows resets the driver after 2 s)
+        if (clock64() - t0 > 2000000000LL) {
+            b->flags = b->flags | GGML_MOE_CPU_TIMEOUT;
+            return;
+        }
+        __nanosleep(200);
     }
 }
 
@@ -405,7 +535,12 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     static const int plan_pre = getenv("GGML_MOE_FETCH_PLAN_PRE") ? atoi(getenv("GGML_MOE_FETCH_PLAN_PRE")) : MOE_FETCH_PLAN_PRE;
     k_moe_fetch_plan<<<1, 256, 2*n_expert*sizeof(int32_t), stream>>>((const int32_t *) ids->data, n_ids, st, (int32_t *) pool->data,
             n_expert, n_trace, tbase, n_trans, (int32_t *) dst->data, getenv("GGML_MOE_FETCH_FIXED") != nullptr,
-            plan_pre < 0 ? 0 : (plan_pre > MOE_FETCH_PLAN_PRE ? MOE_FETCH_PLAN_PRE : plan_pre), cpu);
+            plan_pre < 0 ? 0 : (plan_pre > MOE_FETCH_PLAN_PRE ? MOE_FETCH_PLAN_PRE : plan_pre), cpu, (const int64_t *) desc->data);
+    CUDA_CHECK(cudaGetLastError());
+
+    // fork: box 路径：等 CPU worker 把本层的 box job 搬进 staging 之后，再让 copy kernel 去读 staging.
+    //   无条件发射：box 参数在 state row 尾部，没有 box job 的层这个 kernel 读一次 dev_jobs[0] 就返回，代价可以忽略.
+    k_moe_box_wait<<<1, 32, 0, stream>>>(st, n_expert, n_trace);
     CUDA_CHECK(cudaGetLastError());
 
     static const bool nocopy = getenv("GGML_MOE_FETCH_NOCOPY") != nullptr; // measurement only: wrong outputs
@@ -413,7 +548,7 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         return;
     }
     const int32_t * p_nm = st + n_expert + 1 + 2*n_trace;
-    k_moe_fetch_copy<<<FETCH_COPY_BLOCKS, 256, 0, stream>>>(p_nm, (const int64_t *) desc->data);
+    k_moe_fetch_copy<<<FETCH_COPY_BLOCKS, 256, 0, stream>>>(p_nm, (const int64_t *) desc->data, st, n_expert, n_trace);
     CUDA_CHECK(cudaGetLastError());
 }
 
