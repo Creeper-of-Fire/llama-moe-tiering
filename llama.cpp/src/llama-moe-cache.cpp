@@ -2889,6 +2889,23 @@ struct llama_moe_cache::impl {
             f_trace_fwd++;
             if (heat) {
                 heat->gpu_fwd++;
+                // fork: fetch 路径的专家热度。原来的计数点在 impl::copy（host-side slot map）与 CPU help 里，
+                //   decode 走 fetch GPU-side lookup 时一个都不累加 —— 实测 LLAMA_MOE_HEAT_STATS 落盘的文件
+                //   全是 0。f_state 刚刚读回 host，trace 里就是本轮每层的 (专家, slot) 选择。
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    if (layers[il].ig < 0) {
+                        continue;
+                    }
+                    const int32_t * row   = &f_host[(size_t) il*(size_t) f_row];
+                    const int32_t   n_t   = std::min(row[NE], (int32_t) f_trace);
+                    const int32_t * trace = row + NE + 1;
+                    for (int32_t t = 0; t < n_t; ++t) {
+                        const int32_t ex = trace[2*(size_t) t];
+                        if (ex >= 0 && ex < NE) {
+                            heat->gpu[(size_t) il*(size_t) NE + (size_t) ex]++;
+                        }
+                    }
+                }
             }
         }
         const int64_t p_t1 = prof_every > 0 ? ggml_time_us() : 0;
@@ -3263,6 +3280,19 @@ struct llama_moe_cache::impl {
                 }
                 LLAMA_LOG_WARN("moe_cache_cpu: per job: quantize x %.1f us, gate/up %.1f us, swiglu %.1f us, down %.1f us\n",
                         nj ? (double) tt[0]/nj : 0.0, nj ? (double) tt[1]/nj : 0.0, nj ? (double) tt[2]/nj : 0.0, nj ? (double) tt[3]/nj : 0.0);
+            }
+            // fork: box worker 的统计（原来的打印只覆盖 CPU help 的 worker）。st_l4 是它从 GGUF 读盘的
+            //   专家数 —— 排他式下 host 不装全集，L4 miss 走 box 读盘（1-3 ms 一次），这个数直接决定 decode
+            //   被拖慢多少，之前从来没被打印过。
+            if (box_worker) {
+                const uint64_t bnr = box_worker->st_req.exchange(0), bnj = box_worker->st_jobs.exchange(0),
+                               bus = box_worker->st_us.exchange(0),  bmx = box_worker->st_max_us.exchange(0),
+                               bl4 = box_worker->st_l4.exchange(0);
+                LLAMA_LOG_WARN("moe_cache_box: %llu requests, %.2f jobs per request, %.1f us per request (max %llu us), "
+                               "%llu of the jobs read from L4 (%.1f%%), %.1f us per L4 read\n",
+                        (unsigned long long) bnr, bnr ? (double) bnj/bnr : 0.0, bnr ? (double) bus/bnr : 0.0,
+                        (unsigned long long) bmx, (unsigned long long) bl4, bnj ? 100.0*bl4/bnj : 0.0,
+                        bl4 ? (double) bus/bl4 : 0.0);
             }
             f_hit = f_new = f_tr = f_evict = f_mismatch = f_calls = f_cpu = 0; f_forwards = 0; f_admit = f_admit_dup = 0;
         }
@@ -4004,6 +4034,22 @@ void llama_moe_cache::wb_state::submit_round(impl * im, int32_t force_n, int32_t
         ggml_backend_event_record(wb_event, wb_backend);
         pend_active = true;
         rounds_with_wb++;
+    }
+    // fork: 写回量的实测（LLAMA_MOE_WB_PROF=N：每 N 轮打印一次）。log_stats() 只在析构时跑，server 被强杀
+    //   就什么都拿不到 —— 而写回是排他式独有的 D2H 流量，它占的 PCIe 带宽直接决定 decode 被拖慢多少。
+    {
+        static int64_t wbprof_n = 0, wbprof_sub = 0;
+        static const int64_t wbprof_every = getenv("LLAMA_MOE_WB_PROF") ? atoll(getenv("LLAMA_MOE_WB_PROF")) : 0;
+        if (wbprof_every > 0) {
+            wbprof_n++;
+            wbprof_sub += submitted;
+            if (wbprof_n % wbprof_every == 0) {
+                LLAMA_LOG_WARN("wb-stat: %lld rounds | %.2f experts written back per round | %.2f MiB per round D2H\n",
+                        (long long) wbprof_n, (double) wbprof_sub/wbprof_n,
+                        (double) wbprof_sub*(double) slot_bytes/1048576.0/wbprof_n);
+                wbprof_n = wbprof_sub = 0;
+            }
+        }
     }
 
     // fork: host 锁页空位的独立水位：每层低于水位就把该层最冷的锁页专家扔到 pageable 空位。各管各的 ——
@@ -5402,9 +5448,28 @@ ggml_tensor * llama_moe_cache::cpu_recv(ggml_context * ctx, ggml_tensor * expert
 // fork: 一轮的边界（见 wb_state 的说明）：等上一轮的写回 event -> 转正 / 作废暂存 -> 按 L1 free slot
 // 的富余提交本轮的批量写回。fetch 关闭时 begin_forward_impl 不跑，这一轮仍然要做。
 void llama_moe_cache::begin_forward() {
+    // fork: 写回这一段（begin_round + submit_round）不在 impl 的 fwd-prof 计时范围里，而它是排他式独有的
+    //   （包含式的基线没有写回）。LLAMA_MOE_FWD_PROF=N 时一并打印，与 impl 的分段对账。
+    static const int64_t wb_prof_every = getenv("LLAMA_MOE_FWD_PROF") ? atoll(getenv("LLAMA_MOE_FWD_PROF")) : 0;
+    static int64_t wb_prof_n = 0, wb_prof_round = 0, wb_prof_submit = 0;
+    const int64_t wb_t0 = wb_prof_every > 0 ? ggml_time_us() : 0;
     if (wb && wb->enabled && pimpl) {
         wb->begin_round(pimpl.get());
+        const int64_t wb_t1 = wb_prof_every > 0 ? ggml_time_us() : 0;
         wb->submit_round(pimpl.get());
+        if (wb_prof_every > 0) {
+            wb_prof_round  += wb_t1 - wb_t0;
+            wb_prof_submit += ggml_time_us() - wb_t1;
+        }
+    }
+    if (wb_prof_every > 0) {
+        wb_prof_n++;
+        if (wb_prof_n % wb_prof_every == 0) {
+            LLAMA_LOG_WARN("wb-prof: %lld rounds | begin_round %.1f us | submit_round %.1f us | total %.1f us per round\n",
+                    (long long) wb_prof_n, (double) wb_prof_round/wb_prof_n, (double) wb_prof_submit/wb_prof_n,
+                    (double) (wb_prof_round + wb_prof_submit)/wb_prof_n);
+            wb_prof_n = wb_prof_round = wb_prof_submit = 0;
+        }
     }
     if (pimpl) {
         pimpl->begin_forward();
