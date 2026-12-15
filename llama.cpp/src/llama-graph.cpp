@@ -1592,11 +1592,35 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
           ggml_tensor * w_s,
-          ggml_tensor * slots) const {
+          ggml_tensor * slots,
+                  int   il) const {
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id(ctx0, w, cur, ids) :
         ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur, slots);
+
+    // fork: fail loud —— 排他式下这条 op 的 src0 是 host 专家张量（auto_resident 不存在，或这一层在 auto_resident 里没有
+    //   binding），它只有一种合法的执行方式：由 scheduler 拷进 staging ring（sched_copy_experts），GPU 读显存里
+    //   的副本。落到任何直接读 host 张量的 backend 上都是错的：CPU 的 mul_mat_id 用 src0->data + e*nb[2]
+    //   定位专家，而排他式下 host slot 按热度顺序填（物理 slot i 存专家 order[i]）且只装一部分专家，这个算术
+    //   既读错专家（e 落在已装的范围内）也越界（e 超出已装的范围）。
+    //   scheduler 自己不会拦住这件事：GGML_OP_OFFLOAD_MIN_BATCH（默认 32）以下的小 batch 不触发 CUDA 的
+    //   offload，MoE_Expert_Host 这个 buft 又不被 CUDA 的 supports_buft 识别，于是整层被丢给 CPU —— 不报错、
+    //   不警告。所以这里显式钉在 GPU 上，钉不住就 abort：自动回退在这里等于静默失败，CPU 算 MoE 层不是这个
+    //   fork 的选项（LLAMA_MOE_CPU 那条 lane 已被否决）。运行期的另一半校验见 LLAMA_MOE_VERIFY_STAGING。
+    if (slots == nullptr && moe_cache != nullptr && il >= 0 && !moe_cache->host_layout_identity(il)) {
+        ggml_backend_t gpu = moe_cache->device_backend();
+        if (gpu == nullptr) {
+            GGML_ABORT("layer %d: the exclusive layout needs a GPU backend to stage the host experts, "
+                       "this context has none", il);
+        }
+        if (!ggml_backend_supports_op(gpu, res)) {
+            GGML_ABORT("layer %d: no GPU backend supports this MoE op, so the scheduler would fall back to a "
+                       "backend that reads the host expert tensor directly, which is invalid under the "
+                       "exclusive layout", il);
+        }
+        ggml_backend_sched_set_tensor_backend(sched, res, gpu);
+    }
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -2247,7 +2271,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s, slots); // [n_ff*2, n_expert_used, n_tokens]
+        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s, slots, il); // [n_ff*2, n_expert_used, n_tokens]
         cb(gate_up, "ffn_moe_gate_up", il);
 
         if (up_exps_s) {
@@ -2266,7 +2290,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s, slots); // [n_ff, n_expert_used, n_tokens]
+        up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s, slots, il); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2279,7 +2303,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s, slots); // [n_ff, n_expert_used, n_tokens]
+            cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s, slots, il); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -2380,7 +2404,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s, slots); // [n_embd, n_expert_used, n_tokens]
+    experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s, slots, il); // [n_embd, n_expert_used, n_tokens]
     if (moe_cpu) {
         experts = moe_cache->cpu_recv(ctx0, experts, slots);
         cb(experts, "ffn_moe_down_cpu", il);
@@ -2470,25 +2494,6 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     }
     if (moe_cache == nullptr) {
         return nullptr;
-    }
-
-    // the experts of a resident layer stay in VRAM for good: the slot of an expert is the expert itself,
-    // so they are read from the cache without a host lookup and without any PCIe traffic
-    if (moe_cache->is_resident(il)) {
-        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
-            if (w != nullptr && moe_cache->get_experts(w) == nullptr) {
-                return nullptr;
-            }
-        }
-        ggml_tensor * ids = selected_experts;
-        if (!ggml_is_contiguous(ids)) {
-            ids = ggml_cont(ctx0, ids);
-        }
-        ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
-        ggml_tensor * slots = ggml_reshape_2d(ctx0, ids, selected_experts->ne[0], selected_experts->ne[1]);
-        ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
-        cb(slots, "ffn_moe_slots_resident", il);
-        return slots;
     }
 
     // GPU-side lookup: no host slot map, so no split and no copy callback for this layer

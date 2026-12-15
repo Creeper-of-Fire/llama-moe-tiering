@@ -1090,12 +1090,14 @@ struct llm_graph_context {
 
     // do mat_mul_id, while optionally apply lora and per-expert scale
     // if slots is set, the experts are read from the MoE cache at these slots (see build_moe_cache_slots)
+    // il: the layer of w, used to keep the op off a backend that would read the host experts directly (-1: not a MoE layer)
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
               ggml_tensor * w_s   = nullptr,
-              ggml_tensor * slots = nullptr) const;
+              ggml_tensor * slots = nullptr,
+                      int   il    = -1) const;
 
     ggml_tensor * build_norm(
              ggml_tensor * cur,

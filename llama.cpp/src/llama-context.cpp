@@ -98,6 +98,24 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// fork: 这个模型有没有把专家放在 host。41 层全走热度分层之后所有 MoE 层都是。
+// 判据必须是「模型有 host 专家」而不是「这个 context 开了 cache」：MTP draft context 的
+// cparams.moe_cache_size = 0（speculative.cpp 里写着「the MoE cache is only used by the target context」），
+// 但它同样要跑 MoE 层 —— 没有 moe cache 对象，prefill 的 staging ring 就会退回「整张量在 host 连续」的
+// 算术，而排他式下 host 只装「全集 - L1」，越界读直接 cudaMemcpyAsync invalid argument。
+static bool llama_model_has_host_experts(const llama_model & model) {
+    for (const llama_layer & layer : model.layers) {
+        for (const ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+            if (t != nullptr && t->buffer != nullptr &&
+                    ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                    ggml_backend_buffer_is_host(t->buffer)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -552,32 +570,27 @@ llama_context::llama_context(
         }
 
         // fork: the experts must be page-locked whether there is a MoE cache or not: the prefill
-        // streams them through the staging ring (FSDP/ZeRO-3 style) and never reads the cache banks.
+        // streams them through the staging ring (FSDP/ZeRO-3 style) and reads the auto_resident storage
+        // only for the experts it already holds.
         // the pin used to be a side effect of the constructor of the cache, so a run with
         // --moe-cache-mib 0 uploaded the experts from unpinned memory: 3.7 GB/s instead of 28 GB/s.
         llama_moe_cache::pin_host_experts(model, backend_ptrs, pinned_experts);
 
         const char * keep_env = getenv("LLAMA_MOE_CACHE_PREFILL_KEEP");
-        const char * res_env  = getenv("LLAMA_MOE_RESIDENT");
-        const char * res_mib  = getenv("LLAMA_MOE_RESIDENT_MIB");
         const bool keep_init  = keep_env && atoi(keep_env) != 0;
-        const bool has_res    = (!res_env || atoi(res_env) != 0) &&
-                                ((res_env && atoi(res_env) > 0) || (res_mib && atoll(res_mib) > 0));
-        if (cparams.moe_cache_size > 0 || has_res) {
-            // fork: during prefill, the MoE layers stream through the 3-slot staging ring and do not
-            // read from the dynamic cache banks, so defer dynamic bank allocation until decode unless
-            // LLAMA_MOE_CACHE_PREFILL_KEEP=1. persistent resident layers are built at init; releasable
-            // prefill-only resident layers are built on demand for multi-ubatch prefills.
-            // fork: PREFILL_KEEP=1 时 banks 在 init 就按 cparams.moe_cache_size 建好并且全程固定（prefill 和
-            // decode 都不释放），所以它天然不会超过 --moe-cache-mib-max 的上限，不需要额外封顶。
+        // fork: 模型有 host 专家就必须有 moe cache 对象（见 llama_model_has_host_experts 的说明）：
+        // size 传 0 = 不建 auto_resident，行为与「这个 context 没开 cache」完全一致，只是让 staging ring 能查
+        // per-expert host 指针表并从 GGUF 补读 L4。
+        if (cparams.moe_cache_size > 0 || llama_model_has_host_experts(model)) {
+            // fork: 启动期不建 auto_resident：warmup 的 decode 会把整块空闲显存吃成常驻 VRAM，第一个 prompt
+            // 之前进程的 commit 会跳涨一个常驻区的大小。auto_resident 在第一次 prompt 之后才建（见 decode 里
+            // 的 sched_shrink / moe_cache_fit_to_free）。
+            // fork: LLAMA_MOE_CACHE_PREFILL_KEEP=1 时 auto_resident 在 init 就按 cparams.moe_cache_size 建好并且
+            // 全程固定（prefill 和 decode 都不释放），所以它天然不会超过 --moe-cache-mib-max 的上限，不需要额外封顶。
             moe_cache = std::make_unique<llama_moe_cache>(
                     model, backend_ptrs, backend_buft,
                     keep_init ? cparams.moe_cache_size : 0,
-                    &pinned_experts,
-                    /*resident =*/ false);
-            if (has_res && !moe_cache->resident_released()) {
-                moe_cache->resize(keep_init ? cparams.moe_cache_size : 0, /*resident =*/ true);
-            }
+                    &pinned_experts);
         }
 
         // fork: the PLE n-gram look-ahead. only models with a per-layer token embedding table have one.
@@ -977,15 +990,14 @@ bool llama_context::sched_shrink(bool fit_moe_cache) {
     return true;
 }
 
-// fork: the banks of the MoE cache are the one copy of the experts that the decode reads from the device, so
+// fork: the auto_resident storage of the MoE cache is the one copy of the experts that the device reads, so
 // their size is not a constant: it is whatever the phase that is running does not need.
-// the graphs hold views of the banks, hence the invalidation below: rebuilding the banks moves the views.
-bool llama_context::moe_cache_resize(size_t size, bool resident) {
+// the graphs hold views of the auto_resident storage, hence the invalidation below: rebuilding it moves the views.
+bool llama_context::moe_cache_resize(size_t size) {
     if (!moe_cache || !sched) {
         return false;
     }
-    const bool want_res = resident && moe_cache->resident_configured();
-    if (moe_cache->size() == size && moe_cache->has_resident() == want_res) {
+    if (moe_cache->size() == size) {
         return true;
     }
 
@@ -1000,15 +1012,15 @@ bool llama_context::moe_cache_resize(size_t size, bool resident) {
     graph_cache.clear();
 
     const size_t size_before = moe_cache->size();
-    const bool ok = moe_cache->resize(size, resident);
-    LLAMA_LOG_INFO("%s: MoE cache banks %.2f MiB -> %.2f MiB (res=%d) in %.2f ms%s\n", __func__,
-            size_before/1024.0/1024.0, moe_cache->size()/1024.0/1024.0, moe_cache->has_resident() ? 1 : 0,
+    const bool ok = moe_cache->resize(size);
+    LLAMA_LOG_INFO("%s: MoE cache auto_resident %.2f MiB -> %.2f MiB in %.2f ms%s\n", __func__,
+            size_before/1024.0/1024.0, moe_cache->size()/1024.0/1024.0,
             (ggml_time_us() - t_start_us)/1000.0, ok ? "" : " (FAILED)");
 
     return ok;
 }
 
-// fork: grow the banks into the free VRAM, keeping a margin for the small allocations of the decode,
+// fork: grow the auto_resident storage into the free VRAM, keeping a margin for the small allocations of the decode,
 // capped by the hard limit of --moe-cache-mib-max (cparams.moe_cache_size)
 bool llama_context::moe_cache_fit_to_free() {
     // fork: LLAMA_MOE_CACHE_GROW_MARGIN_MIB 已退役，margin 改由 --moe-cache-mib-margin 驱动。
@@ -1026,16 +1038,11 @@ bool llama_context::moe_cache_fit_to_free() {
         return false;
     }
 
-    // release prefill-only resident layers before measuring free VRAM so decode gets the whole budget
-    const bool keep_res = moe_cache->resident_configured() && !moe_cache->resident_released();
-    if (moe_cache->has_resident() && !keep_res) {
-        moe_cache_resize(0, false);
-    }
     if (cparams.moe_cache_size == 0) {
         return false;
     }
 
-    // fork: banks 已经顶到 --moe-cache-mib-max（LLAMA_MOE_CACHE_PREFILL_KEEP=1 时启动就是这样），
+    // fork: auto_resident 已经顶到 --moe-cache-mib-max（LLAMA_MOE_CACHE_PREFILL_KEEP=1 时启动就是这样），
     // 没有可增长的余地：直接返回。不打 capped 日志（那会让人以为发生了截断，而 decode 期间每个 forward
     // 都会走到这里），也省掉一次 ggml_backend_dev_memory()。
     // 注意这跟上面的 moe_cache_size == 0 不是一回事：那是禁用 cache，这是已经满了。
@@ -1060,7 +1067,7 @@ bool llama_context::moe_cache_fit_to_free() {
     }
 
     if (free_max <= margin || free_max - margin < (size_t) 256*1024*1024) {
-        // fork: 用户明明要了 cache（cparams.moe_cache_size > 0，== 0 的情况上面已经返回），banks 却因为
+        // fork: 用户明明要了 cache（cparams.moe_cache_size > 0，== 0 的情况上面已经返回），auto_resident 却因为
         // margin 停在 0，整个 decode 的专家都要走 PCIe。这是配置问题而不是正常状态，所以 fail loud。
         // 不做「按 max 兜底」：margin 设大本身就是「给别的留这么多」的意图，悄悄兜底会吃掉这个意图。
         // fork: decode 期间每个 forward 都会走到这里（sched_shrink 也会调），真实负载是 4.2k–7.3k token，
@@ -1068,7 +1075,7 @@ bool llama_context::moe_cache_fit_to_free() {
         static bool margin_error_logged = false;
         if (!margin_error_logged) {
             margin_error_logged = true;
-            LLAMA_LOG_ERROR("%s: %.2f MiB free, %.2f MiB of margin: the banks stay at %.2f MiB (%s)\n", __func__,
+            LLAMA_LOG_ERROR("%s: %.2f MiB free, %.2f MiB of margin: the auto_resident stays at %.2f MiB (%s)\n", __func__,
                     free_max/1024.0/1024.0, margin/1024.0/1024.0, moe_cache->size()/1024.0/1024.0,
                     free_max <= margin ? "the margin is larger than the free VRAM"
                                        : "less than 256 MiB would be left after the margin");
@@ -1076,18 +1083,18 @@ bool llama_context::moe_cache_fit_to_free() {
         return false;
     }
 
-    // fork: 目标值被 --moe-cache-mib-max 封顶：banks = min(现有 + 空闲 - margin, 上限)
+    // fork: 目标值被 --moe-cache-mib-max 封顶：auto_resident = min(现有 + 空闲 - margin, 上限)
     const size_t want   = moe_cache->size() + free_max - margin;
     const size_t target = std::min(want, cparams.moe_cache_size);
     const bool   capped = want > cparams.moe_cache_size;
 
     // fork: 上限有没有生效要明说，否则用户看不出自己设的 --moe-cache-mib-max 起没起作用
-    LLAMA_LOG_INFO("%s: %.2f MiB free, the banks grow from %.2f MiB into %.2f MiB (margin %.2f MiB, max %.2f MiB): %s\n",
+    LLAMA_LOG_INFO("%s: %.2f MiB free, the auto_resident grows from %.2f MiB into %.2f MiB (margin %.2f MiB, max %.2f MiB): %s\n",
             __func__, free_max/1024.0/1024.0, moe_cache->size()/1024.0/1024.0, target/1024.0/1024.0,
             margin/1024.0/1024.0, cparams.moe_cache_size/1024.0/1024.0,
             capped ? "capped by --moe-cache-mib-max" : "the max was not reached, the free VRAM decides the size");
 
-    return moe_cache_resize(target, keep_res);
+    return moe_cache_resize(target);
 }
 
 void llama_context::synchronize() {
@@ -2199,10 +2206,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
-    // fork: release the dynamic MoE cache banks before prefill so the prompt phase only holds the
-    // 3-slot staging ring, compute buffers, and optional prefill-resident layers instead of keeping an
-    // idle decode bank in VRAM.
-    static const bool prefill_keep = getenv("LLAMA_MOE_CACHE_PREFILL_KEEP") && atoi(getenv("LLAMA_MOE_CACHE_PREFILL_KEEP")) != 0;
+    // fork: 排他式下 L1（auto_resident）是专家的唯一副本：释放它必须先 flush_all 把全部专家 D2H 写回
+    // L2 / L3，prefill 跑完再从 host 读回 staging ring —— 一次纯往返（实测 6103 个专家 = 11.1 GiB，反推
+    // 只有 3.6 GB/s，而 D2H 峰值 25 GB/s）。auto_resident（旧名 banks）覆盖到模型的一部分之后它已经不是
+    // 「decode 专属的动态 cache」而是常驻 VRAM，prefill 直接读它：命中的专家由
+    // llama_moe_cache::copy_experts 从 auto_resident D2D 拷进 staging ring（零 PCIe），miss 的才从 host
+    // 上传。所以 prefill 不再释放 auto_resident。
+    // LLAMA_MOE_CACHE_PREFILL_RELEASE=1 恢复旧行为（prefill 前把它缩到 0），只用于 A/B 对照。
+    static const bool prefill_release = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_PREFILL_RELEASE");
+        return env && atoi(env) != 0;
+    }();
+    // fork: LLAMA_MOE_CACHE_PREFILL_KEEP 是上一版的「prefill 保留 banks」开关，现在这就是默认行为。
+    // 这里只解析一次并说明，不让它静默改变行为：要恢复旧行为请用 LLAMA_MOE_CACHE_PREFILL_RELEASE=1。
+    [[maybe_unused]] static const bool prefill_keep = []() {
+        if (const char * env = getenv("LLAMA_MOE_CACHE_PREFILL_KEEP")) {
+            LLAMA_LOG_WARN("llama_context::decode: LLAMA_MOE_CACHE_PREFILL_KEEP=%s no longer changes anything "
+                           "here: the prefill keeps the auto_resident storage by default, use "
+                           "LLAMA_MOE_CACHE_PREFILL_RELEASE=1 for the old behaviour\n", env);
+        }
+        return true;
+    }();
     // fork: the threshold between the two paths. the prefill path unloads the cache and streams the experts
     // of the batch over PCIe (the bulk upload, ~28 GB/s), the cache path keeps the cache and splits the batch
     // into small ubatches that the MoE cache serves (the per expert fetch, ~3.7 GB/s). the predictor is the
@@ -2227,7 +2251,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }();
 
     bool moe_cache_path = false;
-    if (n_tokens_all > 8 && moe_cache && !prefill_keep) {
+    if (n_tokens_all > 8 && moe_cache) {
         const double rate = moe_cache->miss_rate();
         // the number of new tokens that are expected to miss the cache
         const double predicted = (double) n_tokens_all * rate;
@@ -2242,10 +2266,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         __func__, (long long) n_tokens_all, moe_cache_path ? "cache" : "prefill");
             }
         }
-        if (!moe_cache_path) {
-            const bool want_res = moe_cache->resident_configured();
-            if (moe_cache->size() > 0 || moe_cache->has_resident() != want_res) {
-                moe_cache_resize(0, want_res);
+        // fork: prefill 不再释放 auto_resident（见上面 prefill_release 的说明）：staging ring 的 fast path
+        // 会用 copy_experts 把命中的专家从 auto_resident D2D 拷过去，只有 miss 的才走 PCIe。只有显式要求
+        // 旧行为时（LLAMA_MOE_CACHE_PREFILL_RELEASE=1）才在 prefill 前把它缩到 0。
+        if (!moe_cache_path && prefill_release) {
+            if (moe_cache->size() > 0) {
+                moe_cache_resize(0);
             }
         }
     }
@@ -2262,16 +2288,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // sched_reserve() on the first prompt, and allocated by the graph itself on the later ones
         sched_pp_buffers = true;
     } else if (!cparams.warmup && sched_had_prefill) {
-        // fork: the gate is the prefill, not the state of the banks. the warmup of the server decodes a
-        // couple of tokens: the banks do not exist yet at that moment, and a bank that does not exist yet
-        // must not be built, or the whole free VRAM is taken by the banks before the first prompt and the
-        // commit of the process jumps by the size of the banks. the banks are built after the first prompt,
-        // when the buffers of the prompt phase are released and their VRAM becomes free.
-        // fork: the cache path keeps the banks as they are: a resize would rebuild them and wipe their LRU,
-        // so the experts that are already in VRAM would be lost and the next request would miss them all
+        // fork: the gate is the prefill, not the state of the auto_resident storage. the warmup of the server
+        // decodes a couple of tokens: the auto_resident storage does not exist yet at that moment, and one that
+        // does not exist yet must not be built, or the whole free VRAM is taken by it before the first prompt and
+        // the commit of the process jumps by its size. it is built after the first prompt, when the buffers of
+        // the prompt phase are released and their VRAM becomes free.
+        // fork: a resize rebuilds the auto_resident storage and wipes its LRU, so the experts that are already in
+        // VRAM would be lost and the next request would miss them all
         if (!sched_shrink(!moe_cache_path) && moe_cache && !moe_cache_path &&
-                ((cparams.moe_cache_size > 0 && moe_cache->size() == 0) ||
-                 (moe_cache->has_resident() && moe_cache->resident_released()))) {
+                (cparams.moe_cache_size > 0 && moe_cache->size() == 0)) {
             moe_cache_fit_to_free();
         }
     }
@@ -3586,6 +3611,39 @@ ggml_status llama_context::graph_compute(
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+
+    // fork: LLAMA_MOE_VERIFY_STAGING=1 —— fail loud 的运行期一半。图构建时钉 backend 只是意图，scheduler
+    //   之后是否照办要在这里确认：排他式层的 MoE op 一旦落在直接读 host 张量的 backend 上，src0->data +
+    //   e*nb[2] 这个算术就是无效的（host slot 按热度顺序填、只装一部分专家）。默认关闭：遍历整张图不便宜，
+    //   它是验证手段而不是生产路径。
+    static const bool verify_staging = getenv("LLAMA_MOE_VERIFY_STAGING") != nullptr;
+    if (verify_staging && moe_cache && gf != nullptr) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] == nullptr) {
+                continue;
+            }
+            const ggml_tensor * w = node->src[0];
+            if (w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+                continue;
+            }
+            int il_v = -1;
+            if (sscanf(w->name, "blk.%d.", &il_v) != 1 || il_v < 0) {
+                continue;
+            }
+            if (moe_cache->host_layout_identity(il_v)) {
+                continue; // ident 层（draft / MTP）按设计零拷贝读 host
+            }
+            ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), node);
+            const bool on_gpu = be != nullptr &&
+                ggml_backend_dev_type(ggml_backend_get_device(be)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            if (!on_gpu) {
+                GGML_ABORT("layer %d (%s): the MoE op runs on %s, which reads the host expert tensor directly; "
+                           "the exclusive layout makes src0->data + e*nb[2] invalid",
+                           il_v, w->name, be ? ggml_backend_name(be) : "no backend");
+            }
+        }
+    }
 
     if (moe_cache) {
         moe_cache->heat_prefill_flush();

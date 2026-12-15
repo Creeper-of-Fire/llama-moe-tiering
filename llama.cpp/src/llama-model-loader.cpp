@@ -27,22 +27,17 @@
 // reads garbage (0x7fffffff).  Private memory is page-locked in place, so it has none of
 // these problems.
 //
-// Controlled by LLAMA_MOE_PRIVATE_EXPERTS:
-//   unset -> off（不锁页，专家按正常 buft 选择，-ngl 下进显存）
-//   0     -> off（同 unset）
-//   N>0   -> only the first N layers are private (used for small scale experiments)
-static int llama_moe_private_expert_layers() {
-    static int n = -2;
-    if (n == -2) {
-        const char * e = getenv("LLAMA_MOE_PRIVATE_EXPERTS");
-        if (e) {
-            const int v = atoi(e);
-            n = v > 0 ? v : 0;
-        } else {
-            n = 0;
+// fork: LLAMA_MOE_PRIVATE_EXPERTS 已删除 —— 它和 -ncmoe 是「按层决定 placement」的同一个毛病的两个实例。
+// 所有层的专家都走 host，按专家热度分到 L1/L2/L3/L4。检测到旧脚本还在设它就打 WARN，不静默忽略。
+static void llama_moe_private_experts_deprecated_warn() {
+    static bool warned = false;
+    if (!warned) {
+        if (const char * e = getenv("LLAMA_MOE_PRIVATE_EXPERTS")) {
+            LLAMA_LOG_WARN("LLAMA_MOE_PRIVATE_EXPERTS=%s has no effect anymore: the experts of every layer are "
+                           "kept in host memory and tiered by expert heat\n", e);
         }
+        warned = true;
     }
-    return n;
 }
 
 // 专家张量的层号；不是专家张量时返回 -1
@@ -63,17 +58,6 @@ static int llama_moe_expert_layer(const std::string & name) {
         return -1;
     }
     return atoi(name.substr(dot1 + 1, dot2 - dot1 - 1).c_str());
-}
-
-static bool llama_moe_expert_tensor(const std::string & name, int max_layers) {
-    const int il = llama_moe_expert_layer(name);
-    if (il < 0) {
-        return false;
-    }
-    if (max_layers >= 1000000) {
-        return true;
-    }
-    return il < max_layers;
 }
 
 static const size_t kiB = 1024;
@@ -1337,16 +1321,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // derivation, the lazy-read buffer type, the tensor overrides, select_weight_buft, the
         // mmap host-pointer wrapper) is right for them. Their weights live in page-locked host
         // memory (cudaMallocHost), prefill streams them through the staging ring, decode looks
-        // them up in the gpu-side slot map, and prefill empties the cache banks to make room for
-        // the ubatch. Keeping this as one path means a change to how the experts are handled
+        // them up in the gpu-side slot map, and the auto_resident storage stays in VRAM across both
+        // phases (the staging ring copies the experts it holds device to device and uploads only the
+        // ones it misses). Keeping this as one path means a change to how the experts are handled
         // (another upload strategy, a different cache granularity, expert-level prefetch) is
         // made here and nowhere else.
-        // LLAMA_MOE_PRIVATE_EXPERTS caps how many layers stay on the host (it mirrors -ncmoe);
-        // unset / 0 时不走这条路径：专家按正常 buft 选择（-ngl 下进显存），不锁页。
+        // fork: 所有层的专家都走这条路径（41 层全部按热度分层，不再有「整层常驻显存」）。
         {
-            const int priv_layers = llama_moe_private_expert_layers();
-            const int il_expert   = llama_moe_expert_layer(tn.str());
-            if (priv_layers > 0 && llama_moe_expert_tensor(tn.str(), priv_layers)) {
+            llama_moe_private_experts_deprecated_warn();
+            const int il_expert = llama_moe_expert_layer(tn.str());
+            if (il_expert >= 0) {
                 // fork: 每层的专家独占一个 context（moe_shard = 层号），llama_model_load 的分配循环据此走
                 // slot 化分配（llama_moe_expert_slots_alloc_layer）：每层在锁页 arena 里有一段、在 pageable 里
                 // 有一段，段内地址连续，一个专家只有一份。--moe-pin-mib 是 arena 大小：0 = 不限（该层全部
@@ -1358,11 +1342,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 }
                 moe_shard = il_expert;
                 return ebuft;
-            }
-            if (il_expert >= 0) {
-                // fork: 专家张量但不在 host（LLAMA_MOE_PRIVATE_EXPERTS 之外的层，或 env unset / 0）：显存常驻。
-                // 只做统计，供加载完成时的分布日志使用。
-                llama_moe_expert_host_add_resident(ggml_nbytes(t_meta));
             }
         }
 
@@ -1442,7 +1421,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // the MoE expert weights are uploaded to the GPU with DMA, so they must live in
-        // page-locked host memory (see llama_moe_private_expert_layers).
+        // page-locked host memory (the expert tensors return above, before reaching this code).
         // the CPU device default buffer type would be wrapped around a file mapping
         // (ggml_backend_dev_buffer_from_host_ptr), so use a buffer type that is always privately
         // allocated: the loader allocates a real buffer for it and reads the weights from the file.
@@ -1764,7 +1743,7 @@ bool llama_model_loader::load_all_data(
                     // 目标连续，所以逐专家读不会多出一次 memcpy：整张量读本来就是 stage -> 目标的 memcpy，
                     // 代价只是 syscall 从「每张量一次」变成「每专家一次」。
                     // fork: 排他式：slot 指针为 nullptr 的专家（L1 计划内 / L4）不读进内存 —— 它们只在 GGUF
-                    // 文件里，等 banks 换入时按这里的文件偏移读（llama_moe_expert_slots_set_src）。
+                    // 文件里，等 auto_resident 换入时按这里的文件偏移读（llama_moe_expert_slots_set_src）。
                     llama_moe_expert_slots_set_src(cur, file->path().c_str(), weight->offs);
                     const size_t es = (size_t) cur->nb[2];
                     for (int64_t e = 0; e < (int64_t) cur->ne[2]; ++e) {

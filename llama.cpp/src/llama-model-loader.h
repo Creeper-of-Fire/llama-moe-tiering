@@ -141,7 +141,7 @@ struct llama_model_loader {
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
-        // fork: 专家张量的分片（层号），-1 = 非专家。host 专家（LLAMA_MOE_PRIVATE_EXPERTS 的前 N 层）总是
+        // fork: 专家张量的分片（层号），-1 = 非专家。host 专家（所有层的专家都走 host）总是
         // 每层独占一个 context：llama_model_load 的分配循环据此走 slot 化分配（每层一段锁页 arena +
         // 一段 pageable，段内连续，一个专家只有一份），而不是「一个 context 一个连续 buffer」。
         int32_t moe_shard;
@@ -168,7 +168,7 @@ struct llama_model_loader {
     // 必须在创建任何专家张量之前设好（llama_model_load 在构造 loader 之后立即设置）。
     size_t moe_pin_bytes = 0;
 
-    // fork: 排他式：banks（L1）的预算（字节），0 = 不预排 L1。加载期按它把最热的专家留在 L4。
+    // fork: 排他式：auto_resident（L1）的预算（字节），0 = 不预排 L1。加载期按它把最热的专家留在 L4。
     size_t moe_cache_bytes = 0;
 
     // track tensors that had to be moved for debugging:

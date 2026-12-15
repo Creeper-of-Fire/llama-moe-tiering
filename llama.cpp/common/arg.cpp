@@ -2718,18 +2718,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CPU_MOE"));
     add_opt(common_arg(
         {"-ncmoe", "--n-cpu-moe"}, "N",
-        "keep the Mixture of Experts (MoE) weights of the first N layers in the CPU",
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("invalid value");
-            }
-            llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
+        "DEPRECATED, has no effect: the MoE experts of every layer are kept in host memory and tiered by expert heat",
+        [](common_params &, int value) {
+            // fork: 「按层决定 placement」已删除：所有层的专家都走 host，按专家热度分到 L1/L2/L3/L4。
+            // 参数保留只是为了打 WARN，让旧启动脚本能发现它已废弃，而不是静默忽略。
+            LOG_WRN("-ncmoe %d has no effect anymore: the MoE experts of every layer are kept in host "
+                    "memory and tiered by expert heat (see --moe-cache-mib-max)\n", value);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
-        {"--moe-cache-mib-max", "--moe-cache-mib"}, "N",
-        "hard upper bound in MiB for the GPU cache of the MoE experts kept in the CPU: the banks grow into the free VRAM after the first prompt and stop at this cap. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)\n"
-        "--moe-cache-mib is a deprecated alias of this argument, it sets the same cap\n"
+        {"--moe-vram-mib"}, "N",
+        "hard upper bound in MiB for the VRAM that holds the resident MoE experts (L1): the auto_resident storage grows into the free VRAM after the first prompt and stops at this cap. under the exclusive layout an expert that is in it has no other copy, so this is the VRAM budget of the model itself and not a cache. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)\n"
         "the value does not need to be a multiple of a power of two: the slots are whole integers (measured 1.947 / 1.688 MiB each), so two neighbouring values can give the same slot count and MiB granularity is enough",
         [](common_params & params, int value) {
             if (value < 0) {
@@ -2737,11 +2736,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.moe_cache_size = (size_t) value*1024*1024;
         }
+    ).set_env("LLAMA_ARG_MOE_VRAM_MIB"));
+    // fork: 旧名保留为 deprecated alias：run_bench_realload.py 与 start-fork.bat 还在用它们，删掉会把
+    // 现有脚本全部打断。打 WARN 而不是静默接受，让旧脚本能发现改名。
+    add_opt(common_arg(
+        {"--moe-cache-mib", "--moe-cache-mib-max"}, "N",
+        "DEPRECATED alias of --moe-vram-mib, it sets the same cap (the old names are kept so that existing scripts keep working)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            LOG_WRN("--moe-cache-mib / --moe-cache-mib-max is a deprecated alias of --moe-vram-mib, it sets the same cap\n");
+            params.moe_cache_size = (size_t) value*1024*1024;
+        }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
-        {"--moe-cache-mib-margin"}, "N",
-        "MiB of VRAM kept free when the MoE cache banks grow (default: 1536)\n"
-        "0 keeps no margin at all, which is NOT the same as --moe-cache-mib-max 0: that one disables the cache, this one only lets the banks take every free MiB\n"
+        {"--moe-vram-mib-margin"}, "N",
+        "MiB of VRAM kept free when the auto_resident storage grows (default: 1536)\n"
+        "0 keeps no margin at all, which is NOT the same as --moe-vram-mib 0: that one disables the resident experts, this one only lets them take every free MiB\n"
         "this replaces the retired LLAMA_MOE_CACHE_GROW_MARGIN_MIB environment variable, which no longer drives the margin",
         [](common_params & params, int value) {
             if (value < 0) {
@@ -2749,10 +2761,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.moe_cache_margin = (size_t) value*1024*1024;
         }
+    ).set_env("LLAMA_ARG_MOE_VRAM_MIB_MARGIN"));
+    add_opt(common_arg(
+        {"--moe-cache-mib-margin"}, "N",
+        "DEPRECATED alias of --moe-vram-mib-margin, it sets the same margin",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            LOG_WRN("--moe-cache-mib-margin is a deprecated alias of --moe-vram-mib-margin, it sets the same margin\n");
+            params.moe_cache_margin = (size_t) value*1024*1024;
+        }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB_MARGIN"));
     add_opt(common_arg(
-        {"--moe-pin-mib"}, "N",
-        "size in MiB of the page-locked arena (cudaMallocHost) that holds the MoE expert weights: every layer gets an equal share, the first N experts of a layer go into the arena segment and the rest into an ordinary pageable segment (malloc), an expert is stored exactly once\n"
+        {"--moe-pin-ram-mib"}, "N",
+        "size in MiB of the page-locked host RAM (L2, cudaMallocHost) that holds the MoE expert weights: every layer gets an equal share, the first N experts of a layer go into the arena segment and the rest into an ordinary pageable segment (malloc), an expert is stored exactly once\n"
         "0 = unlimited (default): every expert goes into the page-locked arena, and the load fails if that exceeds what the driver can lock\n"
         "the pageable experts are uploaded through the slow path of the driver (bounce buffer, measured 3.7 GB/s instead of 28 GB/s) and are not registered with cudaHostRegister",
         [](common_params & params, int value) {
@@ -2761,7 +2784,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.moe_pin_size = (size_t) value*1024*1024;
         }
+    ).set_env("LLAMA_ARG_MOE_PIN_RAM_MIB"));
+    add_opt(common_arg(
+        {"--moe-pin-mib"}, "N",
+        "DEPRECATED alias of --moe-pin-ram-mib, it sets the same page-locked budget",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            LOG_WRN("--moe-pin-mib is a deprecated alias of --moe-pin-ram-mib, it sets the same page-locked budget\n");
+            params.moe_pin_size = (size_t) value*1024*1024;
+        }
     ).set_env("LLAMA_ARG_MOE_PIN_MIB"));
+    // fork: L3（pageable host RAM）的独立预算：定义已加，但三段划分尚未接线。非 0 时 fail loud —— 静默
+    // 忽略一个显式设置的预算等于让用户以为它生效了。0（默认）= 不限，行为与改动前逐字节一致。
+    add_opt(common_arg(
+        {"--moe-pageable-ram-mib"}, "N",
+        "size in MiB of the pageable host RAM (L3, malloc) that holds the MoE expert weights (default: 0 = unlimited, the L3 budget is whatever the page-locked budget leaves over)\n"
+        "NOT WIRED YET: a non zero value is rejected instead of being silently ignored, the three way split of L2 / L3 is not implemented",
+        [](common_params &, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            if (value != 0) {
+                throw std::invalid_argument("--moe-pageable-ram-mib is not wired yet: the L3 budget is still "
+                                            "whatever the page-locked budget (--moe-pin-ram-mib) leaves over");
+            }
+        }
+    ).set_env("LLAMA_ARG_MOE_PAGEABLE_RAM_MIB"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"

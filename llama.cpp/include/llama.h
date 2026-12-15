@@ -340,8 +340,8 @@ extern "C" {
         // fork: 专家张量的锁页预算（字节），0 = 不限（超过驱动锁页上限会加载失败）[EXPERIMENTAL]
         size_t moe_pin_size;
 
-        // fork: 排他式：banks（L1）的预算（字节），0 = 不预排 L1（host 装全集，与之前一致）[EXPERIMENTAL]
-        // 加载期按它把每层最热的专家留在 L4（GGUF 文件），不读进 host；运行时 banks 的实际大小以它为上限。
+        // fork: 排他式：auto_resident（L1）的预算（字节），0 = 不预排 L1（host 装全集，与之前一致）[EXPERIMENTAL]
+        // 加载期按它把每层最热的专家留在 L4（GGUF 文件），不读进 host；运行时 auto_resident 的实际大小以它为上限。
         size_t moe_cache_size;
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
@@ -393,8 +393,8 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
-        size_t moe_cache_size;   // 设备端 MoE cache banks 的硬上限（字节），0 = 禁用 [EXPERIMENTAL]
-        size_t moe_cache_margin; // banks 生长时保留的空闲显存（字节），0 = 不留余量 [EXPERIMENTAL]
+        size_t moe_cache_size;   // 常驻显存的 MoE 专家（auto_resident，L1）的硬上限（字节），0 = 禁用 [EXPERIMENTAL]
+        size_t moe_cache_margin; // auto_resident 生长时保留的空闲显存（字节），0 = 不留余量 [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

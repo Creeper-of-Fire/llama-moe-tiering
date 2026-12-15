@@ -1,8 +1,8 @@
 # llama.cpp MoE 分层运行时
 
 **一句话**：让一张消费级显卡跑起装不下的稀疏 MoE 模型——一套 llama.cpp 魔改运行时，
-权重按访问模式分三层存放（热专家在显存、冷专家锁页在主机内存、ngram 在 SSD），
-prefill 和 decode 走两条互斥的搬运路径。
+专家权重按访问模式分四级存放（L1 显存 banks / L2 锁页主机内存 / L3 可换页主机内存 / L4 GGUF 文件），
+ngram 在 SSD，prefill 和 decode 走两条互斥的搬运路径。
 
 机制本身与具体模型无关。**各模型上的验证环境、启动参数与实测数据见「模型专属文档」**。
 
@@ -45,7 +45,8 @@ PLE 直读（`llama_direct_reader`）更是直接建立在 Windows 的 `OVERLAPP
 
 4. ngram 全部放进 SSD。
 
-5. 在内存不够，无法锁页放下所有专家的时候，常驻一部分专家在显存，不参与moe cache，也不在内存里再放一份。
+5. 一个专家在 L1 / L2 / L3 里只存一份，绝不在内存里再放一份。L1（显存 banks）是唯一副本，
+   淘汰它必须先把副本 DMA 写回 L2 的预留空位；内存装不下的冷专家直接留在 L4（GGUF 文件）按需读入。
 
 ##  项目和原始llama.cpp的关系
 
@@ -64,8 +65,8 @@ PLE 直读（`llama_direct_reader`）更是直接建立在 Windows 的 `OVERLAPP
 
 ### 0. 硬件
 
-显存与内存要求**取决于模型**：专家权重要一份 page-locked 副本常驻物理内存，
-不可换页、不可回收，所以主机内存是硬约束。具体数字见对应模型的文档。
+显存与内存要求**取决于模型**：L2 的锁页 arena 不可换页、不可回收，是主机内存的硬约束；
+L3 是普通可换页内存，L4 是模型文件本身（不占内存）。具体数字见对应模型的文档。
 
 工具链：CUDA Toolkit（nvcc 在 PATH）、MSVC 2022、CMake ≥ 3.22、Ninja、Python 3.9+。
 
@@ -109,10 +110,12 @@ Qwen4-35B-A3B 的启动器见 `qwen4-35b-a3b/runtime/start-fork.bat`（路径参
 
 三个让这套东西跑得动的关键改动：
 
-1. **专家权重必须真锁页**：`cudaHostRegister` 并不真的锁页（上传只有 5~16 GB/s），
-   必须用 `cudaMallocHost` 分配的 buffer（实测 26.71 GB/s）。
-2. **resident 层是 prefill 专用**：prefill 时这些层走 device-to-device 不碰 PCIe，
-   decode 前默认释放，把显存预算让给动态 cache。
+1. **L2 必须真锁页**：`cudaHostRegister` 并不真的锁页（上传只有 5~16 GB/s），
+   必须用 `cudaMallocHost` 分配的 buffer（实测 26.71 GB/s）。L3 是有意的普通 malloc：
+   register 会和 `cudaMallocHost` 抢同一个驱动锁页配额（实测 register 0.48 GiB 之后 staging 的
+   193 MiB 就 OOM），所以 L3 保持可换页，代价是换入时要先 memcpy 到 staging。
+2. **L1 是唯一副本**：专家进了 banks，host 侧就不再有它的副本；淘汰必须先 DMA 写回 L2 的预留空位，
+   写回走 DMA 引擎（不占 SM），与热专家的计算 overlap。
 3. **cache 预算跟随空闲内存**，而不是写死。
 
 完整推导、代码位置、实测数字见 **`docs/DESIGN.md`**。

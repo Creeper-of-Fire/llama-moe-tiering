@@ -38,8 +38,6 @@ void llama_moe_expert_host_set_budget(size_t bytes);
 // 走 host 的权重的锁页字节数（预算 = 0 时专家走原来的单一 context，不经过本 buffer type 的
 // alloc_buffer，由 loader 按张量字节累加），只用于加载完成时的分布日志。
 void llama_moe_expert_host_add_pinned(size_t bytes);
-// 显存常驻的专家（LLAMA_MOE_PRIVATE_EXPERTS 之外的层）的字节数，只用于加载完成时的分布日志。
-void llama_moe_expert_host_add_resident(size_t bytes);
 // fork: 专家 slot 的分配与登记。loader 分配每层的专家 context 时调用：一个 (层, 专家, 张量) = 一个 slot，
 // 一份内存 —— 要么在锁页 arena 段里，要么在 pageable 段里，绝不两份。登记进全局表之后，moe cache 的
 // per-expert host 指针表、per-expert device 地址表和 prefill 的 staging ring 都查这张表，不再假设
@@ -53,15 +51,20 @@ struct llama_moe_expert_layer_bufs {
 // host_total_bytes / expert_bytes_max 是这次加载的全部 host 专家字节数与单专家最大字节数（loader 扫一遍
 // ctx_map 得到）：写回的 L2 预留空位要从锁页预算里先划走，剩下的才给专家 arena —— 总量守恒，不扩容。
 // fork: 排他式（l1_bytes > 0）：每层按热度（LLAMA_MOE_LRU_HEAT_FILE，没有文件则按编号顺序）把最热的
-// n1 个专家留在 L4（不读进 host，等 banks 换入），其余的按热度顺序先进锁页 arena（L2）、再进 pageable（L3）。
+// n1 个专家留在 L4（不读进 host，等 auto_resident 换入），其余的按热度顺序先进锁页 arena（L2）、再进 pageable（L3）。
 // layers / n_layers 是每层的（层号, 专家数, 单专家字节），n_layer_model 是模型的层数（热度文件的行数）。
 struct llama_moe_expert_layer_info {
     int32_t il;
     int32_t n_expert;
     size_t  leb;
 };
+// il_draft_first：第一个「draft（MTP）context 会跑」的层号，-1 = 没有这样的层。draft context 没有 auto_resident
+//   （speculative.cpp 把它的 moe_cache_size 设成 0），它的 MoE 层走普通 mul_mat_id 零拷贝读 t->data + e*nb[2]，
+//   排他式下这个算术只在「物理 slot 号 = 专家编号」且「全部专家都在 host」时成立，所以这些层按编号顺序填、
+//   全部进 host 且全部锁页（pageable 内存没有 device address，零拷贝读不到）。
 void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_t host_total_bytes, size_t expert_bytes_max,
-                                 const llama_moe_expert_layer_info * layers, size_t n_layers, size_t l1_bytes, int32_t n_layer_model);
+                                 const llama_moe_expert_layer_info * layers, size_t n_layers, size_t l1_bytes, int32_t n_layer_model,
+                                 int32_t il_draft_first);
 // fork: 写回 L2 预留空位的分配与交接。L2 预留是 cudaMemcpyAsync D2H 的目标，必须 page-locked
 // （D2H 到 pageable 会退化成同步拷贝、挡住 decode），所以它和专家 arena 一起在 model load 阶段分配，
 // 趁锁页配额最空的时候。alloc 在所有专家层分配之前调用；owner 是这次加载的 model 指针。
@@ -85,9 +88,8 @@ bool llama_moe_expert_slots_exclusive();
 // fork: 登记专家张量在 GGUF 文件里的位置（排他式的 L4 读入要用）。loader 在 load_all_data 里登记。
 void llama_moe_expert_slots_set_src(const struct ggml_tensor * t, const char * path, size_t offs);
 void llama_moe_expert_slots_reset();
-// 加载完成时打印分布：host 权重的锁页 / pageable、显存常驻的专家，以及预算值。
-// 注意口径：只有 LLAMA_MOE_PRIVATE_EXPERTS=N>0 的前 N 层专家走 host，所以这里的锁页 / pageable
-// 就是这些专家；env unset / 0 时专家按正常 buft 选择，一个字节都不进这里。
+// 加载完成时打印分布：host 权重的锁页 / pageable，以及预算值。
+// 注意口径：所有层的专家都走 host，所以这里的锁页 / pageable 就是全部专家。
 // 专家口径的锁页 / pageable（按 register 的实际结果）见 pin_host_experts_for_model 的日志。
 void llama_moe_expert_host_log_stats();
 
@@ -103,7 +105,8 @@ public:
     };
 
     // fork: page-locking the host experts does not belong to the cache. the prefill streams the
-    // experts through the staging ring (FSDP/ZeRO-3 style) and never reads the cache banks, so the
+    // experts through the staging ring (FSDP/ZeRO-3 style) and only reads the auto_resident storage for the
+    // experts that are already in it, so the
     // experts must be page-locked even when there is no cache at all (--moe-cache-mib 0). the pin used
     // to be a side effect of the constructor of the cache, so a run without a cache uploaded the
     // experts from unpinned memory: 3.7 GB/s instead of 28 GB/s, and the prefill was 3x slower.
@@ -113,15 +116,15 @@ public:
 
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // pinned_in: the ranges that are already page-locked (the context pins them), nullptr to pin them here
-    llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<pinned_range> * pinned_in = nullptr, bool resident = true);
+    llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<pinned_range> * pinned_in = nullptr);
     ~llama_moe_cache();
 
-    // rebuilds the device banks with a new dynamic budget (size is in bytes, like the ctor). the cached experts are
+    // rebuilds the device auto_resident storage with a new dynamic budget (size is in bytes, like the ctor). the cached experts are
     // lost, so the caller invalidates the graphs that hold the old views (get_experts) and synchronizes first.
-    // the old banks are freed before the new ones are created: if the new budget does not fit, the old one is
+    // the old auto_resident storage is freed before the new one is created: if the new budget does not fit, the old one is
     // restored. returns false if even that fails, in which case the cache is disabled until the next call
-    bool resize(size_t size, bool resident = true);
-    void release_banks();
+    bool resize(size_t size);
+    void release_auto_resident();
     size_t size() const;
 
     // the device that caches layer il
@@ -129,13 +132,6 @@ public:
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
-
-    // the experts of layer il stay in VRAM: they are read from the cache without any PCIe traffic,
-    // the slot of an expert is the expert itself
-    bool is_resident(int32_t il) const;
-    bool has_resident() const;
-    bool resident_configured() const;
-    bool resident_released() const;
 
     // GPU-side lookup (LLAMA_MOE_CACHE_FETCH=1): whether layer il looks up its experts on the GPU for n_tokens tokens, the slots
     // of ids (I32, contiguous) computed by GGML_OP_MOE_FETCH, and the host work between forwards (trace, LRU, free slots)
@@ -176,6 +172,16 @@ public:
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
+    // fork: 该层的 host 专家布局是否是「物理 slot 号 = 专家编号，且全部专家都在 host」。只有这个布局下
+    //   ggml_mul_mat_id(ctx0, w, cur, ids) 直接读 host 张量（CPU 用 src0->data + e*nb[2] 定位专家）才是对的。
+    //   排他式下 slot 按热度顺序填、只装一部分专家，那个算术既会读错专家也会越界，所以这些层的 MoE 算子
+    //   必须钉在 GPU 上（auto_resident 的 view，或者 auto_resident 不存在时 staging ring 的副本）。
+    //   ident 层（draft / MTP context 会跑的层）与非排他式都满足这个条件。
+    bool host_layout_identity(int32_t il) const;
+    // fork: 这个 context 的 GPU backend。auto_resident 不存在时 backend(il) 返回 nullptr，而把 MoE 算子钉在 GPU
+    //   上恰恰是 auto_resident 不存在时才需要，所以单独给一个不依赖 impl 的入口。
+    ggml_backend_t device_backend() const { return gpu_backend; }
+
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 
@@ -204,8 +210,8 @@ public:
     // fork: 排他式的 L4 读入。L1 / L2 / L3 都没有的专家从 GGUF 文件读进一块 host staging，再同步上传到 dst。
     //   exclusive()            排他式是否生效（loader 按 L1 预算把一部分专家留在了 L4）
     //   l4_upload(...)         (il, w) 的 [e0, e1) 里不在 host 的专家读进 dst（布局与 t 相同：第 e 个专家在 e*nb[2]），
-    //                          返回读入的专家数。dst 可以是 prefill 的 staging ring 槽，也可以是 banks
-    //   l4_upload_at(...)      同上，但由调用方给出专家编号与它们在 dst 里的字节偏移（banks 的 slot 号不是专家号）
+    //                          返回读入的专家数。dst 可以是 prefill 的 staging ring 槽，也可以是 auto_resident
+    //   l4_upload_at(...)      同上，但由调用方给出专家编号与它们在 dst 里的字节偏移（auto_resident 的 slot 号不是专家号）
     //   l4_read(...)           读 (il, w) 第 e 个专家的 [off, off+len) 字节到 out（prefill 的 padding 用）
     // 读与上传都是同步的：staging 缓冲在调用返回后可以立刻复用，不会有在飞的 DMA 读它。
     bool exclusive() const { return excl; }
@@ -230,7 +236,7 @@ public:
 
 private:
     struct impl;
-    // fork: 专家热度统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。状态放在外层而不是 impl 里：banks 重建
+    // fork: 专家热度统计（LLAMA_MOE_HEAT_STATS=1，默认关闭）。状态放在外层而不是 impl 里：auto_resident 重建
     // （resize）会销毁 impl，放在外层统计才不会丢，进程退出时只打印一次
     struct heat_stats;
     std::unique_ptr<heat_stats> heat;
@@ -251,7 +257,7 @@ private:
     // fork: per-expert host 指针表，布局 [(il*host_n_expert + e)*host_ptr_stride + w]，与 impl 里那张 device
     //   地址表布局相同、值不同：那张存 device address（给 GPU kernel 零拷贝读），这张存 host 指针（给 CPU 的
     //   memcpy / ggml_backend_tensor_set）。只有 CPU 读，普通 host memory 就够，不需要 page-locked。
-    //   放在外层而不是 impl 里：banks 重建（resize，以及 prefill 时 llama_context 主动 release_banks）会销毁
+    //   放在外层而不是 impl 里：auto_resident 重建（resize，以及 llama_context 主动 release_auto_resident）会销毁
     //   impl，而 prefill 走 staging ring 恰恰是最需要这张表的路径（与 heat 放在外层的理由相同）。
     //   声明在 pimpl 之前：成员按声明逆序析构，这样 impl（和它持有的 CPU help worker 线程）先于这张表析构。
     std::vector<const uint8_t *> host_ptr;
@@ -267,7 +273,7 @@ private:
     //   之后，L1 淘汰的专家才有地方写回（否则只有 L2 / L3 的 512 个预留空位，稳态下 2961 个只能丢 L4）。
     //   一个 slot 的物理地址永远不变（slot_ptr 按 (il, slot, 张量) 存），slot 只能同层复用
     //   （各层单专家字节数不同：1.69..1.95 MiB）。
-    //   放在外层而不是 impl 里（与 host_ptr / wb 同理）：prefill 时 release_banks() 会销毁 impl，而 slot 的归属
+    //   放在外层而不是 impl 里（与 host_ptr / wb 同理）：release_auto_resident() 会销毁 impl，而 slot 的归属
     //   跨 forward 存活。声明在 pimpl 之前，成员按声明逆序析构，impl 先于这张表析构。
     // fork: slot 的第 w 个专家张量的地址。必须按 (slot, 张量) 存，不能只存一个 base 再加偏移：
     //   arena / pageable 段的物理布局是「按 (张量, 专家) 顺序」—— 张量 0 的全部 slot 连续，然后才是张量 1 的，
@@ -284,29 +290,29 @@ private:
     void init_slots(const llama_model & model);
 
     // fork: 段内 LRU 的状态。放外层而不是 impl 里（与 host_ptr / heat 同理）：prefill 时 llama_context 主动
-    //   release_banks() 会销毁 impl，而换区状态跨 forward 存活。声明在 pimpl 之前，成员按声明逆序析构，
+    //   release_auto_resident() 会销毁 impl，而换区状态跨 forward 存活。声明在 pimpl 之前，成员按声明逆序析构，
     //   这样 impl（和它持有的 CPU help worker 线程）先于这份状态析构。
     struct tier_lru;
     std::unique_ptr<tier_lru> tier;
     void init_tier(const llama_model & model);
 
-    // fork: 排他式级联写回的状态（L1 banks -> L2 host 预留空位 -> L3 -> L4 文件）。放外层而不是 impl 里：
-    //   prefill 时 llama_context 主动 release_banks() 会销毁 impl，而写回的 pending、L2 / L3 的预留空位、
+    // fork: 排他式级联写回的状态（L1 auto_resident -> L2 host 预留空位 -> L3 -> L4 文件）。放外层而不是 impl 里：
+    //   llama_context 主动 release_auto_resident() 会销毁 impl，而写回的 pending、L2 / L3 的预留空位、
     //   L2 -> L3 的 worker 线程都必须跨 forward 存活（与 heat / host_ptr / tier 同理）。
     //   声明在 pimpl 之前：成员按声明逆序析构，这样 impl（和它持有的 CPU help worker 线程）先于这份状态析构。
     struct wb_state;
     std::unique_ptr<wb_state> wb;
     void init_wb(const llama_model & model);
-    // banks 没了（release_banks / resize 重建）：L1 的全部 slot 连同它们的内容一起消失。
+    // auto_resident 没了（release_auto_resident / resize 重建）：L1 的全部 slot 连同它们的内容一起消失。
     // 包含式：pending 的写回作废，L2 的写回副本也一起丢弃（host 的全集 slot 才是权威副本）。
     // 排他式：先把 L1 写回 L2 / L3（wb_state::flush_all），pending 收尾转正，L2 / L3 的副本是唯一副本，绝不丢弃。
     void wb_abort_all();
 
-    // fork: 排他式的 L4 读入状态。放外层而不是 impl 里：prefill 时 release_banks() 会销毁 impl，而 L4 读入
-    // 在 prefill（staging ring）与 decode（banks 的 miss 换入）两条路径上都要用。声明在 pimpl 之前，
+    // fork: 排他式的 L4 读入状态。放外层而不是 impl 里：release_auto_resident() 会销毁 impl，而 L4 读入
+    // 在 prefill（staging ring）与 decode（auto_resident 的 miss 换入）两条路径上都要用。声明在 pimpl 之前，
     // 成员按声明逆序析构，impl 先于这份状态析构。
     bool excl = false;
-    // fork: 排他式：banks 建好之后与加载期的预排对账（只做一次），补读多出来的 L1 专家到一块 late host 区
+    // fork: 排他式：auto_resident 建好之后与加载期的预排对账（只做一次），补读多出来的 L1 专家到一块 late host 区
     bool reconciled = false;
     ggml_backend_buffer_t late_buf = nullptr;
     void excl_reconcile();
@@ -317,7 +323,10 @@ private:
     std::vector<int32_t> plan_il;    // [n_host_layer] 层号
     std::vector<int32_t> plan_n1;    // [n_host_layer] 每层计划进 L1 的专家数
     std::vector<int32_t> plan_order; // [n_host_layer*n_expert] 每层按热度降序的专家编号
+    std::vector<uint8_t> plan_ident; // [n_host_layer] 该层的 host slot 按专家编号顺序填（draft 层）
     int32_t plan_n_expert = 0;
+    // fork: 这个 context 的 GPU backend（见 device_backend）。放在外层：auto_resident 重建 / 释放会销毁 impl。
+    ggml_backend_t gpu_backend = nullptr;
     size_t  host_pinned_bytes   = 0; // 加载期账目的快照（对账日志用）
     size_t  host_pageable_bytes = 0;
     std::vector<std::string> l4_paths;
@@ -337,12 +346,11 @@ private:
             const std::vector<ggml_backend_t> & backends,
             std::vector<pinned_range> & pinned);
 
-    // kept for resize: the banks are rebuilt from the same inputs
+    // kept for resize: the auto_resident storage is rebuilt from the same inputs
     const llama_model * model;
     std::vector<ggml_backend_t> backends;
     std::vector<ggml_backend_buffer_type_t> bufts;
     size_t size_bytes = 0;
-    bool   resident_active = false;
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;

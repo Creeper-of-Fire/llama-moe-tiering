@@ -1481,7 +1481,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
     mparams.moe_pin_size                = params.moe_pin_size;
-    // fork: 排他式：banks 的硬上限（--moe-cache-mib-max）要在加载期就已知，loader 靠它决定哪些专家不进 host
+    // fork: 排他式：auto_resident 的硬上限（--moe-vram-mib）要在加载期就已知，loader 靠它决定哪些专家不进 host
     mparams.moe_cache_size              = params.moe_cache_size;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 

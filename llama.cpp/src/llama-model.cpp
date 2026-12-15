@@ -1949,8 +1949,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             moe_layers.push_back({ key.moe_shard, (int32_t) ne, leb });
         }
         if (n_moe_shard > 0) {
-            // fork: 排他式（LLAMA_MOE_EXCL=0 可关掉，退回包含式）。L1 的预算是 banks 的硬上限
-            // （--moe-cache-mib-max）：加载发生在 moe cache 构造之前，banks 的实际大小要等第一次 decode
+            // fork: 排他式（LLAMA_MOE_EXCL=0 可关掉，退回包含式）。L1 的预算是 auto_resident 的硬上限
+            // （--moe-vram-mib）：加载发生在 moe cache 构造之前，auto_resident 的实际大小要等第一次 decode
             // 的 moe_cache_fit_to_free() 才知道，所以加载期只能按上限预排，运行时再对账（见 init_wb 的日志）。
             const char * excl_env = getenv("LLAMA_MOE_EXCL");
             const bool   excl     = ml.moe_cache_bytes > 0 && (excl_env == nullptr || atoi(excl_env) != 0);
@@ -1959,8 +1959,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // L2 预留在这里就分配出来 —— 趁锁页配额还是空的；专家 arena 随后会少分配同样多的字节。
             // 排他式下 host 不装全集，淘汰必须写回，所以写回不能被 LLAMA_MOE_WB=0 关掉（force）。
             const size_t l2_bytes = llama_moe_expert_l2_reserve_plan(leb_max, excl);
+            // fork: MTP（draft）context 会跑的层。它没有 auto_resident（speculative.cpp 把 moe_cache_size 设成 0），
+            // MoE 层走普通 mul_mat_id 零拷贝读 t->data + e*nb[2]，排他式下这个算术只在「物理 slot 号 = 专家编号」
+            // 且「全部专家都在 host」时成立，所以这些层按编号顺序填、全部进 host 且全部锁页。
+            // n_layer_nextn 被挪用作 router layer 时不是真 MTP（与 llama_context 里的判断一致）。
+            const int32_t il_draft_first = (hparams.n_layer_nextn > 0 && hparams.router_layer < 0)
+                    ? (int32_t) hparams.n_layer() : -1;
             llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard, host_total, leb_max,
-                    moe_layers.data(), moe_layers.size(), excl ? ml.moe_cache_bytes : 0, (int32_t) hparams.n_layer());
+                    moe_layers.data(), moe_layers.size(), excl ? ml.moe_cache_bytes : 0, (int32_t) hparams.n_layer(),
+                    il_draft_first);
             if (!ml.no_alloc && l2_bytes > 0 && leb_max > 0) {
                 llama_moe_expert_l2_reserve_alloc(static_cast<const llama_model *>(this), l2_bytes, (int32_t) (l2_bytes/leb_max));
             }

@@ -64,11 +64,14 @@ struct llama_context {
     // decode runs. the next large batch reserves the buffers that it needs by itself.
     bool sched_shrink(bool fit_moe_cache = true);
 
-    // fork: the device banks of the MoE cache are the VRAM of the token generation phase. while the prompt
-    // buffers are reserved that room belongs to the prompt, so the banks are rebuilt at the budget of the
-    // command line before a large batch and grown into the VRAM that the prompt buffers leave free once the
-    // decode starts. one copy of each expert in the VRAM, and no VRAM held for a phase that is not running.
-    bool moe_cache_resize(size_t size, bool resident = true);
+    // fork: the auto_resident storage of the MoE cache is a resident part of the model in VRAM, not a cache
+    // of the token generation phase: under the exclusive layout it holds the only copy of the experts that
+    // are in it, so the prompt phase reads it as well (the staging ring copies the experts it holds device
+    // to device and uploads over PCIe only the ones it misses). releasing it before a large batch would
+    // write every expert back to the host only to read it again: a round trip of the whole storage.
+    // it is grown into the VRAM that the prompt buffers leave free once the decode starts, up to
+    // --moe-cache-mib-max. one copy of each expert, and no VRAM held idle for a phase that is not running.
+    bool moe_cache_resize(size_t size);
     bool moe_cache_fit_to_free();
 
     void synchronize();
@@ -321,7 +324,8 @@ private:
     std::unique_ptr<llama_ple_lookahead> ple_lookahead;
     // fork: the page-locked ranges of the host experts. they belong to the context, not to the MoE
     // cache: the prefill streams the experts through the staging ring (FSDP/ZeRO-3 style) and never
-    // reads the cache banks, so the experts must be page-locked even without a cache.
+    // reads the auto_resident storage only for the experts it already holds, so the experts must be
+    // page-locked even without a cache.
     std::vector<llama_moe_cache::pinned_range> pinned_experts;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
@@ -388,7 +392,7 @@ private:
     // fork: the scheduler holds the buffers of the prompt phase. this is not the same as sched_pp_reserved:
     // after the first prompt the buffers are allocated by the graph of the large batch itself, because the
     // reservation is done only once. the release of the prompt phase must work for every prompt of the
-    // session, otherwise the banks of the MoE cache never grow back after the second one.
+    // session, otherwise the auto_resident storage of the MoE cache never grows back after the second one.
     bool sched_pp_buffers = false;
     // fork: a batch with more than a few tokens was already decoded, so a prefill phase happened
     bool sched_had_prefill = false;
