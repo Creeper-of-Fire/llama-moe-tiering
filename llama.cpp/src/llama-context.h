@@ -319,6 +319,10 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    // fork: MTP draft context 对「主 context」的引用。故意不进 cparams.ctx_other ——
+    // speculative.cpp 用 llama_get_ctx_other(ctx_dft) == ctx_tgt 判定 is_mem_shared，一旦写进去，
+    // draft 就走 gemma4 的「与 target 共享 KV」模式，整块 catch-up 被跳过，draft 的 KV 永远是空的。
+    llama_context * ctx_peer = nullptr;
     // fork: draft（MTP）context 借用主 context 的 MoE cache（不拥有）：auto_resident buffer、slot map、
     // host_ptr / host_arena 表与 wb_state 都只有主 context 那一份，draft 的 graph 直接引用它，
     // 命中就读主 L1，miss 走同一条换入 / 降级链。不占额外 VRAM，不建第二套写回链。

@@ -201,9 +201,15 @@ llama_context::llama_context(
 
     // fork: MTP draft context 与主模型共享同一批专家权重（speculative.cpp 的 llama_init_from_model(model_tgt, …)），
     // 它的 graph 要引用主 context 的 MoE cache —— auto_resident buffer + slot map + host_ptr / host_arena 表 +
-    // wb_state 都只有主 context 那一份。所以 ctx_other 必须保留（上游只给 GEMMA4 / EAGLE3 / DFLASH 保留）。
+    // wb_state 都只有主 context 那一份。所以要留住对主 context 的引用。
+    //
+    // 但绝不能写进 cparams.ctx_other：speculative.cpp 用 llama_get_ctx_other(ctx_dft) == ctx_tgt 判定
+    // is_mem_shared（gemma4 的「draft 与 target 共享 KV」模式）。一旦为真，catch-up 整块被跳过
+    // （speculative.cpp 的 if (!is_mem_shared && !deferred && !skip_catchup)），draft 的 KV 永远是空的、
+    // logits 从第一轮就是错的：实测 acceptance 0.804 -> 0.385，draft 的 pos_max 恒为 -1。
+    // 上游只给 GEMMA4 / EAGLE3 / DFLASH 保留 ctx_other，MTP 走 ctx_peer。
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr) {
-        cparams.ctx_other = params.ctx_other;
+        ctx_peer = params.ctx_other;
     }
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
@@ -399,7 +405,7 @@ llama_context::llama_context(
         // 空间（ggml-cuda.cu 的 ggml_backend_cuda_shares_context 注释），跨过去读就是无效指针、静默产生垃圾。
         // ggml_backend_init_upload 借主 backend 的 context、只用它的第二条 stream，正好是「同 context 的第二个
         // 实例」。拿不到就退回独立实例（此时 draft 不能共享主 L1，会在 set_tensor_backend 处 fail loud）。
-        llama_context * ctx_share = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? cparams.ctx_other : nullptr;
+        llama_context * ctx_share = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? ctx_peer : nullptr;
 
         // GPU backends
         for (const auto & dev : model.devices) {
@@ -617,11 +623,11 @@ llama_context::llama_context(
         // fork: 模型有 host 专家就必须有 moe cache 对象（见 llama_model_has_host_experts 的说明）：
         // size 传 0 = 不建 auto_resident，行为与「这个 context 没开 cache」完全一致，只是让 staging ring 能查
         // per-expert host 指针表并从 GGUF 补读 L4。
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.ctx_other != nullptr) {
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && ctx_peer != nullptr) {
             // fork: draft（MTP）context 与主模型共享同一批专家权重：直接引用主 context 的 MoE cache，
             // 不建自己的 —— 不占额外 VRAM、不建第二套 slot map / wb_state / L2 预留。
             // 主 context 先于 draft 创建（speculative.cpp 拿 model_tgt / ctx_tgt 建 draft），所以这里拿得到。
-            moe_cache_shared = cparams.ctx_other->moe_cache.get();
+            moe_cache_shared = ctx_peer->moe_cache.get();
             LLAMA_LOG_INFO("%s: MTP draft context shares the target's MoE cache (auto_resident + slot map + "
                            "host expert tables + write-back chain): %s\n", __func__,
                     moe_cache_shared != nullptr ? "shared" : "the target has no MoE cache");
