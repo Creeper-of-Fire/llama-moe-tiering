@@ -59,6 +59,12 @@ struct moe_fetch_cpu_args {
 __device__ unsigned long long g_moe_fetch_t0 = 0;
 __device__ unsigned long long g_moe_fetch_ns = 0;
 __device__ unsigned long long g_moe_fetch_n  = 0;
+// One whole MoE layer on the GPU: from this layer's plan kernel to the next layer's plan kernel,
+// which covers the fetch op plus the router, the three mul_mat_id (gate/up/down), the swiglu and the
+// weighted sum. The last layer of a forward is not counted (no next plan kernel to close it).
+__device__ unsigned long long g_moe_layer_t0 = 0;
+__device__ unsigned long long g_moe_layer_ns = 0;
+__device__ unsigned long long g_moe_layer_n  = 0;
 
 static __device__ __forceinline__ int32_t * moe_fetch_boxp(int32_t * st, const int n_expert, const int n_trace) {
     return st + n_expert + 1 + 2*n_trace + 1 + 2*n_trace;
@@ -78,7 +84,14 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     if (threadIdx.x == 0) {
         s_t0 = moe_globaltimer();
         if (prof) {
-            g_moe_fetch_t0 = moe_globaltimer();
+            const unsigned long long now = moe_globaltimer();
+            // close the previous layer; the very first one has no predecessor to close
+            if (g_moe_layer_n > 0) {
+                atomicAdd(&g_moe_layer_ns, now - g_moe_layer_t0);
+            }
+            atomicAdd(&g_moe_layer_n, 1ull);
+            g_moe_layer_t0  = now;
+            g_moe_fetch_t0  = now;
         }
     }
     int32_t * owner = shm;            // [n_expert]: smallest index of the ids that select the expert, then -2 - slot
@@ -595,12 +608,17 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
 // Read the GPU-side accumulators of the MoE fetch op. Must be called outside a CUDA graph capture:
 // cudaMemcpyFromSymbol is a synchronous API and fails inside a capture.
-extern "C" __declspec(dllexport) void ggml_cuda_moe_fetch_gpu_stats(int64_t * ns, int64_t * n) {
-    unsigned long long v_ns = 0, v_n = 0;
+extern "C" __declspec(dllexport) void ggml_cuda_moe_fetch_gpu_stats(int64_t * ns, int64_t * n,
+        int64_t * layer_ns, int64_t * layer_n) {
+    unsigned long long v_ns = 0, v_n = 0, l_ns = 0, l_n = 0;
     cudaMemcpyFromSymbol(&v_ns, g_moe_fetch_ns, sizeof(v_ns));
     cudaMemcpyFromSymbol(&v_n,  g_moe_fetch_n,  sizeof(v_n));
-    *ns = (int64_t) v_ns;
-    *n  = (int64_t) v_n;
+    cudaMemcpyFromSymbol(&l_ns, g_moe_layer_ns, sizeof(l_ns));
+    cudaMemcpyFromSymbol(&l_n,  g_moe_layer_n,  sizeof(l_n));
+    *ns       = (int64_t) v_ns;
+    *n        = (int64_t) v_n;
+    *layer_ns = (int64_t) l_ns;
+    *layer_n  = (int64_t) l_n;
 }
 
 // waits for the CPU worker, then adds its rows (or, GGML_MOE_CPU_VERIFY, compares them with the GPU's).

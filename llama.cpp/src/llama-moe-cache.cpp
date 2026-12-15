@@ -2,7 +2,7 @@
 
 // fork: GPU 侧 fetch op 耗时的累加器读取（定义在 moe-fetch.cu，用 extern "C" 避免改 ggml-cuda.h）。
 //   只在 LLAMA_MOE_FWD_PROF 开启时调用，且调用点已经同步过、不在 CUDA graph capture 内。
-extern "C" void ggml_cuda_moe_fetch_gpu_stats(int64_t * ns, int64_t * n);
+extern "C" void ggml_cuda_moe_fetch_gpu_stats(int64_t * ns, int64_t * n, int64_t * layer_ns, int64_t * layer_n);
 
 #include <chrono>
 #include <cstdlib>
@@ -2881,7 +2881,7 @@ struct llama_moe_cache::impl {
         //   定位「decode 比基线慢」时先看这一行。关闭时只有一次 prof_every > 0 的判断，不取时间戳。
         static const int64_t prof_every = getenv("LLAMA_MOE_FWD_PROF") ? atoll(getenv("LLAMA_MOE_FWD_PROF")) : 0;
         static int64_t p_n = 0, p_sync = 0, p_body = 0, p_addr = 0, p_total = 0;
-        static int64_t p_gpu_ns = 0, p_gpu_n = 0;
+        static int64_t p_gpu_ns = 0, p_gpu_n = 0, p_lay_ns = 0, p_lay_n = 0;
         const int64_t p_t0 = prof_every > 0 ? ggml_time_us() : 0;
         ggml_backend_t be = devices[0].backend;
         const int32_t NE = f_n_expert;
@@ -3248,13 +3248,17 @@ struct llama_moe_cache::impl {
             //   cudaMemcpyFromSymbol 不便宜（实测每轮两次把 sync+readback 从 145 us 抬到 620 us），
             //   所以每 100 轮才采一次。
             if (p_n % 100 == 0) {
-                static int64_t p_gpu_last_ns = 0, p_gpu_last_n = 0;
-                int64_t gns = 0, gn = 0;
-                ggml_cuda_moe_fetch_gpu_stats(&gns, &gn);
+                static int64_t p_gpu_last_ns = 0, p_gpu_last_n = 0, p_lay_last_ns = 0, p_lay_last_n = 0;
+                int64_t gns = 0, gn = 0, lns = 0, ln = 0;
+                ggml_cuda_moe_fetch_gpu_stats(&gns, &gn, &lns, &ln);
                 p_gpu_ns += gns - p_gpu_last_ns;
                 p_gpu_n  += gn  - p_gpu_last_n;
+                p_lay_ns += lns - p_lay_last_ns;
+                p_lay_n  += ln  - p_lay_last_n;
                 p_gpu_last_ns = gns;
                 p_gpu_last_n  = gn;
+                p_lay_last_ns = lns;
+                p_lay_last_n  = ln;
             }
             if (p_n % prof_every == 0) {
                 LLAMA_LOG_WARN("fwd-prof: %lld rounds | sync+readback %.1f us | body %.1f us | addr table %.1f us | total %.1f us per round\n",
@@ -3262,8 +3266,12 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("fwd-prof: fetch op on the GPU: %.2f us per op over %lld ops (%.2f per round)\n",
                         p_gpu_n ? (double) p_gpu_ns/1000.0/p_gpu_n : 0.0, (long long) p_gpu_n,
                         p_n ? (double) p_gpu_ns/1000.0/p_n : 0.0);
+                LLAMA_LOG_WARN("fwd-prof: one MoE layer on the GPU: %.2f us per layer over %lld layers (%.2f per round)\n",
+                        p_lay_n ? (double) p_lay_ns/1000.0/p_lay_n : 0.0, (long long) p_lay_n,
+                        p_n ? (double) p_lay_ns/1000.0/p_n : 0.0);
                 p_n = p_sync = p_body = p_addr = p_total = 0;
                 p_gpu_ns = p_gpu_n = 0;
+                p_lay_ns = p_lay_n = 0;
             }
         }
         ggml_backend_tensor_set_async(be, f_state, f_host.data(), 0, ggml_nbytes(f_state));
