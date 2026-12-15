@@ -50,13 +50,24 @@ struct moe_fetch_cpu_args {
 
 // fork: box 参数在 state row 里的布局：boxp[0..1] box 的 device 地址，boxp[2..3] staging 地址表.
 //   device 地址，boxp[4] staging 容量 | (force_box << 30)，boxp[5] 层号。dev_jobs 紧跟其后.
+// GPU-side time of one MoE fetch op: from the first instruction of the plan kernel to the end of
+// the copy kernel, i.e. both kernels plus the gap between them. Measured with %globaltimer inside
+// the kernels, so it works inside CUDA graphs (CUDA events do not: recording an event on a
+// capturing stream and then synchronizing it fails with "operation not permitted on an event last
+// recorded in a capturing stream"). The host reads the accumulators between forwards, outside the
+// capture, with cudaMemcpyFromSymbol.
+__device__ unsigned long long g_moe_fetch_t0 = 0;
+__device__ unsigned long long g_moe_fetch_ns = 0;
+__device__ unsigned long long g_moe_fetch_n  = 0;
+
 static __device__ __forceinline__ int32_t * moe_fetch_boxp(int32_t * st, const int n_expert, const int n_trace) {
     return st + n_expert + 1 + 2*n_trace + 1 + 2*n_trace;
 }
 
 static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const int n_ids, int32_t * __restrict__ st,
         int32_t * __restrict__ pool, const int n_expert, const int n_trace, const int tbase, const int n_trans, int32_t * __restrict__ out,
-        const bool fixed, const int n_pre_max, const moe_fetch_cpu_args cpu, const int64_t * __restrict__ desc) {
+        const bool fixed, const int n_pre_max, const moe_fetch_cpu_args cpu, const int64_t * __restrict__ desc,
+        const int prof) {
     extern __shared__ int32_t shm[];
     __shared__ uint64_t s_t0;
     __shared__ int32_t s_pre_e[MOE_FETCH_PLAN_PRE]; // thread 0 only: ids[i]
@@ -66,6 +77,9 @@ static __global__ void k_moe_fetch_plan(const int32_t * __restrict__ ids, const 
     int pool_top = 0; // thread 0 only: running value of pool[0]
     if (threadIdx.x == 0) {
         s_t0 = moe_globaltimer();
+        if (prof) {
+            g_moe_fetch_t0 = moe_globaltimer();
+        }
     }
     int32_t * owner = shm;            // [n_expert]: smallest index of the ids that select the expert, then -2 - slot
     int32_t * cnt   = shm + n_expert; // [n_expert]: number of ids that select the expert (CPU help only)
@@ -429,7 +443,7 @@ static __device__ __forceinline__ void moe_box_wait_dev(const int32_t * st, cons
 }
 
 static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const int64_t * __restrict__ desc,
-        const int32_t * __restrict__ st, const int n_expert, const int n_trace) {
+        const int32_t * __restrict__ st, const int n_expert, const int n_trace, const int prof) {
     // fork: the box path wait is fused into this kernel (see moe_box_wait_dev). Every block waits once
     //   on its thread 0 (same cache line, read only, no contention), then synchronizes inside the block.
     if (threadIdx.x == 0) {
@@ -437,6 +451,11 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
     }
     __syncthreads();
     const int n_miss = p_nm[0];
+    if (prof && threadIdx.x == 0 && blockIdx.x == 0) {
+        // the steady state is n_miss == 0, so this is where the op ends in practice
+        atomicAdd(&g_moe_fetch_ns, (unsigned long long) (moe_globaltimer() - g_moe_fetch_t0));
+        atomicAdd(&g_moe_fetch_n,  1ull);
+    }
     if (n_miss == 0) {
         return;
     }
@@ -546,9 +565,13 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     // getenv walks the whole environment on every call: it has to be hoisted into a static, or it
     // costs about a microsecond per layer per token (41 layers -> tens of microseconds per token).
     static const bool fetch_fixed = getenv("GGML_MOE_FETCH_FIXED") != nullptr;
+    // GPU-side timing is off unless asked for: the kernels take it as a parameter (constant bank) so
+    // that the default path pays nothing for it.
+    static const int fetch_gpu_prof = getenv("GGML_MOE_FETCH_GPUPROF") != nullptr ? 1 : 0;
     k_moe_fetch_plan<<<1, 256, 2*n_expert*sizeof(int32_t), stream>>>((const int32_t *) ids->data, n_ids, st, (int32_t *) pool->data,
             n_expert, n_trace, tbase, n_trans, (int32_t *) dst->data, fetch_fixed,
-            plan_pre < 0 ? 0 : (plan_pre > MOE_FETCH_PLAN_PRE ? MOE_FETCH_PLAN_PRE : plan_pre), cpu, (const int64_t *) desc->data);
+            plan_pre < 0 ? 0 : (plan_pre > MOE_FETCH_PLAN_PRE ? MOE_FETCH_PLAN_PRE : plan_pre), cpu, (const int64_t *) desc->data,
+            fetch_gpu_prof);
 
     // fork: box 路径的等待已经并进 k_moe_fetch_copy（见那里的注释），这里不再单独发射。
 
@@ -557,7 +580,7 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         return;
     }
     const int32_t * p_nm = st + n_expert + 1 + 2*n_trace;
-    k_moe_fetch_copy<<<FETCH_COPY_BLOCKS, 256, 0, stream>>>(p_nm, (const int64_t *) desc->data, st, n_expert, n_trace);
+    k_moe_fetch_copy<<<FETCH_COPY_BLOCKS, 256, 0, stream>>>(p_nm, (const int64_t *) desc->data, st, n_expert, n_trace, fetch_gpu_prof);
     CUDA_CHECK(cudaGetLastError());
 
     if (prof_every > 0) {
@@ -568,6 +591,16 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             prof_us = prof_n = 0;
         }
     }
+}
+
+// Read the GPU-side accumulators of the MoE fetch op. Must be called outside a CUDA graph capture:
+// cudaMemcpyFromSymbol is a synchronous API and fails inside a capture.
+extern "C" __declspec(dllexport) void ggml_cuda_moe_fetch_gpu_stats(int64_t * ns, int64_t * n) {
+    unsigned long long v_ns = 0, v_n = 0;
+    cudaMemcpyFromSymbol(&v_ns, g_moe_fetch_ns, sizeof(v_ns));
+    cudaMemcpyFromSymbol(&v_n,  g_moe_fetch_n,  sizeof(v_n));
+    *ns = (int64_t) v_ns;
+    *n  = (int64_t) v_n;
 }
 
 // waits for the CPU worker, then adds its rows (or, GGML_MOE_CPU_VERIFY, compares them with the GPU's).
