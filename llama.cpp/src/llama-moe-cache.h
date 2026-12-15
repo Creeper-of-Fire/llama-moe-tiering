@@ -246,6 +246,10 @@ private:
     //   impl，而 prefill 走 staging ring 恰恰是最需要这张表的路径（与 heat 放在外层的理由相同）。
     //   声明在 pimpl 之前：成员按声明逆序析构，这样 impl（和它持有的 CPU help worker 线程）先于这张表析构。
     std::vector<const uint8_t *> host_ptr;
+    // fork: host_ptr 每被改一次就 +1（clear_home / set_home_slot / excl_reconcile）。impl 的
+    //   rebuild_addr_table() 靠它判断 per-expert device 地址表要不要重填：稳态下命中接近 100%，落脚点
+    //   几乎不变，每轮无条件重填 41 x 256 x 3 项要 222 us/token（实测），是纯浪费。
+    uint64_t host_ptr_epoch = 0;
     // fork: 与 host_ptr 同布局的标记：1 = 该 (il, e, w) 在锁页 arena 段里，0 = 在 pageable 段里。
     // host_segments 用它把一次上传切成连续内存的段；device 地址表用它决定填 device address 还是填 0。
     std::vector<uint8_t> host_arena;

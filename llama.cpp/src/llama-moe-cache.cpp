@@ -1122,6 +1122,10 @@ struct llama_moe_cache::wb_state {
     bool exclusive = false;
     std::vector<const uint8_t *> * host_ptr   = nullptr;
     std::vector<uint8_t> *          host_arena = nullptr;
+    uint64_t *                      host_ptr_epoch = nullptr; // 外层的 host_ptr 改动计数（见头文件）
+    // fork: 改过落脚点的 key（clear_home / set_home_slot）。impl 的 rebuild_addr_table() 消费它，只更新
+    //   这几项的 per-expert device 地址，而不是每轮重填整张 41 x 256 x 3 的表（实测 182 us/token）。
+    std::vector<int32_t> addr_dirty;
     // fork: host arena slot 复用（见头文件里 slot_ptr 的说明）。指针指向外层的表，wb_state 自己不持有。
     //   排他式下专家上传到 L1 之后，它在 per-layer 段里的 slot 变成空闲；L1 淘汰写回时优先复用这些 slot，
     //   写回落点从「L2 + L3 的 512 个预留空位」扩到「全部 host slot」。
@@ -1426,6 +1430,7 @@ struct llama_moe_cache::wb_state {
             (*host_ptr)[k]   = nullptr;
             (*host_arena)[k] = 0;
         }
+        addr_dirty.push_back(key);
     }
 
     // fork: 排他式：专家从 host 上传到 L1 —— 清掉落脚点，并把它占的预留空位还回空闲池
@@ -1517,6 +1522,7 @@ struct llama_moe_cache::wb_state {
             (*host_ptr)[k]   = slot_ptr_of(key, s, w);
             (*host_arena)[k] = pin;
         }
+        addr_dirty.push_back(key);
     }
     bool slot_is_pin(int32_t key, int32_t s) const {
         if (slot_pin == nullptr || s < 0) {
@@ -2279,6 +2285,8 @@ struct llama_moe_cache::impl {
     int64_t * f_addr_host   = nullptr;
     void    * f_addr_dev    = nullptr; // 整张表的 device 基址（fetch_slots 按层加偏移）
     int32_t   f_addr_stride = 0; // 每层的专家张量数，各层相同，取最大值 (max over layers)
+    // fork: 上一次 rebuild_addr_table() 看到的 host_ptr_epoch。初值 UINT64_MAX 强制第一次重填。
+    uint64_t  f_addr_epoch  = UINT64_MAX;
 
     // fork: 每个 pinned range 的 device 基址（init_fetch 填），dev_of 用它把 host 指针换成 device address
     std::vector<uintptr_t> dev_base;
@@ -2822,20 +2830,54 @@ struct llama_moe_cache::impl {
         if (!f_addr_host) {
             return;
         }
-        for (size_t il = 0; il < layers.size(); ++il) {
-            if (layers[il].ig < 0) {
-                continue;
-            }
-            for (int32_t e = 0; e < f_n_expert; ++e) {
-                for (size_t ip = 0; ip < layers[il].experts.size(); ++ip) {
-                    const uint8_t * h = host_expert((int32_t) il, e, (int32_t) ip);
-                    f_addr_host[((size_t) il*(size_t) f_n_expert + (size_t) e)*(size_t) f_addr_stride + ip] = (int64_t) dev_of(h);
+        // fork: 这张表只在 host 落脚点变化时需要动。两条触发：
+        //   1. 外层的 host_ptr_epoch 变了（excl_reconcile 补读 late 区 / 第一次 / impl 重建后）-> 全量重填；
+        //   2. 否则只更新 wb_state 记下的脏 key（clear_home / set_home_slot 改过落脚点的那些专家）。
+        //   稳态下每轮只有个位数个专家换入 / 写回，全量重填 41 x 256 x 3 = 31488 项（每项一次 host_expert
+        //   查表 + 一次 dev_of 线性扫 40 个 pinned ranges）实测要 182 us/token，是纯浪费。
+        const uint64_t epoch = owner != nullptr ? owner->host_ptr_epoch : 0;
+        if (epoch != f_addr_epoch) {
+            f_addr_epoch = epoch;
+            for (size_t il = 0; il < layers.size(); ++il) {
+                if (layers[il].ig < 0) {
+                    continue;
+                }
+                for (int32_t e = 0; e < f_n_expert; ++e) {
+                    for (size_t ip = 0; ip < layers[il].experts.size(); ++ip) {
+                        const uint8_t * h = host_expert((int32_t) il, e, (int32_t) ip);
+                        f_addr_host[((size_t) il*(size_t) f_n_expert + (size_t) e)*(size_t) f_addr_stride + ip] = (int64_t) dev_of(h);
+                    }
                 }
             }
+            if (wb != nullptr) {
+                wb->addr_dirty.clear();
+            }
+            return;
         }
+        if (wb == nullptr || wb->addr_dirty.empty()) {
+            return;
+        }
+        for (const int32_t key : wb->addr_dirty) {
+            const int32_t il = key / f_n_expert;
+            const int32_t e  = key % f_n_expert;
+            if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || e < 0 || e >= f_n_expert) {
+                continue;
+            }
+            for (size_t ip = 0; ip < layers[il].experts.size(); ++ip) {
+                const uint8_t * h = host_expert(il, e, (int32_t) ip);
+                f_addr_host[((size_t) il*(size_t) f_n_expert + (size_t) e)*(size_t) f_addr_stride + ip] = (int64_t) dev_of(h);
+            }
+        }
+        wb->addr_dirty.clear();
     }
 
     void begin_forward_impl(bool read) {
+        // fork: begin_forward_impl 的分段耗时（LLAMA_MOE_FWD_PROF=N：每 N 轮打印一次平均，默认关闭）。
+        //   每一轮（= 每个 decode token）跑一次，这里的每一微秒都是固定开销，与 L1 容量、命中率无关 ——
+        //   定位「decode 比基线慢」时先看这一行。关闭时只有一次 prof_every > 0 的判断，不取时间戳。
+        static const int64_t prof_every = getenv("LLAMA_MOE_FWD_PROF") ? atoll(getenv("LLAMA_MOE_FWD_PROF")) : 0;
+        static int64_t p_n = 0, p_sync = 0, p_body = 0, p_addr = 0, p_total = 0;
+        const int64_t p_t0 = prof_every > 0 ? ggml_time_us() : 0;
         ggml_backend_t be = devices[0].backend;
         const int32_t NE = f_n_expert;
         const int32_t o_nt = NE, o_tr = NE + 1, o_nm = o_tr + 2*f_trace;
@@ -2849,6 +2891,7 @@ struct llama_moe_cache::impl {
                 heat->gpu_fwd++;
             }
         }
+        const int64_t p_t1 = prof_every > 0 ? ggml_time_us() : 0;
         f_calls++;
 
         // 0. the experts admitted by DMA during the last forward are mapped to their slots
@@ -3168,7 +3211,21 @@ struct llama_moe_cache::impl {
                 memset(boxp, 0, 6*sizeof(int32_t));
             }
         }
+        const int64_t p_t2 = prof_every > 0 ? ggml_time_us() : 0;
         rebuild_addr_table();
+        if (prof_every > 0) {
+            const int64_t p_t3 = ggml_time_us();
+            p_n++;
+            p_sync  += p_t1 - p_t0;
+            p_body  += p_t2 - p_t1;
+            p_addr  += p_t3 - p_t2;
+            p_total += p_t3 - p_t0;
+            if (p_n % prof_every == 0) {
+                LLAMA_LOG_WARN("fwd-prof: %lld rounds | sync+readback %.1f us | body %.1f us | addr table %.1f us | total %.1f us per round\n",
+                        (long long) p_n, (double) p_sync/p_n, (double) p_body/p_n, (double) p_addr/p_n, (double) p_total/p_n);
+                p_n = p_sync = p_body = p_addr = p_total = 0;
+            }
+        }
         ggml_backend_tensor_set_async(be, f_state, f_host.data(), 0, ggml_nbytes(f_state));
         ggml_backend_tensor_set_async(be, f_pools, f_pool_host.data(), 0, ggml_nbytes(f_pools));
 
@@ -5868,6 +5925,7 @@ void llama_moe_cache::excl_reconcile() {
                 host_ptr[k]   = p + j*leb + off_w[w];
                 // 锁页且登记进 pinned ranges 的那块才有 device address（GPU 侧零拷贝读），其余走 box
                 host_arena[k] = (late_pin[i] && late_dev) ? 1 : 0;
+                host_ptr_epoch++; // 落脚点变了，per-expert device 地址表要重填
             }
         }
         if (late_pin[i]) {
@@ -5959,6 +6017,7 @@ void llama_moe_cache::init_wb(const llama_model & model) {
     t->exclusive  = excl;
     t->host_ptr   = excl ? &host_ptr   : nullptr;
     t->host_arena = excl ? &host_arena : nullptr;
+    t->host_ptr_epoch = excl ? &host_ptr_epoch : nullptr;
     // fork: slot 复用表（只在排他式下有意义：包含式下 host 装全集，slot 不需要复用，写回也不需要）
     if (excl && slot_cap > 0) {
         t->slot_ptr       = &slot_ptr;
