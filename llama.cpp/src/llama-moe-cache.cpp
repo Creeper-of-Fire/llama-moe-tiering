@@ -2705,8 +2705,14 @@ struct llama_moe_cache::impl {
                     // fork: 逐专家查 slot 的 device 地址。锁页 arena 段的 slot 由 cudaMallocHost 分配，
                     // 拿得到 device address；pageable 段的 slot 拿不到，填 0 —— k_moe_fetch_copy 读到 0
                     // 就是垃圾，所以这一版的 fetch 全局关闭（见 impl 构造里的说明），下一步恢复。
+                    // fork: h == nullptr 表示这个专家不在 host（L1 计划内 / 只在 L4 的 GGUF 里）。表项必须是 0：
+                    //   k_moe_fetch_plan 用「表项为 0」判定该专家没有 device address、必须走 box 路径由 CPU worker
+                    //   从 GGUF 搬进 staging。排他式下 data + e*nb[2] 指向物理 slot e = 专家 n1+e（另一个专家），
+                    //   非 0 会被判成「在 host」而走 copy 路径，把错的专家拷进 L1。
+                    //   （init_fetch 之后每轮 begin_forward_impl 会 rebuild_addr_table() 整张重填，所以这里的
+                    //    表项只活到第一次 forward；填 0 是让这段时间也正确，不是依赖那次重填。）
                     const uint8_t * h = host_expert(il, e, (int32_t) ip);
-                    const uintptr_t a = h ? dev_of(h) : dev_of((const uint8_t *) l.experts[ip]->data + (size_t) e*l.experts[ip]->nb[2]);
+                    const uintptr_t a = h ? dev_of(h) : 0;
                     addr[((size_t) il*f_n_expert + e)*n_w_stride + ip] = (int64_t) a;
                 }
                 desc[16*il + 2 + 3*ip] = (int64_t) l.experts[ip]->nb[2];
