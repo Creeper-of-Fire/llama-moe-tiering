@@ -3957,6 +3957,22 @@ void llama_moe_cache::wb_state::submit_round(impl * im, int32_t force_n, int32_t
     if (slot_free_pin != nullptr && slot_free_page != nullptr) {
         const int32_t level = std::max(2, r1 / std::max(1, n_layer));
         for (int32_t il = 0; il < (int32_t) slot_free_pin->size(); ++il) {
+            // fork: 这一层没有 host slot（MTP / draft 层的专家常驻显存，或者 loader 没给这一层分过级）就跳过。
+            //   不跳过的话 demote_pinned 找不到任何 owner 非 -1 的 slot，返回 -1，于是每一轮都空转一次并打一条
+            //   WARN（实测 6166 个 token 打 6166 条）。这一层本来就没有「锁页水位」这个概念。
+            if (slot_owner != nullptr && slot_cap > 0) {
+                bool any_slot = false;
+                for (int32_t s = 0; s < slot_cap; ++s) {
+                    const size_t j = (size_t) il*(size_t) slot_cap + (size_t) s;
+                    if (j < slot_owner->size() && (*slot_owner)[j] >= 0) {
+                        any_slot = true;
+                        break;
+                    }
+                }
+                if (!any_slot) {
+                    continue;
+                }
+            }
             const int32_t n_pin_free = (int32_t) (*slot_free_pin)[(size_t) il].size();
             // 在途的降级也算了（一次降级占源 + 目标两个 in-flight slot），否则每轮都会重复发起
             int32_t in_flight = 0;
