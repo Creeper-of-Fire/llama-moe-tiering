@@ -194,6 +194,10 @@ struct moe_cpu_worker {
     std::atomic<uint64_t> st_t[4] = {}; // us: quantize x, gate/up, swiglu, down
 
     // fork: (il, e, m) 的 host 指针，查不到退回 L.w[m] + e*L.nb2[m]（与改动前逐字节恒等）
+    //   注意这条路径有和 moe_box_worker 一样的竞争：h_ptr 指向外层的 host_ptr 表，主线程的 begin_forward
+    //   会改那张表，而写回 DMA 是异步的 —— 这里的读可能拿到已经释放 / 被别的专家的写回覆盖的 slot。
+    //   box 路径已经改成一律从 GGUF 读（见 moe_box_worker::process）；这个 worker 只在 LLAMA_MOE_CPU=1 时
+    //   启用（那条 lane 已被否决，默认关闭），所以当前不受影响，但要启用它得先给 slot 加 in-flight 引用。
     const uint8_t * expert_w(int il, int e, int m, const moe_cpu_layer & L) const {
         if (h_ptr && il >= 0 && e >= 0 && e < h_n_expert && m >= 0 && m < h_ptr_stride) {
             const uint8_t * p = h_ptr[((size_t) il*h_n_expert + (size_t) e)*h_ptr_stride + (size_t) m];
@@ -614,14 +618,26 @@ struct moe_box_worker {
             for (int w = 0; w < nw; ++w) {
                 const size_t es  = w_size[(size_t) il*(size_t) stride + (size_t) w];
                 uint8_t * dst    = stage + area_off[(size_t) w] + (size_t) k*max_size[(size_t) w];
-                const uint8_t * src = h_ptr ? h_ptr[((size_t) il*(size_t) h_n_expert + (size_t) e)*(size_t) h_ptr_stride + (size_t) w] : nullptr;
-                if (src != nullptr) {
-                    memcpy(dst, src, es);
-                } else if (owner != nullptr) {
-                    // fork: L4 —— 这个专家不在 host，从 GGUF 文件读（同步读；staging 的 slot 归这个 job 独占）
-                    owner->l4_read(il, w, e, 0, es, dst);
-                    st_l4++;
+                // fork: 一律从 GGUF 读权威数据，不走 h_ptr。
+                //   h_ptr 直接指向外层的 host_ptr 表，而这个 worker 线程与主线程并发：主线程的 begin_forward 会
+                //   clear_home / set_home_slot / slot_release 改那张表，而写回 DMA 是异步的 —— 主线程提交 DMA 后
+                //   立刻返回，slot 可能已被释放并分配给另一个专家的写回，worker 的 memcpy 还在读它。
+                //   实测（L1 bank 与 GGUF 逐字节比对）这样会读到别的专家的数据：7b3764e 的 target 输出因此与
+                //   基线分叉，draft acceptance 从 0.80 掉到 0.38。
+                //   GGUF 是唯一权威副本，读它不可能拿到别人的数据。代价是 host pageable 段的专家也要走磁盘
+                //   （每 forward 约 0.45 个 box job x 1-3 ms）。要拿回这条快路径得给 slot 加 in-flight 引用，
+                //   让主线程在 ack 之前不能释放 / 复用它 —— 那是性能任务的事，正确性先这样。
+                if (owner == nullptr) {
+                    // fork: fail loud —— box 路径的全部数据都来自 GGUF，拿不到 owner 就一个字节都读不了。
+                    //   继续跑只会让 copy kernel 读到 staging 里上一层留下的数据，静默产生垃圾。
+                    GGML_ABORT("moe box worker: layer %d expert %d has no owner to read the expert from the GGUF file", il, e);
                 }
+                if (!owner->l4_read(il, w, e, 0, es, dst)) {
+                    // fork: fail loud —— 读不到就是配置错了（!excl / 张量不在 l4_src 里 / 下标越界），
+                    //   不是「这个专家恰好不在文件里」。放过去 copy kernel 就读 staging 里的旧数据。
+                    GGML_ABORT("moe box worker: cannot read layer %d expert %d tensor %d from the GGUF file", il, e, w);
+                }
+                st_l4++;
             }
         }
     }
