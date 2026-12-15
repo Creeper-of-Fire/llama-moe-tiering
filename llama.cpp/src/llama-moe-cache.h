@@ -262,6 +262,27 @@ private:
     int32_t host_n_expert   = 0;
     void init_host_ptr(const llama_model & model);
 
+    // fork: host arena slot 的复用（排他式）。专家从 host 上传到 L1 之后，它在 per-layer 段里占的那个物理 slot
+    //   并没有消失 —— host_ptr 的表项被 clear_home() 置空只是「没人指向它了」，内存还占着。复用这些 slot
+    //   之后，L1 淘汰的专家才有地方写回（否则只有 L2 / L3 的 512 个预留空位，稳态下 2961 个只能丢 L4）。
+    //   一个 slot 的物理地址永远不变（slot_ptr 按 (il, slot, 张量) 存），slot 只能同层复用
+    //   （各层单专家字节数不同：1.69..1.95 MiB）。
+    //   放在外层而不是 impl 里（与 host_ptr / wb 同理）：prefill 时 release_banks() 会销毁 impl，而 slot 的归属
+    //   跨 forward 存活。声明在 pimpl 之前，成员按声明逆序析构，impl 先于这张表析构。
+    // fork: slot 的第 w 个专家张量的地址。必须按 (slot, 张量) 存，不能只存一个 base 再加偏移：
+    //   arena / pageable 段的物理布局是「按 (张量, 专家) 顺序」—— 张量 0 的全部 slot 连续，然后才是张量 1 的，
+    //   所以一个 slot 的三个张量在内存里并不首尾相接，各层的张量大小也不同（1.69..1.95 MiB 的差别就在这里）。
+    std::vector<const uint8_t *> slot_ptr;   // [(il*slot_cap + s)*host_ptr_stride + w]
+    std::vector<uint8_t>          slot_pin;   // 同布局，1 = 锁页 arena 段（有 device address，零拷贝），0 = pageable
+    std::vector<int32_t>          slot_owner; // 同布局，il*n_expert + e，-1 = 空闲
+    std::vector<int32_t>          key_slot;   // [il*n_expert + e] 该专家当前占的 slot，-1 = 不占任何 slot
+    // 每层的空闲栈。锁页与 pageable 分开：写回是 cudaMemcpyAsync D2H，目标是 pageable 会退化成同步拷贝，
+    // 所以先找锁页 slot，找不到再考虑 pageable slot（L3，box memcpy 182 us/专家）。
+    std::vector<std::vector<int32_t>> slot_free_pin;
+    std::vector<std::vector<int32_t>> slot_free_page;
+    int32_t slot_cap = 0; // 每层 slot 数的上限（各层取最大值）
+    void init_slots(const llama_model & model);
+
     // fork: 段内 LRU 的状态。放外层而不是 impl 里（与 host_ptr / heat 同理）：prefill 时 llama_context 主动
     //   release_banks() 会销毁 impl，而换区状态跨 forward 存活。声明在 pimpl 之前，成员按声明逆序析构，
     //   这样 impl（和它持有的 CPU help worker 线程）先于这份状态析构。
