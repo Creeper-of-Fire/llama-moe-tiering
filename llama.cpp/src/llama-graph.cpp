@@ -2545,7 +2545,21 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         if (cpu_used) {
             *cpu_used = x != nullptr && slots->src[4] == x;
         }
-        ggml_backend_sched_set_tensor_backend(sched, slots, llama_moe_backend_in_sched(sched, moe_cache->backend(il)));
+        {
+            // fork: 注释承诺的 fail loud：cache 有 backend 但这个 sched 里没有同 device 的实例时必须 abort。
+            //   传 nullptr 给 set_tensor_backend 是「不指定」，scheduler 会自己决定 slots 挂在哪 —— 那不是降级，
+            //   是把一条本该钉在 GPU 上的 op 交给 scheduler 猜。cache 自己没有 backend（auto_resident 不存在）
+            //   时不指定才是对的，所以只对「有 backend 却找不到」fail loud。
+            ggml_backend_t want = moe_cache->backend(il);
+            if (want != nullptr) {
+                ggml_backend_t sb = llama_moe_backend_in_sched(sched, want);
+                if (sb == nullptr) {
+                    GGML_ABORT("layer %d: the backend of the MoE cache is not in this scheduler, so the slot map "
+                               "would be placed by the scheduler instead of being pinned to the device", il);
+                }
+                ggml_backend_sched_set_tensor_backend(sched, slots, sb);
+            }
+        }
         cb(slots, "ffn_moe_fetch", il);
         return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
     }
@@ -2578,10 +2592,19 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
-    if (!ggml_backend_supports_op(llama_moe_backend_in_sched(sched, moe_cache->backend(il)), slots)) {
+    // fork: 同上，cache 有 backend 却在这个 sched 里找不到同 device 的实例时 fail loud。
+    ggml_backend_t want = moe_cache->backend(il);
+    ggml_backend_t sb   = want != nullptr ? llama_moe_backend_in_sched(sched, want) : nullptr;
+    if (want != nullptr && sb == nullptr) {
+        GGML_ABORT("layer %d: the backend of the MoE cache is not in this scheduler, so the slot map would be "
+                   "placed by the scheduler instead of being pinned to the device", il);
+    }
+    if (sb != nullptr && !ggml_backend_supports_op(sb, slots)) {
         return nullptr;
     }
-    ggml_backend_sched_set_tensor_backend(sched, slots, llama_moe_backend_in_sched(sched, moe_cache->backend(il)));
+    if (sb != nullptr) {
+        ggml_backend_sched_set_tensor_backend(sched, slots, sb);
+    }
     cb(slots, "ffn_moe_slots", il);
 
     return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]); // [n_expert_used, n_tokens]
