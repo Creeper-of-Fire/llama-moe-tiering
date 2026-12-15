@@ -348,6 +348,11 @@ extern "C" {
         // 0 = 默认 = 不给 pageable 内存 = L3 禁用（L2 满了直接把最冷的丢 L4）。
         size_t moe_pageable_size;
 
+        // fork: auto_resident（L1）生长时保留的空闲显存（字节），0 = 不留余量 [EXPERIMENTAL]
+        // 加载期就要用它：L1 的实际大小是 min(moe_cache_size, 空闲显存) - margin，预排必须按这个值算，
+        // 否则会按上限把太多专家留在 L4（实测预排 6880 / 实际 5914，差的 966 个要额外塞进 late host 区）。
+        size_t moe_cache_margin;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data

@@ -329,7 +329,10 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         // 构造时快照一次，所以 draft（MTP）/ -fit 预演再走一次 llama_model_load 也不会改动已建好的 wb_state。
         llama_moe_expert_host_set_pageable_budget(params.moe_pageable_size);
         // fork: 排他式：auto_resident 的硬上限在加载期就要已知（context 还没建），loader 靠它决定 L1 装多少专家
-        ml.moe_cache_bytes = params.moe_cache_size;
+        ml.moe_cache_bytes  = params.moe_cache_size;
+        // fork: margin 同样要在加载期已知：L1 的实际大小是 min(上限, 空闲显存) - margin，只按上限预排会把
+        //   装不下的专家全留在 L4，运行时再塞进 late host 区（实测 960 个 / 1.70 GiB）。
+        ml.moe_cache_margin = params.moe_cache_margin;
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));

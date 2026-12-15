@@ -1347,7 +1347,9 @@ struct llama_moe_cache::wb_state {
     }
 
     // fork: host 侧的降级：把该层最冷的锁页专家 memcpy 到 pageable slot（182 us），腾出一个锁页空位给写回用。
-    // pageable 没有空位时丢 L4（GGUF 有全集，下次换入读文件 1-3 ms）。返回腾出来的锁页 slot，-1 = 腾不出来。
+    // pageable 没有空位时丢 L4（GGUF 有全集，下次换入读文件 1-3 ms）。
+    // 返回 -1 = 腾不出来；0 = 丢 L4，源 slot 立刻回锁页空闲栈（调用方可以马上用）；1 = 投给后台线程 memcpy，
+    // 源 slot 要等 poll_demote() 转正才回空闲栈。调用方靠这个区分「现在能不能拿到空位」。
     int32_t demote_pinned(int32_t il) {
         if (slot_seq == nullptr || slot_owner == nullptr || slot_pin == nullptr || key_slot == nullptr ||
                 slot_free_pin == nullptr || slot_clock == nullptr || il < 0) {
@@ -1393,7 +1395,7 @@ struct llama_moe_cache::wb_state {
             demote_jobs.push_back({ key, il, s_old, s_new });
         }
         demote_cv.notify_one();
-        return 0;
+        return 1; // 异步：源 slot 要等 poll_demote() 转正才回空闲栈（0 = 丢 L4，源立刻可用）
     }
 
     // fork: 排他式：专家进了 L1（auto_resident），host 的副本作废 —— 一个专家只有一份。
@@ -3840,46 +3842,79 @@ void llama_moe_cache::wb_state::submit_round(impl * im, int32_t force_n, int32_t
     for (const impl::group & g : im->groups) {
         n_parts += (int32_t) g.parts.size();
     }
-    // fork: 每个 partition 的 free 水位：fetch 路径每轮至少要 max(8, 1.5*peak+4) 个 slot，所以水位不能低于 8。
+    // fork: 空闲目标数（缓冲）。水位 = 该 partition 的容量上限 - 空闲目标数：live 超过水位多少就踢多少。
+    // fetch 路径每轮至少要 max(8, 1.5*peak+4) 个 slot，所以空闲目标不能低于 8。
     const int32_t level = std::max(8, r1 / std::max(1, n_parts));
     int32_t submitted = 0;
     for (size_t ig = 0; ig < im->groups.size(); ++ig) {
         impl::group & g = im->groups[ig];
         for (size_t ip = 0; ip < g.parts.size(); ++ip) {
             const int32_t part = (int32_t) ip;
-            const int32_t want = force_n >= 0
-                    ? (part == force_part ? force_n : 0)
-                    : std::min(level, std::max(0, level - g.lru.n_free_part(part)));
-            if (want <= 0) {
-                continue;
-            }
-            // fork: 该 partition 的 live slot 按 last_used 升序（最冷在前），提交最冷的 want 个。
+            // fork: 该 partition 的 live slot 按 last_used 升序（最冷在前）。
             // partial_sort 是 O(n log want)，want 小时接近 O(n)。
             cand_buf.clear();
             const int32_t base = g.lru.part_base[ip];
             const int32_t n    = g.lru.n_part_slots[ip];
+            // fork: 在飞写回 = detach 的 slot（in_lru = 0 但 key_of 还在）。它们已经在腾空间的路上，但还没变成
+            //   free —— 空闲目标要靠它们兑现，所以算占用（不减的话 live 刚好等于 cap_target 就误以为够了，
+            //   实测 live 2958 / free 0 / in-flight 32，pool 每轮都 BLOCKED 等 DMA）。
+            int32_t n_detach = 0;
             for (int32_t i = 0; i < n; ++i) {
                 const int32_t s = base + i;
                 if (g.lru.in_lru[(size_t) s]) {
                     cand_buf.push_back({g.lru.last_used[(size_t) s], s});
+                } else if (g.lru.key_of[(size_t) s] >= 0) {
+                    n_detach++;
                 }
             }
+            // fork: 进来多少踢掉多少 —— live 超过水位多少就踢多少，没有上限。水位只是缓冲：稳态下踢掉的量
+            //   等于换入的量，所以水位设 50 / 100 / 200 都一样。
+            //   旧的 min(level, level - free) 有两个错：(1) 那个 min 是上限，一轮进来 100 个也只踢 32 个，
+            //   水位被突破、积压到下一轮（实测 R1=16 时 BLOCKED 从 39 涨到 744）；(2) 它按 free 算，把 pool
+            //   保留 / 写回中的 slot（空着但不在空闲栈里）当成占用，踢得比需要的多。按 live 算两者都没有。
+            const int32_t n_tr       = g.lru.n_trans_of.empty() ? 0 : g.lru.n_trans_of[ip];
+            // fork: pool 马上要从空闲栈里取走 want_pool 个（上一轮的 miss 峰值估出来的），它们这一轮就不再是空闲了。
+            //   不提前算进占用，free 会在 submit_round 之后才被 pool 抽干，而写回要等下一轮开头才转正 —— 永远慢
+            //   一拍，pool 每轮都拿不到 slot（实测 BLOCKED 228 次）。写回是为了下一轮的 pool 准备的，所以水位必须
+            //   按「这一轮 pool 会要多少」来维持，而不是按「现在还剩多少」。
+            const int32_t prow      = g.parts[ip].pool_row;
+            const int32_t pool_want = prow < 0 || im->f_peak.empty() ? level
+                    : std::min(im->f_pool, std::max(8, (int32_t) (1.5f*im->f_peak[(size_t) prow]) + 4));
+            const int32_t cap_target = std::max(0, n - n_tr - level - n_detach - pool_want);
+            const int32_t want = force_n >= 0
+                    ? (part == force_part ? force_n : 0)
+                    : std::max(0, (int32_t) cand_buf.size() - cap_target);
             const size_t n_cand = std::min((size_t) want, cand_buf.size());
+            if (n_cand == 0) {
+                continue;
+            }
             std::partial_sort(cand_buf.begin(), cand_buf.begin() + (long) n_cand, cand_buf.end());
             for (size_t ci = 0; ci < n_cand; ++ci) {
                 const int32_t v   = cand_buf[ci].second;
                 const int32_t key = g.lru.key_of[(size_t) v];
                 const int32_t il  = key / n_expert;
-                // fork: 写回只能落锁页 slot（cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝）。锁页空位不够就停 ——
-                // 水位由下面 host 那一步独立维持，L1 的降级不替 host 做决定。扔不进去是「什么东西没调试好」的信号。
-                const int32_t hslot = slot_alloc(key, /*want_pin =*/ true);
+                // fork: 写回只能落锁页 slot（cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝）。这一层 host 没有锁页
+                //   空位时让 host 自己腾一个 —— 级联是自动的（往下一级扔，下一级自己感应到压力），不是回退：
+                //   demote_pinned 返回 0 = 丢 L4，源 slot 立刻回空闲栈、可以马上用；返回 1 = 投给后台线程 memcpy，
+                //   要等 poll_demote 转正，这一轮拿不到。腾不出来才打诊断（fail loud），并跳过这个候选继续试别的层
+                //   —— 停掉整个 partition 会让空闲栈彻底补不上，下一轮 pool 必然 BLOCKED（实测 6873 次）。
+                int32_t hslot = slot_alloc(key, /*want_pin =*/ true);
+                int32_t d     = -1;
                 if (hslot < 0) {
-                    n_pool_fail++;
-                    LLAMA_LOG_WARN("moe write-back: no page-locked host slot for layer %d (free %zu): the L1 demotion "
-                                   "stops here this round -- the host page-locked level is maintained by the step below "
-                                   "and should always have room\n",
-                            il, slot_free_pin == nullptr ? (size_t) 0 : (*slot_free_pin)[(size_t) il].size());
-                    break;
+                    d = demote_pinned(il);
+                    if (d == 0) {
+                        hslot = slot_alloc(key, /*want_pin =*/ true);
+                    }
+                    if (hslot < 0) {
+                        n_pool_fail++;
+                        if (n_pool_fail <= 10 || n_pool_fail % 1000 == 0) {
+                            LLAMA_LOG_WARN("moe write-back: no page-locked host slot for layer %d (free %zu%s): the L1 "
+                                           "demotion skips this expert this round\n",
+                                    il, slot_free_pin == nullptr ? (size_t) 0 : (*slot_free_pin)[(size_t) il].size(),
+                                    d == 1 ? ", one demotion in flight" : "");
+                        }
+                        continue;
+                    }
                 }
                 submit(im, (int32_t) ig, il, key % n_expert, v, hslot);
                 submitted++;
@@ -4263,9 +4298,22 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
     g_moe_tier.n1.assign(n_layers, 0);
     g_moe_tier.ident.assign(n_layers, 0);
     g_moe_tier.order.resize(n_layers*(size_t) n_expert);
-    // L1 的预算按「每层同一个比例」分：auto_resident 的 slot 是同一 partition 的各层共享的一个池（见 impl 的
-    // group/part），各层热度分布接近（实测 31 层各占 2.9%..3.7%），所以按比例估每层能占多少 slot。
-    const double frac = (double) l1_bytes/(double) host_total_bytes;
+    // fork: 预排按 L1 实际能装载的 slot 数算，不是按预算字节的比例。预算字节只是上限，L1 实际装得下的
+    //   专家数要扣三样，缺一样 host 就会少分配、专家被留在 L4（实测预排 6000 / 实际装载 5866，
+    //   L1 + host 合计 10234 < 10240，两边零空余）：
+    //   1. slot 的字节数用全体专家的平均值 —— 各层 1.69..1.95 MiB，partition 按量化类型分组。
+    //   2. transient slots：占 L1 的 slot 但不装载专家（impl 的 f_trans = 24，每个 type partition 一份，
+    //      两个 partition 共 48 个）。按字节比例算会把它们也算成能装专家的位置。
+    //   3. 预排保留：L1 的实际大小是 min(上限, 空闲显存) - margin，而空闲显存在加载期查不到
+    //      （KV cache 与 compute buffer 在 context 创建时才分配），按上限算必然偏高。实测 13000 MiB 的上限
+    //      在 16376 MiB 的卡上只装得下 10670 MiB，差 3.3%，这里留 5%。
+    //   保守方向是「L1 估小、host 估大」：估小了 host 多出空位（正好是运行时写回要的水位），估大了才有
+    //   excl_reconcile 往 late host 区补 —— 那是补丁，不该是常规路径。
+    const double avg_leb = (double) host_total_bytes/((double) n_layers*(double) n_expert);
+    const double n_trans = 2.0*24.0; // 见 impl 的 f_trans，按 type partition 份数
+    const double reserve = 0.05;
+    const double l1_slots = ((double) l1_bytes/avg_leb - n_trans)*(1.0 - reserve);
+    const double frac    = l1_slots/((double) n_layers*(double) n_expert);
     int64_t n1_total = 0;
     for (size_t i = 0; i < n_layers; ++i) {
         g_moe_tier.il[i] = layers[i].il;
@@ -5298,7 +5346,8 @@ bool llama_moe_cache::host_layout_identity(int32_t il) const {
             return i < plan_ident.size() && plan_ident[i] != 0;
         }
     }
-    // 不在加载期的分级计划里：loader 没给这一层分过级，布局是包含式的
+    // 不在加载期的分级计划里：这一层的专家不在 host（MTP / draft 层常驻显存），或者 loader 没给这一层分过级
+    // （布局是包含式的）。两种情况都可以直接读张量本身。
     return true;
 }
 

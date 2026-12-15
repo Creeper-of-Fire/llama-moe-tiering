@@ -60,6 +60,34 @@ static int llama_moe_expert_layer(const std::string & name) {
     return atoi(name.substr(dot1 + 1, dot2 - dot1 - 1).c_str());
 }
 
+// fork: MTP（draft）层的专家常驻显存，不走 host 分层。
+//   MTP draft context 没有 auto_resident（speculative.cpp 把它的 moe_cache_size 设成 0），它的 MoE 层只能
+//   直接读权重张量本身。放在 host 锁页里就是每个 draft token 跨 PCIe 零拷贝读 8 个专家（实测 15.6 MiB/token，
+//   nsys 里是 decode 掉 30% 的那一项）；放在显存里则零 PCIe，代价是常驻这一层的全部专家（256 x 1.69 MiB）。
+//   MTP 层的专家与主模型完全不同：GGUF 里 blk.40 有自己独立的 ffn_gate_exps / ffn_up_exps / ffn_down_exps，
+//   权重与主模型的专家张量无关。所以它不能进主 context 的 L1，也不该去抢 L1 的 slot —— 常驻显存是唯一
+//   不与主模型冲突的做法，draft 的 mul_mat_id 直接读显存里的张量即可。
+//   条件：MoE 开启（moe_cache_bytes > 0）且 MTP 层真的被加载（load_mtp）。LLAMA_MOE_MTP_HOST=1 恢复旧的
+//   host 零拷贝，只用于 A/B 对照。
+static bool llama_moe_mtp_experts_in_vram(const llama_hparams & hparams, int il, size_t moe_cache_bytes, bool load_mtp) {
+    if (moe_cache_bytes == 0 || !load_mtp) {
+        return false;
+    }
+    // n_layer_nextn 被挪用作 router layer 时不是真 MTP（与 llama_context 里的判断一致）
+    if (hparams.n_layer_nextn == 0 || hparams.router_layer >= 0) {
+        return false;
+    }
+    static const bool force_host = []() {
+        const char * env = getenv("LLAMA_MOE_MTP_HOST");
+        return env && atoi(env) != 0;
+    }();
+    if (force_host) {
+        return false;
+    }
+    // n_layer() 不含 nextn 层，所以 MTP 层从 n_layer() 开始
+    return il >= (int) hparams.n_layer();
+}
+
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
@@ -1326,11 +1354,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // ones it misses). Keeping this as one path means a change to how the experts are handled
         // (another upload strategy, a different cache granularity, expert-level prefetch) is
         // made here and nowhere else.
-        // fork: 所有层的专家都走这条路径（41 层全部按热度分层，不再有「整层常驻显存」）。
+        // fork: 主模型的专家都走这条路径（全部按热度分层，不再有「整层常驻显存」）。
+        // MTP（draft）层的专家是例外：它们常驻显存，落到下面的普通 buft 选择。
         {
             llama_moe_private_experts_deprecated_warn();
             const int il_expert = llama_moe_expert_layer(tn.str());
-            if (il_expert >= 0) {
+            if (il_expert >= 0 && !llama_moe_mtp_experts_in_vram(hparams, il_expert, moe_cache_bytes, load_mtp)) {
                 // fork: 每层的专家独占一个 context（moe_shard = 层号），llama_model_load 的分配循环据此走
                 // slot 化分配（llama_moe_expert_slots_alloc_layer）：每层在锁页 arena 里有一段、在 pageable 里
                 // 有一段，段内地址连续，一个专家只有一份。--moe-pin-mib 是 arena 大小：0 = 不限（该层全部
@@ -1342,6 +1371,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 }
                 moe_shard = il_expert;
                 return ebuft;
+            }
+            if (il_expert >= 0) {
+                // fork: MTP 层的专家常驻显存：moe_shard 保持 -1，不走 host slot 化分配，落到下面的普通 buft
+                //   选择（与 attention 等其他权重一样进显存 buffer）。draft 的 mul_mat_id 直接读它，零 PCIe。
+                //   记下字节数：llama_model_load 要把它从 L1 的预算里扣掉，否则加载期预排的 n1 会估高。
+                moe_mtp_vram_bytes += ggml_nbytes(t_meta);
             }
         }
 

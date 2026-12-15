@@ -1954,15 +1954,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // 的 moe_cache_fit_to_free() 才知道，所以加载期只能按上限预排，运行时再对账（见 init_wb 的日志）。
             const char * excl_env = getenv("LLAMA_MOE_EXCL");
             const bool   excl     = ml.moe_cache_bytes > 0 && (excl_env == nullptr || atoi(excl_env) != 0);
-            // fork: MTP（draft）context 会跑的层。它没有 auto_resident（speculative.cpp 把 moe_cache_size 设成 0），
-            // MoE 层走普通 mul_mat_id 零拷贝读 t->data + e*nb[2]，排他式下这个算术只在「物理 slot 号 = 专家编号」
-            // 且「全部专家都在 host」时成立，所以这些层按编号顺序填、全部进 host 且全部锁页。
-            // n_layer_nextn 被挪用作 router layer 时不是真 MTP（与 llama_context 里的判断一致）。
-            const int32_t il_draft_first = (hparams.n_layer_nextn > 0 && hparams.router_layer < 0)
-                    ? (int32_t) hparams.n_layer() : -1;
+            // fork: MTP（draft）层的专家常驻显存（见 loader 的 llama_moe_mtp_experts_in_vram），它们根本不在 host，
+            // 所以这里没有 ident 层了：il_draft_first 传 -1。draft 的 MoE 层直接读显存里的张量，零 PCIe。
+            const int32_t il_draft_first = -1;
+            // fork: L1 的预排预算 = 上限 - margin - MTP 层常驻显存。三项都要扣：
+            //   上限只是 cap，L1 实际是 min(上限, 空闲显存) - margin（实测 13000 MiB 的 cap 在 16376 MiB 的卡上
+            //   只装得下 5914 slot）；MTP 层的专家常驻显存，同样占掉 L1 的额度。不扣的话预排按偏高的 frac 估，
+            //   装不下的专家全留在 L4，运行时再由 excl_reconcile 塞进 late host 区（实测 960 个 / 1.70 GiB）。
+            const size_t l1_reserved = ml.moe_mtp_vram_bytes + ml.moe_cache_margin;
+            const size_t l1_bytes = excl && ml.moe_cache_bytes > l1_reserved
+                    ? ml.moe_cache_bytes - l1_reserved : 0;
             llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard, host_total, leb_max,
-                    moe_layers.data(), moe_layers.size(), excl ? ml.moe_cache_bytes : 0, (int32_t) hparams.n_layer(),
+                    moe_layers.data(), moe_layers.size(), l1_bytes, (int32_t) hparams.n_layer(),
                     il_draft_first);
+            if (ml.moe_mtp_vram_bytes > 0) {
+                LLAMA_LOG_INFO("%s: the MTP (draft) layers keep their experts in VRAM: %.2f MiB, they are not part of "
+                               "the host tiers and not in the L1 slot budget (%.2f MiB left for it)\n", __func__,
+                        ml.moe_mtp_vram_bytes/1024.0/1024.0, l1_bytes/1024.0/1024.0);
+            }
         }
     }
 
@@ -3102,6 +3111,7 @@ llama_model_params llama_model_default_params() {
         /*.moe_pin_size                =*/ 0,
         /*.moe_cache_size              =*/ 0,
         /*.moe_pageable_size           =*/ 0,
+        /*.moe_cache_margin            =*/ 1536*1024*1024,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

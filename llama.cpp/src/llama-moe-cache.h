@@ -62,10 +62,12 @@ struct llama_moe_expert_layer_info {
     int32_t n_expert;
     size_t  leb;
 };
-// il_draft_first：第一个「draft（MTP）context 会跑」的层号，-1 = 没有这样的层。draft context 没有 auto_resident
-//   （speculative.cpp 把它的 moe_cache_size 设成 0），它的 MoE 层走普通 mul_mat_id 零拷贝读 t->data + e*nb[2]，
+// il_draft_first：第一个「draft（MTP）context 会跑且专家走 host」的层号，-1 = 没有这样的层。draft context 没有
+//   auto_resident（speculative.cpp 把它的 moe_cache_size 设成 0），它的 MoE 层走普通 mul_mat_id 直接读权重张量，
 //   排他式下这个算术只在「物理 slot 号 = 专家编号」且「全部专家都在 host」时成立，所以这些层按编号顺序填、
 //   全部进 host 且全部锁页（pageable 内存没有 device address，零拷贝读不到）。
+//   注意 MTP 层的专家现在常驻显存（见 loader 的 llama_moe_mtp_experts_in_vram），它们根本不进 host，
+//   所以当前模型上这个参数是 -1：留着它是为了「某层专家在 host 且布局是恒等」这个一般情形。
 void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_t host_total_bytes, size_t expert_bytes_max,
                                  const llama_moe_expert_layer_info * layers, size_t n_layers, size_t l1_bytes, int32_t n_layer_model,
                                  int32_t il_draft_first);
@@ -167,11 +169,11 @@ public:
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
-    // fork: 该层的 host 专家布局是否是「物理 slot 号 = 专家编号，且全部专家都在 host」。只有这个布局下
-    //   ggml_mul_mat_id(ctx0, w, cur, ids) 直接读 host 张量（CPU 用 src0->data + e*nb[2] 定位专家）才是对的。
-    //   排他式下 slot 按热度顺序填、只装一部分专家，那个算术既会读错专家也会越界，所以这些层的 MoE 算子
-    //   必须钉在 GPU 上（auto_resident 的 view，或者 auto_resident 不存在时 staging ring 的副本）。
-    //   ident 层（draft / MTP context 会跑的层）与非排他式都满足这个条件。
+    // fork: 直接读权重张量本身（ggml_mul_mat_id(ctx0, w, cur, ids)）对这一层是否合法。合法只有两种情况：
+    //   这一层的专家不在 host —— 常驻显存（MTP / draft 层），张量本身就在 GPU；或者它在 host 且布局是
+    //   「物理 slot 号 = 专家编号、全部专家都在 host」（ident 层与非排他式）。
+    //   排他式下其余的层 slot 按热度顺序填、只装一部分专家，src0->data + e*nb[2] 既会读错专家也会越界，
+    //   所以这些层的 MoE 算子必须钉在 GPU 上（auto_resident 的 view，或者 auto_resident 不存在时 staging ring 的副本）。
     bool host_layout_identity(int32_t il) const;
     // fork: 这个 context 的 GPU backend。auto_resident 不存在时 backend(il) 返回 nullptr，而把 MoE 算子钉在 GPU
     //   上恰恰是 auto_resident 不存在时才需要，所以单独给一个不依赖 impl 的入口。

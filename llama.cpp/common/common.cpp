@@ -1485,6 +1485,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_pageable_size           = params.moe_pageable_size;
     // fork: 排他式：auto_resident 的硬上限（--moe-vram-mib）要在加载期就已知，loader 靠它决定哪些专家不进 host
     mparams.moe_cache_size              = params.moe_cache_size;
+    // fork: margin 同样要在加载期已知：L1 实际是 min(上限, 空闲显存) - margin，预排不扣它就会把装不下的专家留在 L4
+    mparams.moe_cache_margin            = params.moe_cache_margin;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;

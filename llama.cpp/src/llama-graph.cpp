@@ -2521,10 +2521,10 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         return nullptr;
     }
 
-    // fork: ident 层（draft / MTP context 会跑的层：物理 slot 号 = 专家编号、全部专家都在 host 且锁页）按设计
-    // 零拷贝读 host，不进 L1。draft 与主模型共享同一个 cache，让这些层也走 slot map 会把 MTP 层的专家换进
-    // 共享 L1、与主模型的专家抢 slot（实测 VRAM +427 MiB 且 L1 free pool 反复打空），而零拷贝读锁页 host
-    // 本来就够快。所以这里早退，交给 build_lora_mm_id 的 ggml_mul_mat_id(ctx0, w, cur, ids) 直接读 host。
+    // fork: 专家不在 host 的层（MTP / draft 层常驻显存）与 ident 层（物理 slot 号 = 专家编号、全部专家都在 host）
+    // 按设计直接读权重张量，不进 L1。draft 与主模型共享同一个 cache，让 MTP 层也走 slot map 会把它的专家换进
+    // 共享 L1、与主模型的专家抢 slot —— 而 MTP 层的专家与主模型完全不同（GGUF 里 blk.40 有自己独立的 ffn_*_exps），
+    // 共享本身就是错的。所以这里早退，交给 build_lora_mm_id 的 ggml_mul_mat_id(ctx0, w, cur, ids) 直接读张量。
     if (il >= 0 && moe_cache->host_layout_identity(il)) {
         return nullptr;
     }

@@ -171,6 +171,14 @@ struct llama_model_loader {
     // fork: 排他式：auto_resident（L1）的预算（字节），0 = 不预排 L1。加载期按它把最热的专家留在 L4。
     size_t moe_cache_bytes = 0;
 
+    // fork: MTP（draft）层的专家常驻显存占掉的字节（见 llama_moe_mtp_experts_in_vram）。它们不进 host 分级，
+    // 所以 llama_model_load 要把这部分从 L1 的预算里扣掉：--moe-vram-mib 的语义是「常驻显存的专家」的总量。
+    size_t moe_mtp_vram_bytes = 0;
+
+    // fork: auto_resident（L1）生长时保留的空闲显存（字节）。预排必须扣掉它：L1 的实际大小是
+    //   min(moe_cache_bytes, 空闲显存) - margin，不扣的话预排按上限算，装不下的专家全留在 L4。
+    size_t moe_cache_margin = 0;
+
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
     std::string first_tensor_moved_name;
