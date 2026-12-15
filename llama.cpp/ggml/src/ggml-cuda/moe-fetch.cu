@@ -395,8 +395,47 @@ static __device__ __forceinline__ const void * moe_fetch_src(const int64_t * add
     return (const void *) tab[(size_t) idx*(size_t) n_w + (size_t) w];
 }
 
+// fork: box path wait: wait for the CPU worker to move this layer's box job into staging and ack,
+//   only then may the copy read staging. This used to be a separate k_moe_box_wait kernel; fusing it
+//   into the copy kernel saves one launch per layer (about 3 us each, 123 us/token over 41 layers),
+//   and in the steady state the wait returns after reading dev_jobs[0] once.
+//   The 2 s TDR guard (Windows resets the driver after 2 s) and the __nanosleep(200) backoff are
+//   taken from the kernel this replaces.
+static __device__ __forceinline__ void moe_box_wait_dev(const int32_t * st, const int n_expert, const int n_trace) {
+    const int32_t * wboxp = moe_fetch_boxp(const_cast<int32_t *>(st), n_expert, n_trace);
+    if ((wboxp[0] | wboxp[1]) == 0) {
+        return; // no box path
+    }
+    const int32_t * wjobs = wboxp + 6;
+    if (wjobs[0] <= 0) {
+        return; // no box job for this layer
+    }
+    ggml_moe_cpu_box * wbox = (ggml_moe_cpu_box *) (uintptr_t) (((uint64_t) (uint32_t) wboxp[1] << 32) | (uint32_t) wboxp[0]);
+    volatile ggml_moe_cpu_box * wb = wbox;
+    const uint32_t wwant = (uint32_t) wjobs[1];
+    const long long wt0 = clock64();
+    for (;;) {
+        if (wb->ack == wwant) {
+            __threadfence_system();
+            return;
+        }
+        // about 1-2 s at the GPU clock: never hang the GPU (Windows resets the driver after 2 s)
+        if (clock64() - wt0 > 2000000000LL) {
+            wb->flags = wb->flags | GGML_MOE_CPU_TIMEOUT;
+            return;
+        }
+        __nanosleep(200);
+    }
+}
+
 static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const int64_t * __restrict__ desc,
         const int32_t * __restrict__ st, const int n_expert, const int n_trace) {
+    // fork: the box path wait is fused into this kernel (see moe_box_wait_dev). Every block waits once
+    //   on its thread 0 (same cache line, read only, no contention), then synchronizes inside the block.
+    if (threadIdx.x == 0) {
+        moe_box_wait_dev(st, n_expert, n_trace);
+    }
+    __syncthreads();
     const int n_miss = p_nm[0];
     if (n_miss == 0) {
         return;
@@ -461,46 +500,17 @@ static __global__ void k_moe_fetch_copy(const int32_t * __restrict__ p_nm, const
     }
 }
 
-// fork: box 路径的等待：等 CPU worker 把本层的 box job 搬进 staging 之后 ack.
-//   只保留 k_moe_cpu_recv 的前半段（等 ack），不做任何数据搬运 —— box 的专家由 k_moe_fetch_copy 从 staging
-//   的 device 地址零拷贝读走，这个 kernel 只负责把流水线的顺序卡在 copy kernel 之前.
-//   2 s TDR 保护（Windows 在 2 秒后重置驱动）与 __nanosleep(200) 退避照抄 k_moe_cpu_recv.
-static __global__ void k_moe_box_wait(const int32_t * __restrict__ st, const int n_expert, const int n_trace) {
-    if (threadIdx.x != 0) {
-        return;
-    }
-    const int32_t * boxp = moe_fetch_boxp(const_cast<int32_t *>(st), n_expert, n_trace);
-    if ((boxp[0] | boxp[1]) == 0) {
-        return; // box 路径没.
-    }
-    const int32_t * dev_jobs = boxp + 6;
-    const int nj = dev_jobs[0];
-    if (nj <= 0) {
-        return;
-    }
-    ggml_moe_cpu_box * box = (ggml_moe_cpu_box *) (uintptr_t) (((uint64_t) (uint32_t) boxp[1] << 32) | (uint32_t) boxp[0]);
-    volatile ggml_moe_cpu_box * b = box;
-    const uint32_t want = (uint32_t) dev_jobs[1];
-    const long long t0 = clock64();
-    for (;;) {
-        if (b->ack == want) {
-            __threadfence_system();
-            return;
-        }
-        // about 1-2 s at the GPU clock: never hang the GPU (Windows resets the driver after 2 s)
-        if (clock64() - t0 > 2000000000LL) {
-            b->flags = b->flags | GGML_MOE_CPU_TIMEOUT;
-            return;
-        }
-        __nanosleep(200);
-    }
-}
 
 static ggml_moe_cpu_box * moe_cpu_box_ptr(const int32_t * p) {
     return (ggml_moe_cpu_box *) (uintptr_t) (((uint64_t) (uint32_t) p[1] << 32) | (uint32_t) p[0]);
 }
 
 void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // CPU-side cost of one MoE fetch op: argument decoding + 3 kernel launches.
+    // GGML_MOE_FETCH_PROF=N prints the average every N calls (default off).
+    static int64_t prof_us = 0, prof_n = 0;
+    static const int64_t prof_every = getenv("GGML_MOE_FETCH_PROF") ? atoll(getenv("GGML_MOE_FETCH_PROF")) : 0;
+    const int64_t prof_t0 = prof_every > 0 ? ggml_time_us() : 0;
     const ggml_tensor * ids   = dst->src[0];
     ggml_tensor       * state = dst->src[1];
     const ggml_tensor * desc  = dst->src[2];
@@ -533,15 +543,14 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     int32_t * st = (int32_t *) state->data;
     static const int plan_pre = getenv("GGML_MOE_FETCH_PLAN_PRE") ? atoi(getenv("GGML_MOE_FETCH_PLAN_PRE")) : MOE_FETCH_PLAN_PRE;
+    // getenv walks the whole environment on every call: it has to be hoisted into a static, or it
+    // costs about a microsecond per layer per token (41 layers -> tens of microseconds per token).
+    static const bool fetch_fixed = getenv("GGML_MOE_FETCH_FIXED") != nullptr;
     k_moe_fetch_plan<<<1, 256, 2*n_expert*sizeof(int32_t), stream>>>((const int32_t *) ids->data, n_ids, st, (int32_t *) pool->data,
-            n_expert, n_trace, tbase, n_trans, (int32_t *) dst->data, getenv("GGML_MOE_FETCH_FIXED") != nullptr,
+            n_expert, n_trace, tbase, n_trans, (int32_t *) dst->data, fetch_fixed,
             plan_pre < 0 ? 0 : (plan_pre > MOE_FETCH_PLAN_PRE ? MOE_FETCH_PLAN_PRE : plan_pre), cpu, (const int64_t *) desc->data);
-    CUDA_CHECK(cudaGetLastError());
 
-    // fork: box 路径：等 CPU worker 把本层的 box job 搬进 staging 之后，再让 copy kernel 去读 staging.
-    //   无条件发射：box 参数在 state row 尾部，没有 box job 的层这个 kernel 读一次 dev_jobs[0] 就返回，代价可以忽略.
-    k_moe_box_wait<<<1, 32, 0, stream>>>(st, n_expert, n_trace);
-    CUDA_CHECK(cudaGetLastError());
+    // fork: box 路径的等待已经并进 k_moe_fetch_copy（见那里的注释），这里不再单独发射。
 
     static const bool nocopy = getenv("GGML_MOE_FETCH_NOCOPY") != nullptr; // measurement only: wrong outputs
     if (nocopy) {
@@ -550,6 +559,15 @@ void ggml_cuda_op_moe_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int32_t * p_nm = st + n_expert + 1 + 2*n_trace;
     k_moe_fetch_copy<<<FETCH_COPY_BLOCKS, 256, 0, stream>>>(p_nm, (const int64_t *) desc->data, st, n_expert, n_trace);
     CUDA_CHECK(cudaGetLastError());
+
+    if (prof_every > 0) {
+        prof_us += ggml_time_us() - prof_t0;
+        prof_n++;
+        if (prof_n % prof_every == 0) {
+            fprintf(stderr, "fetch-prof: %lld calls | %.2f us per call\n", (long long) prof_n, (double) prof_us/prof_n);
+            prof_us = prof_n = 0;
+        }
+    }
 }
 
 // waits for the CPU worker, then adds its rows (or, GGML_MOE_CPU_VERIFY, compares them with the GPU's).
