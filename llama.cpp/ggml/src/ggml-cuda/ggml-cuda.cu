@@ -6309,6 +6309,26 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
     delete event;
 }
 
+// fork: non-blocking query of a device event: true when the work recorded before it has completed.
+// cudaEventQuery reports cudaErrorNotReady while the work is still in flight; anything else is a real
+// error and must not be swallowed. An event that was never recorded reports success, which is what the
+// callers want: nothing is in flight for it.
+static bool ggml_backend_cuda_device_event_query(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_UNUSED(dev);
+    if (event == NULL || event->context == NULL) {
+        return true;
+    }
+    const cudaError_t err = cudaEventQuery((cudaEvent_t) event->context);
+    if (err == cudaSuccess) {
+        return true;
+    }
+    if (err == cudaErrorNotReady) {
+        return false;
+    }
+    CUDA_CHECK(err);
+    return false;
+}
+
 static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
@@ -6411,6 +6431,34 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// fork: whether two backends share the same cuda context. A backend created by
+// ggml_backend_cuda_init_upload borrows the context of the main backend (it only uses a second
+// stream of it), so the device pointers of the main backend are valid on it as well and a device
+// to device copy between the two is safe. Two independent backend instances have two contexts
+// with separate address spaces: a copy across them is not allowed and silently produces garbage,
+// so the callers must ask this instead of comparing the backend pointers.
+static bool ggml_backend_cuda_shares_context(ggml_backend_t a, ggml_backend_t b) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    ggml_backend_cuda_context * ca = (ggml_backend_cuda_context *) a->context;
+    ggml_backend_cuda_context * cb = (ggml_backend_cuda_context *) b->context;
+    if (ca == NULL || cb == NULL || ca->device != cb->device) {
+        return false;
+    }
+    // walk to the root context of each: the same root means the same cuda context
+    while (ca->shared_ctx != NULL) {
+        ca = ca->shared_ctx;
+    }
+    while (cb->shared_ctx != NULL) {
+        cb = cb->shared_ctx;
+    }
+    return ca == cb;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -6439,6 +6487,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_init_upload") == 0) {
         return (void *) ggml_backend_cuda_init_upload;
+    }
+    if (strcmp(name, "ggml_backend_shares_context") == 0) {
+        return (void *) ggml_backend_cuda_shares_context;
+    }
+    if (strcmp(name, "ggml_backend_event_query") == 0) {
+        return (void *) ggml_backend_cuda_device_event_query;
     }
     // fork: the buffer type that allocates page-locked host memory (cudaMallocHost). the model
     // loader uses it for the expert weights: memory that is page-locked by construction can be

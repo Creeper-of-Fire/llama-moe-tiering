@@ -12,10 +12,10 @@
 struct llama_model;
 class llama_direct_reader; // fork: 排他式的 L4 读入用（llama-mmap.h），这里只要前向声明
 
-// fork: host_segments 一次最多返回的段数。2a 的初始布局下一层只有 2 段（锁页 arena 段 + pageable 段）；
-// 段内 LRU 换区之后，段内「专家编号顺序」与「物理 slot 顺序」不再一致，按「编号连续且地址连续」切段
-// 最多可以切出 n_expert 段（每个专家一段），所以调用点的数组必须开得下 n_expert。n_expert 超过这个上限
-// 的模型不启用换区（见 init_tier），保持 2a 的两段布局，调用点退回原来的单段算术仍然是正确的。
+// fork: host_segments 一次最多返回的段数。排他式下一层的 host 落脚点来自三处（锁页 arena 段 / pageable 段 /
+// late 区），按「编号连续且地址连续」切段最多可以切出 n_expert 段（每个专家一段），所以调用点的数组必须开得下
+// n_expert。装不下时 host_segments 返回 0，调用方退回「t->data + e*nb[2]」的单段算术 —— 那个算术在排他式下是
+// 错的（专家不在 host 连续），所以 n_expert 超过这个上限的模型直接失败（见 init_host_ptr），不让它静默算错。
 #define LLAMA_MOE_MAX_SEGS 512
 
 // fork: the host memory of the experts must be page-locked for the dma uploads of the prefill.
@@ -50,9 +50,9 @@ struct llama_moe_expert_layer_bufs {
 // 规划：arena 总字节数（0 = 不限，该层的全部专家进 arena）与 host 专家层数。必须在 alloc_layer 之前调用。
 // host_total_bytes / expert_bytes_max 是这次加载的全部 host 专家字节数与单专家最大字节数（loader 扫一遍
 // ctx_map 得到）：写回的 L2 预留空位要从锁页预算里先划走，剩下的才给专家 arena —— 总量守恒，不扩容。
-// fork: 排他式（l1_bytes > 0）：每层按热度（LLAMA_MOE_LRU_HEAT_FILE，没有文件则按编号顺序）把最热的
-// n1 个专家留在 L4（不读进 host，等 auto_resident 换入），其余的按热度顺序先进锁页 arena（L2）、再进 pageable（L3）。
-// layers / n_layers 是每层的（层号, 专家数, 单专家字节），n_layer_model 是模型的层数（热度文件的行数）。
+// fork: 排他式（l1_bytes > 0）：每层按专家编号顺序把前 n1 个留在 L4（不读进 host，等 auto_resident 换入），
+// 其余的按编号顺序先进锁页 arena（L2）、再进 pageable（L3）。
+// layers / n_layers 是每层的（层号, 专家数, 单专家字节），n_layer_model 是模型的层数。
 struct llama_moe_expert_layer_info {
     int32_t il;
     int32_t n_expert;
@@ -220,18 +220,6 @@ public:
                       const std::vector<int64_t> & experts, const std::vector<size_t> & dst_off);
     bool l4_read(int32_t il, int32_t w, int64_t e, size_t off, size_t len, void * out);
 
-    // fork: 段内 LRU（锁页 arena 段 <-> pageable 段之间按热度交换专家的 slot）的两个入口，调用点在
-    // llama_context::decode 的 moe_cache->begin_forward() 之前：
-    //   tier_prepare()：推进 forward 计数并判定本 forward 开头是否要换区。纯统计，不同步、不分配。
-    //   tier_swap()   ：tier_prepare() 返回 true 之后调用，真正换区。调用方必须先让所有正在读 host slot 的
-    //                   DMA 结束：decode 的 miss 上传与 prefill 的 staging ring 上传都是 ggml_backend_tensor_set_async
-    //                   的异步 DMA，moe cache 内部只同步自己的 backends，prefill 的 upload stream 由调用方同步。
-    bool tier_prepare();
-    // tier_prepare() 返回 true 时，是否真的要换区（LLAMA_MOE_LRU=0 时只统计不换区，返回 false）：
-    // 只有真要换区时调用方才需要同步 upload stream
-    bool tier_wants_swap() const;
-    void tier_swap();
-
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
@@ -289,13 +277,6 @@ private:
     int32_t slot_cap = 0; // 每层 slot 数的上限（各层取最大值）
     void init_slots(const llama_model & model);
 
-    // fork: 段内 LRU 的状态。放外层而不是 impl 里（与 host_ptr / heat 同理）：prefill 时 llama_context 主动
-    //   release_auto_resident() 会销毁 impl，而换区状态跨 forward 存活。声明在 pimpl 之前，成员按声明逆序析构，
-    //   这样 impl（和它持有的 CPU help worker 线程）先于这份状态析构。
-    struct tier_lru;
-    std::unique_ptr<tier_lru> tier;
-    void init_tier(const llama_model & model);
-
     // fork: 排他式级联写回的状态（L1 auto_resident -> L2 host 预留空位 -> L3 -> L4 文件）。放外层而不是 impl 里：
     //   llama_context 主动 release_auto_resident() 会销毁 impl，而写回的 pending、L2 / L3 的预留空位、
     //   L2 -> L3 的 worker 线程都必须跨 forward 存活（与 heat / host_ptr / tier 同理）。
@@ -314,7 +295,10 @@ private:
     bool excl = false;
     // fork: 排他式：auto_resident 建好之后与加载期的预排对账（只做一次），补读多出来的 L1 专家到一块 late host 区
     bool reconciled = false;
-    ggml_backend_buffer_t late_buf = nullptr;
+    // late 区按锁页 / pageable 分成两块：预算内的那部分由 cudaMallocHost 分配（有 device address，GPU 侧零拷贝读），
+    // 预算用完的那部分才落 pageable（无 device address，换入走 box）。
+    ggml_backend_buffer_t late_buf      = nullptr; // 锁页的那块
+    ggml_backend_buffer_t late_buf_page = nullptr; // pageable 的那块
     void excl_reconcile();
     // fork: 加载期全局量的快照。loader 的全局表会被下一次模型加载清空（投机解码的 draft 模型也走
     // llama_model_load -> set_budget -> slots_reset），而 moe cache 是在主模型加载完、draft 加载之前构造的：
@@ -329,6 +313,11 @@ private:
     ggml_backend_t gpu_backend = nullptr;
     size_t  host_pinned_bytes   = 0; // 加载期账目的快照（对账日志用）
     size_t  host_pageable_bytes = 0;
+    // fork: 锁页预算与已锁页字节的加载期快照（late 区的预算判断用）。必须快照：draft（MTP）模型的加载会走
+    // llama_model_load -> set_budget 把 loader 的全局计数器清零重记，而 excl_reconcile 发生在第一次 decode，
+    // 那时全局量已经属于 draft 模型。已锁页字节 = host 专家的锁页段 + 写回的 L2 预留（同样占锁页配额）。
+    size_t  host_pin_budget     = 0; // 0 = 不限
+    size_t  host_pin_used       = 0;
     std::vector<std::string> l4_paths;
     std::vector<std::unique_ptr<llama_direct_reader>> l4_readers;
     std::vector<uint8_t> l4_stage; // 单次 L4 读入的 staging，按需扩容；读与上传都同步，所以可以立刻复用

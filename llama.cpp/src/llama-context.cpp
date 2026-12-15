@@ -2424,15 +2424,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         static const int ub_time_every = getenv("LLAMA_UBATCH_TIME") ? atoi(getenv("LLAMA_UBATCH_TIME")) : 0;
         const int64_t t_ub0 = ub_time_every > 0 ? ggml_time_us() : 0;
         if (moe_cache) {
-            // fork: 段内 LRU 的换区批次。tier_prepare() 只推进计数并判定本 forward 开头要不要换；真要换时
-            // 必须先让所有正在读 host slot 的异步 DMA 结束 —— moe cache 内部同步自己的 backends，prefill 的
-            // upload stream（同一 device 的第二个 stream，不在 moe cache 的 backends 里）在这里同步
-            if (moe_cache->tier_prepare()) {
-                if (moe_cache->tier_wants_swap() && backend_upload) {
-                    ggml_backend_synchronize(backend_upload);
-                }
-                moe_cache->tier_swap();
-            }
             moe_cache->begin_forward();
         }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
