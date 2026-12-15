@@ -47,7 +47,18 @@ struct llama_moe_expert_layer_bufs {
     ggml_backend_buffer_t pageable = nullptr; // pageable 段（malloc），nullptr = 该层全在 arena
 };
 // 规划：arena 总字节数（0 = 不限，该层的全部专家进 arena）与 host 专家层数。必须在 alloc_layer 之前调用。
-void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer);
+// host_total_bytes / expert_bytes_max 是这次加载的全部 host 专家字节数与单专家最大字节数（loader 扫一遍
+// ctx_map 得到）：写回的 L2 预留空位要从锁页预算里先划走，剩下的才给专家 arena —— 总量守恒，不扩容。
+void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_t host_total_bytes, size_t expert_bytes_max);
+// fork: 写回 L2 预留空位的分配与交接。L2 预留是 cudaMemcpyAsync D2H 的目标，必须 page-locked
+// （D2H 到 pageable 会退化成同步拷贝、挡住 decode），所以它和专家 arena 一起在 model load 阶段分配，
+// 趁锁页配额最空的时候。alloc 在所有专家层分配之前调用；owner 是这次加载的 model 指针。
+//   plan  返回 L2 预留的字节数（0 = 不预留：写回关闭 / LLAMA_MOE_WB_PIN=0 / R2 = 0）
+//   alloc 真正 cudaMallocHost 出来，失败返回 nullptr（调用方退回 pageable 的延迟分配）
+//   take  moe cache 按 model 指针取走这块 buffer，所有权转移给 wb_state；没有则返回 nullptr
+size_t llama_moe_expert_l2_reserve_plan(size_t expert_bytes_max);
+ggml_backend_buffer_t llama_moe_expert_l2_reserve_alloc(const void * owner, size_t bytes, int32_t n_slots);
+ggml_backend_buffer_t llama_moe_expert_l2_reserve_take(const void * owner, int32_t * n_slots);
 // 分配一层 context 的全部专家 slot 并登记。ctx 里是该层的专家张量（gate/up/down），il 是层号。
 llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_context * ctx, int32_t il);
 // 该张量的 per-expert host 指针表（[ne[2]]），nullptr = 不在表里（no_alloc / 非 host 专家层）
@@ -225,6 +236,17 @@ private:
     struct tier_lru;
     std::unique_ptr<tier_lru> tier;
     void init_tier(const llama_model & model);
+
+    // fork: 排他式级联写回的状态（L1 banks -> L2 host 预留空位 -> L3 -> L4 文件）。放外层而不是 impl 里：
+    //   prefill 时 llama_context 主动 release_banks() 会销毁 impl，而写回的 pending、L2 / L3 的预留空位、
+    //   L2 -> L3 的 worker 线程都必须跨 forward 存活（与 heat / host_ptr / tier 同理）。
+    //   声明在 pimpl 之前：成员按声明逆序析构，这样 impl（和它持有的 CPU help worker 线程）先于这份状态析构。
+    struct wb_state;
+    std::unique_ptr<wb_state> wb;
+    void init_wb(const llama_model & model);
+    // banks 没了（release_banks / resize 重建）：L1 的全部 slot 连同它们的内容一起消失，所有 pending 的写回
+    // 作废，L2 的写回副本也一起丢弃（这一步 host 仍装全集，L2 的全集 slot 是权威副本）。
+    void wb_abort_all();
 
     std::unique_ptr<impl> pimpl;
 

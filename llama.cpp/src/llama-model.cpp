@@ -1930,11 +1930,31 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // 每层在锁页 arena 里有一段、在 pageable 里有一段，段内地址连续，一个专家只有一份。
     {
         int32_t n_moe_shard = 0;
-        for (const auto & [key, _] : ml.ctx_map) {
-            n_moe_shard += key.moe_shard >= 0 ? 1 : 0;
+        size_t  host_total  = 0; // 这次加载的全部 host 专家字节（--moe-pin-mib = 0 时的隐含预算）
+        size_t  leb_max     = 0; // 单专家最大字节数：写回的 L2 预留按它算 slot 大小
+        for (const auto & [key, ctx_ptr] : ml.ctx_map) {
+            if (key.moe_shard < 0) {
+                continue;
+            }
+            n_moe_shard++;
+            size_t  leb = 0;
+            int64_t ne  = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+                leb += (size_t) t->nb[2];
+                ne   = std::max(ne, (int64_t) t->ne[2]);
+            }
+            host_total += leb*(size_t) ne;
+            leb_max     = std::max(leb_max, leb);
         }
         if (n_moe_shard > 0) {
-            llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard);
+            // fork: 锁页预算在专家 arena 与写回的 L2 预留之间划分：L2 预留先划走（page-locked，cudaMemcpyAsync
+            // D2H 的目标必须是锁页内存，否则退化成同步拷贝、挡住 decode），剩下的给 arena，总量守恒不扩容。
+            // L2 预留在这里就分配出来 —— 趁锁页配额还是空的；专家 arena 随后会少分配同样多的字节。
+            const size_t l2_bytes = llama_moe_expert_l2_reserve_plan(leb_max);
+            llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard, host_total, leb_max);
+            if (!ml.no_alloc && l2_bytes > 0 && leb_max > 0) {
+                llama_moe_expert_l2_reserve_alloc(static_cast<const llama_model *>(this), l2_bytes, (int32_t) (l2_bytes/leb_max));
+            }
         }
     }
 

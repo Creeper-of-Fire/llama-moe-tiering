@@ -641,9 +641,80 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
+    // fork: 排他式写回要记账「plan() 淘汰了谁」：被淘汰的专家必须先在 L2 落一份副本，L1 的 slot 才能被覆盖。
+    // slot 是 group 内的全局 slot 号（与 key_of 同一下标空间）。
+    struct evict {
+        int32_t il;
+        int32_t e;
+        int32_t slot;
+    };
+
+    // fork: slot 是否在它所在 partition 的链表里（pinned / transient / 写回中的 slot 不在）
+    bool in_list(int32_t s) const {
+        const int32_t ip = part_of[s];
+        if (ip < 0 || s < 0 || s >= n_slots) {
+            return false;
+        }
+        return prev[s] >= 0 || next[s] >= 0 || part_head[ip] == s;
+    }
+
+    // fork: 把 slot 从链表中摘掉。写回中的 slot 必须摘掉：host-side lookup 的 plan() 直接从 part_head 取
+    // 最冷的 slot 淘汰，没有 free pool 挡住它，不摘掉就会把正在被 DMA 读的源覆盖掉。
+    void unlink(int32_t s) {
+        if (!in_list(s)) {
+            return;
+        }
+        const int32_t ip = part_of[s];
+        if (prev[s] >= 0) {
+            next[prev[s]] = next[s];
+        } else {
+            part_head[ip] = next[s];
+        }
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            part_tail[ip] = prev[s];
+        }
+        prev[s] = next[s] = -1;
+    }
+
+    // fork: 放回链表尾部（最近使用）。写回被本轮的 L1 命中中止时用：专家继续留在 L1。
+    void relink_tail(int32_t s) {
+        if (part_of[s] < 0 || s < 0 || s >= n_slots) {
+            return;
+        }
+        const int32_t ip = part_of[s];
+        prev[s] = part_tail[ip];
+        next[s] = -1;
+        if (part_tail[ip] >= 0) {
+            next[part_tail[ip]] = s;
+        } else {
+            part_head[ip] = s;
+        }
+        part_tail[ip] = s;
+    }
+
+    // fork: 放回链表头部（最久未用）。写回转正后 L1 slot 释放用：free slot 排在最前面，下一次 miss 优先
+    // 取到它，不再淘汰别人。
+    void relink_head(int32_t s) {
+        if (part_of[s] < 0 || s < 0 || s >= n_slots) {
+            return;
+        }
+        const int32_t ip = part_of[s];
+        prev[s] = -1;
+        next[s] = part_head[ip];
+        if (part_head[ip] >= 0) {
+            prev[part_head[ip]] = s;
+        } else {
+            part_tail[ip] = s;
+        }
+        part_head[ip] = s;
+    }
+
     // give a slot to each expert selected by ids in layer il, the misses evict the least recently used experts
     // returns false if the ids select more distinct experts than there are slots
-    bool plan(int32_t il, int32_t part, const int32_t * ids, size_t n_ids, std::vector<fill> & fills, size_t & n_hit) {
+    // fork: evicts（可选）记录被淘汰的 (il, e, slot)，排他式写回要按它把 L1 的专家同步写回 L2
+    bool plan(int32_t il, int32_t part, const int32_t * ids, size_t n_ids, std::vector<fill> & fills, size_t & n_hit, std::vector<evict> * evicts = nullptr) {
         fills.clear();
         n_hit = 0;
 
@@ -688,6 +759,11 @@ struct moe_cache_lru {
                 return false;
             }
             if (key_of[s] >= 0) {
+                // fork: 记账被淘汰的专家：排他式下它必须先写回 L2，调用方（copy）负责做这件事。
+                // 写回中的 slot 已经从链表里摘掉（见 unlink），所以 part_head 不会取到它。
+                if (evicts != nullptr) {
+                    evicts->push_back({ key_of[s] / n_expert, key_of[s] % n_expert, s });
+                }
                 slot_map[key_of[s] / n_expert][key_of[s] % n_expert] = -1;
             }
             key_of[s] = il*n_expert + e;
@@ -1033,6 +1109,352 @@ struct llama_moe_cache::heat_stats {
     std::string file;           // LLAMA_MOE_HEAT_STATS_FILE，为空则不落盘
 };
 
+// fork: 排他式级联写回（exclusive cascading write-back）。
+// L1 = banks 的 slot（VRAM），L2 = host 侧专家 slot + 预留空位，L3 = host 侧第二块（pageable），L4 = GGUF 文件。
+// 排他式的含义：L1 的专家只存在于 banks，淘汰它必须先在 L2 落一份副本（DMA），L1 的 slot 才能被覆盖。
+//
+// 写回用 DMA 引擎（cudaMemcpyAsync D2H = ggml_backend_tensor_get_async），不用 SM 驱动的 kernel。
+// 这是实测决定的：写回发生时计算在跑、SM 占满，DMA 引擎 25.79 -> 25.76 GB/s（-0.1%），
+// 而 k_copy_list（SM 驱动）25.44 -> 5.10 GB/s（-80%）；burn + D2H 的 wall 300.137 ms 对比 burn 单独
+// 300.163 ms，写回对计算零拖慢。换入（H2D）仍然走 SM 零拷贝，不改：按需换入时 GPU 本来就停下来在等
+// 这个专家，SM 是空闲的，零拷贝占 SM 不会和任何东西抢。
+//
+// 一轮的边界在 llama_moe_cache::begin_forward()：
+//   1. 等上一轮的写回 event -> 转正成功的 slot 释放 L1，暂存作废的丢弃
+//   2. 读回 trace -> 更新 LRU（fetch 关闭时这一步由 copy() 回调里的 plan() 完成）
+//   3. 按 L1 free slot 的富余程度选出要写回的专家，提交 DMA 到 L2 预留空位 -> record event
+//   期间 L1 的 slot 全部仍然有效（它们只是从 LRU 链表里摘掉了，不在 free pool 里），所以本轮的任何
+//   miss 换入都不会撞上写回中的 slot。
+//
+// 事务语义：写回 = 「在 L2 创建副本」+「L1 标记可覆盖」两步。第一步没做完就等于这件事没发生 —— L1 的
+// slot 还有效数据（DMA 只读源）。所以：
+//   * 本轮内这个专家被需要 -> L1 命中继续用，L2 的暂存作废（slot 回到空闲池），L1 slot 留在链表尾部
+//   * 没被需要 -> DMA 完成，L2 副本转正，L1 slot 才释放（回到链表头部，下次 miss 优先取用）
+//
+// 预留量（单位：专家个数，全局跨层）：
+//   R1 = 一轮写回量的上限（DMA 预算）
+//   R2 = L2 预留空位数，按「写回积压能撑多久」定，不是「每 forward 换出多少」：异步写回下积压是常态，
+//        R 要吸收抖动不是峰值
+//   R3 = L3 预留空位数，L2 满了推下来的落点
+struct llama_moe_cache::wb_state {
+    bool    enabled = false;
+    int32_t n_layer = 0;
+    int32_t n_expert = 0;
+    int32_t stride = 0;
+
+    int32_t r1 = 64;    // 一轮写回量的上限
+    int32_t r2 = 256;   // L2 预留空位
+    int32_t r3 = 256;   // L3 预留空位
+    size_t  slot_bytes = 0; // 单个专家的字节数（各层量化类型不同，取最大）
+
+    // ---- L2 预留空位（锁页：cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝）----
+    ggml_backend_buffer_ptr l2_buf;
+    uint8_t * l2_base = nullptr;
+    bool l2_pinned = false; // L2 是否是 cudaMallocHost 的锁页内存
+    std::vector<int32_t> l2_owner; // [r2] il*n_expert+e，-1 = 空
+    std::vector<int32_t> l2_free;  // 空闲 slot 栈
+
+    // ---- L3（pageable malloc，惰性分配：稳态下 L2 不会满，不占内存）----
+    ggml_backend_buffer_ptr l3_buf;
+    uint8_t * l3_base = nullptr;
+    std::vector<int32_t> l3_owner; // [r3] il*n_expert+e，-1 = 空
+    std::vector<int32_t> l3_free;
+    std::vector<int32_t> l3_order; // 进入 L3 的先后（丢 L4 时丢最早的）
+    size_t l3_head = 0;
+
+    // ---- 写回 stream（同一 device 的第二个 backend 实例，独立 stream，不和计算抢）----
+    ggml_backend_t       wb_backend = nullptr;
+    ggml_backend_event_t wb_event   = nullptr;
+
+    // ---- pending：上一轮提交的写回（暂存状态）----
+    struct pend {
+        int32_t ig;      // group
+        int32_t il;
+        int32_t e;
+        int32_t s;       // L1 slot（group 内）
+        int32_t l2;      // L2 预留空位
+        bool    aborted; // 本轮被 L1 命中 -> L2 的暂存作废
+    };
+    std::vector<pend> pending;
+    bool pend_active = false;
+
+    // ---- L2 -> L3 的 worker（182 us/专家的 memcpy 不能挡住 decode）----
+    struct l3_job {
+        int32_t l2;
+        int32_t l3;
+    };
+    std::mutex              mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<l3_job>     jobs; // 待做
+    std::vector<l3_job>     done; // 已完成，等主线程 apply
+    std::thread             th;
+    bool                    stop = false;
+
+    // ---- 统计 ----
+    uint64_t n_round    = 0;
+    uint64_t n_submit   = 0; // 提交写回的专家数
+    uint64_t n_commit   = 0; // 转正（DMA 完成，L1 slot 释放）
+    uint64_t n_abort    = 0; // 本轮被 L1 命中，暂存作废
+    uint64_t n_sync     = 0; // plan() 淘汰触发的同步写回
+    uint64_t n_l3       = 0; // L2 -> L3 的推送
+    uint64_t n_l4       = 0; // L3 -> L4 的丢弃
+    uint64_t n_lost     = 0; // 没能写回就被淘汰（排他式下是丢数据）
+    uint64_t bytes      = 0;
+    uint64_t rounds_with_wb = 0;
+    int64_t  log_every  = 0; // LLAMA_MOE_WB_LOG=N：每 N 轮打印一次统计（诊断用，默认关闭）
+
+
+    // fork: L2 预留空位的分配延迟到第一次真正写回时再做，用 cudaMallocHost（llama_moe_pinned_host_buffer_type）。
+    // 两条都是实测定的：
+    //   * 延迟：moe cache 构造时就锁 498 MiB 会抢光驱动锁页配额，prefill 的 staging ring 随后
+    //     cudaMallocHost 193 MiB 直接 OOM（CUDA_Host 的 alloc_buffer 失败是 GGML_ABORT，进程崩）。
+    //     staging 在 moe cache 之后才分配，推迟到第一次写回时它已经就位。
+    //   * cudaMallocHost 而不是 malloc + cudaHostRegister：register 一块 malloc 内存之后，
+    //     cudaMemcpyAsync D2H 到它报 "invalid argument"（实测），cudaMallocHost 的内存没有这个问题。
+    // fork: 接管 model load 阶段从锁页预算里划出来的 L2 预留（见 llama_moe_expert_l2_reserve_*）。
+    // 接管之后 l2_ensure() 直接返回 true，不再走下面的延迟分配。
+    // 预留的 slot 数以 buffer 的实际大小为准（它决定 l2_base + slot*slot_bytes 的上界），不用 r2。
+    bool l2_adopt(ggml_backend_buffer_t buf, int32_t n_slots) {
+        if (buf == nullptr || n_slots <= 0) {
+            return false;
+        }
+        l2_buf.reset(buf);
+        l2_base   = (uint8_t *) ggml_backend_buffer_get_base(buf);
+        l2_pinned = true;
+        r2        = n_slots;
+        l2_owner.assign((size_t) n_slots, -1);
+        l2_free.reserve((size_t) n_slots);
+        for (int32_t i = n_slots - 1; i >= 0; --i) {
+            l2_free.push_back(i);
+        }
+        return l2_base != nullptr;
+    }
+
+    bool l2_ensure() {
+        if (l2_base != nullptr) {
+            return true;
+        }
+        // fork: 这条延迟分配的路径只在 model load 阶段没有划出 L2 预留时才走（LLAMA_MOE_WB_PIN=0、
+        // 没有走 slot 化分配、或 R2 在两次读取之间变了）。正常路径见 l2_adopt：L2 预留由 loader 从
+        // --moe-pin-mib 的预算里划出来，page-locked 且总量守恒。
+        // 这里默认用 pageable（malloc）：锁页配额已经被专家 arena 占满，L2 再要几百 MiB 的 cudaMallocHost
+        // 直接失败，而 CUDA_Host 的 alloc_buffer 失败是 GGML_ABORT（进程崩），不能拿它做默认路径。
+        // LLAMA_MOE_WB_PIN=1 显式改用 cudaMallocHost（页对齐，D2H 真异步），锁页不够时会崩，自担风险。
+        // 注意：malloc 的内存不能靠 cudaHostRegister 补锁页 —— 实测 register 之后 cudaMemcpyAsync D2H
+        // 到它报 "invalid argument"。pageable 的 D2H 是同步的，写回会挡住 decode，见报告。
+        const char * pin_env = getenv("LLAMA_MOE_WB_PIN");
+        const bool want_pin = pin_env != nullptr && atoi(pin_env) != 0;
+        ggml_backend_buffer_type_t buft = want_pin ? llama_moe_pinned_host_buffer_type() : ggml_backend_cpu_buffer_private_type();
+        if (buft == nullptr) {
+            buft = ggml_backend_cpu_buffer_private_type();
+        }
+        const size_t bytes = (size_t) r2*slot_bytes;
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, bytes);
+        if (buf == nullptr) {
+            return false;
+        }
+        l2_buf.reset(buf);
+        l2_base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+        l2_pinned = buft != ggml_backend_cpu_buffer_private_type() && want_pin;
+        l2_owner.assign((size_t) r2, -1);
+        l2_free.reserve((size_t) r2);
+        for (int32_t i = r2 - 1; i >= 0; --i) {
+            l2_free.push_back(i);
+        }
+        LLAMA_LOG_WARN("moe write-back: L2 slots allocated: %d x %.2f MiB = %.2f MiB (%s)\n",
+                r2, slot_bytes/1048576.0, bytes/1048576.0, l2_pinned ? "page-locked" : "PAGEABLE: the D2H copies will block the decode");
+        return true;
+    }
+
+    // fork: L3 惰性分配：稳态下 L2 不会满（这一步 host 仍装全集），L3 一个字节都不占。
+    bool l3_ensure() {
+        if (l3_base != nullptr) {
+            return true;
+        }
+        if (r3 <= 0) {
+            return false;
+        }
+        const size_t bytes = (size_t) r3*slot_bytes;
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_private_type(), bytes);
+        if (buf == nullptr) {
+            return false;
+        }
+        l3_buf.reset(buf);
+        l3_base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+        l3_owner.assign((size_t) r3, -1);
+        l3_free.reserve((size_t) r3);
+        for (int32_t i = r3 - 1; i >= 0; --i) {
+            l3_free.push_back(i);
+        }
+        if (!th.joinable()) {
+            th = std::thread(&wb_state::worker_loop, this);
+        }
+        return true;
+    }
+
+    ~wb_state() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_work.notify_all();
+        if (th.joinable()) {
+            th.join();
+        }
+        l2_base = nullptr;
+        if (wb_event) {
+            ggml_backend_event_free(wb_event);
+        }
+        if (wb_backend) {
+            ggml_backend_synchronize(wb_backend);
+            ggml_backend_free(wb_backend);
+        }
+    }
+
+    int32_t l2_alloc() {
+        if (l2_free.empty()) {
+            return -1;
+        }
+        const int32_t s = l2_free.back();
+        l2_free.pop_back();
+        return s;
+    }
+
+    void l2_release(int32_t s) {
+        if (s < 0 || s >= (int32_t) l2_owner.size()) {
+            return;
+        }
+        l2_owner[(size_t) s] = -1;
+        l2_free.push_back(s);
+    }
+
+    // fork: L3 的一个空位；满了就丢 L4 —— GGUF 一定有它，free + 字节计数归零，下次从文件
+    // read_at_unbuffered 读（这一步 host 仍装全集，L2 的全集 slot 是权威副本，所以不会真的缺数据）。
+    int32_t l3_alloc(int32_t key) {
+        if (!l3_ensure()) {
+            return -1;
+        }
+        if (!l3_free.empty()) {
+            const int32_t s = l3_free.back();
+            l3_free.pop_back();
+            l3_owner[(size_t) s] = key;
+            l3_order.push_back(s);
+            return s;
+        }
+        // 满了：丢最早进入 L3 的那个专家到 L4
+        if (l3_head >= l3_order.size()) {
+            return -1;
+        }
+        const int32_t s = l3_order[l3_head++];
+        if (l3_head > 4096) {
+            l3_order.erase(l3_order.begin(), l3_order.begin() + (long) l3_head);
+            l3_head = 0;
+        }
+        l3_owner[(size_t) s] = key;
+        l3_order.push_back(s);
+        n_l4++;
+        return s;
+    }
+
+    void worker_loop() {
+        for (;;) {
+            l3_job job;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_work.wait(lk, [&] { return stop || !jobs.empty(); });
+                if (stop) {
+                    return;
+                }
+                job = jobs.back();
+                jobs.pop_back();
+            }
+            memcpy(l3_base + (size_t) job.l3*slot_bytes, l2_base + (size_t) job.l2*slot_bytes, slot_bytes);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                done.push_back(job);
+            }
+            cv_done.notify_all();
+        }
+    }
+
+    // 把已完成的 L2 -> L3 拷贝 apply：L2 的那个预留空位回到空闲池。
+    void poll_l3() {
+        std::vector<l3_job> d;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (done.empty()) {
+                return;
+            }
+            d.swap(done);
+        }
+        for (const l3_job & j : d) {
+            l2_release(j.l2);
+            n_l3++;
+        }
+    }
+
+    // 同步推一个 L2 预留空位到 L3（evict_sync 拿不到空位时用）。返回腾出来的 L2 slot，-1 = 推不动。
+    int32_t force_l3(int32_t key) {
+        int32_t l2 = -1;
+        // 找一个已转正的 L2 预留空位（owner >= 0 的），把它挪到 L3
+        for (int32_t i = 0; i < (int32_t) l2_owner.size(); ++i) {
+            if (l2_owner[(size_t) i] >= 0) {
+                l2 = i;
+                break;
+            }
+        }
+        if (l2 < 0) {
+            return -1;
+        }
+        const int32_t l3 = l3_alloc(l2_owner[(size_t) l2]);
+        if (l3 < 0) {
+            return -1;
+        }
+        memcpy(l3_base + (size_t) l3*slot_bytes, l2_base + (size_t) l2*slot_bytes, slot_bytes);
+        n_l3++;
+        // 只清 owner，不放回空闲栈：调用方（evict_sync）立刻就要占用这个 slot 做 DMA 的目标。
+        // 放回空闲栈的话，下一次 l2_alloc() 会取到它并把它刚写好的副本覆盖掉（实测就是这样）。
+        l2_owner[(size_t) l2] = -1;
+        return l2;
+    }
+
+    // 一轮的入口（定义在 impl 之后：要用 impl 的 bank / LRU）
+    void submit(impl * im, int32_t ig, int32_t il, int32_t e, int32_t s, int32_t l2);
+    void begin_round(impl * im);
+    void note_used(impl * im, int32_t il, const int32_t * ids, size_t n_ids);
+    void evict_sync(impl * im, int32_t ig, const moe_cache_lru::evict & ev);
+    void submit_round(impl * im);
+    void log_stats() const;
+
+    // banks 没了：L1 的 slot 连同内容一起消失，所有 pending 作废，L2 的写回副本也作废。
+    void abort_all() {
+        if (pend_active && wb_event) {
+            ggml_backend_event_synchronize(wb_event);
+        }
+        for (const pend & p : pending) {
+            l2_release(p.l2);
+        }
+        pending.clear();
+        pend_active = false;
+        // 已转正的 L2 副本和 L3 里的副本同样作废：它们的来源（L1 的 slot）已经随 banks 消失。
+        // 这一步 host 仍装全集，L2 的全集 slot 才是权威副本。
+        for (int32_t i = 0; i < (int32_t) l2_owner.size(); ++i) {
+            if (l2_owner[(size_t) i] >= 0) {
+                l2_release(i);
+            }
+        }
+        for (int32_t i = 0; i < (int32_t) l3_owner.size(); ++i) {
+            if (l3_owner[(size_t) i] >= 0) {
+                l3_owner[(size_t) i] = -1;
+                l3_free.push_back(i);
+            }
+        }
+        l3_order.clear();
+        l3_head = 0;
+    }
+};
+
 struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
@@ -1108,6 +1530,7 @@ struct llama_moe_cache::impl {
 
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
+    std::vector<moe_cache_lru::evict> evicts;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -1118,9 +1541,9 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     const llama_model & model_ref;
-    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr, const std::vector<const uint8_t *> * host_ptr_in = nullptr, int32_t host_ptr_stride_in = 0, int32_t host_n_expert_in = 0, const std::vector<uint8_t> * host_arena_in = nullptr, llama_moe_cache::tier_lru * tier_in = nullptr) :
+    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, std::vector<llama_moe_cache::pinned_range> & pinned, bool want_resident = true, llama_moe_cache::heat_stats * heat_in = nullptr, const std::vector<const uint8_t *> * host_ptr_in = nullptr, int32_t host_ptr_stride_in = 0, int32_t host_n_expert_in = 0, const std::vector<uint8_t> * host_arena_in = nullptr, llama_moe_cache::tier_lru * tier_in = nullptr, llama_moe_cache::wb_state * wb_in = nullptr) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), model_ref(model), pinned(pinned), heat(heat_in),
-            host_ptr(host_ptr_in), host_ptr_stride(host_ptr_stride_in), host_n_expert(host_n_expert_in), host_arena(host_arena_in), tier(tier_in) {
+            host_ptr(host_ptr_in), host_ptr_stride(host_ptr_stride_in), host_n_expert(host_n_expert_in), host_arena(host_arena_in), tier(tier_in), wb(wb_in) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1759,6 +2182,9 @@ struct llama_moe_cache::impl {
     // fork: 外层的段内 LRU 状态（不随 impl 重建而销毁，见 llama_moe_cache 的成员注释）。impl 只借用它：
     //   copy() 回调把已经读回 host 的 ids 交给它计数，不引入任何新的同步
     llama_moe_cache::tier_lru * tier = nullptr;
+    // fork: 外层的排他式写回状态（不随 impl 重建而销毁）。impl 只借用它：copy() 回调把本轮的 L1 命中
+    //   （作废 L2 暂存）和 plan() 的淘汰（同步写回）交给它，写回的 DMA 在它自己的第二个 stream 上跑。
+    llama_moe_cache::wb_state * wb = nullptr;
 
     // GPU-side lookup (LLAMA_MOE_CACHE_FETCH=1): see ggml_moe_fetch
     bool    fetch   = false;
@@ -2734,8 +3160,20 @@ struct llama_moe_cache::impl {
         }
 
         size_t n_hit = 0;
-        if (!g.lru.plan(il, l.ip, ids.data(), ids.size(), fills, n_hit)) {
+        evicts.clear();
+        // fork: 排他式写回。本轮被需要的专家如果正在写回 -> L1 命中继续用，L2 的暂存作废（先于 plan()，
+        // 这样 plan() 看到的链表里它已经回到尾部）；plan() 淘汰的专家必须先在 L2 落一份副本，L1 的 slot
+        // 才能被下面的 H2D 覆盖 —— 淘汰路径的写回是同步的（DMA 读源必须先于覆盖完成）。
+        if (wb) {
+            wb->note_used(this, il, ids.data(), ids.size());
+        }
+        if (!g.lru.plan(il, l.ip, ids.data(), ids.size(), fills, n_hit, &evicts)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        }
+        if (wb) {
+            for (const moe_cache_lru::evict & ev : evicts) {
+                wb->evict_sync(this, l.ig, ev);
+            }
         }
 
         // fork: 热度统计。ids 是这条路径已经读回 host 的完整 (token, expert) 选择列表，每个
@@ -2813,7 +3251,14 @@ struct llama_moe_cache::impl {
             group & gn = groups[ln.ig];
             const group::part & pn = gn.parts[ln.ip];
             size_t n_hit_pf = 0;
-            if (gn.lru.plan(il + 1, ln.ip, pf_ids.data(), pf_ids.size(), pf_fills, n_hit_pf) && !pf_fills.empty()) {
+            std::vector<moe_cache_lru::evict> pf_evicts;
+            if (gn.lru.plan(il + 1, ln.ip, pf_ids.data(), pf_ids.size(), pf_fills, n_hit_pf, &pf_evicts) && !pf_fills.empty()) {
+                // fork: prefetch 也会淘汰：排他式下同样要写回
+                if (wb) {
+                    for (const moe_cache_lru::evict & ev : pf_evicts) {
+                        wb->evict_sync(this, ln.ig, ev);
+                    }
+                }
                 for (size_t ip = 0; ip < ln.experts.size(); ++ip) {
                     const ggml_tensor * w    = ln.experts[ip];
                     ggml_tensor       * bank = pn.banks[ip];
@@ -2907,6 +3352,235 @@ struct llama_moe_cache::impl {
     }
 };
 
+// fork: 排他式写回的一个专家：L1 slot -> L2 预留空位，DMA 引擎（cudaMemcpyAsync D2H）。
+// L1 的 slot 立刻从 LRU 链表里摘掉：host-side lookup 的 plan() 直接从 part_head 取最冷的 slot 淘汰，
+// 没有 free pool 挡住它，不摘掉就会把正在被 DMA 读的源覆盖掉。摘掉之后 slot 仍然有效（key_of 不变），
+// 本轮命中照常用。
+void llama_moe_cache::wb_state::submit(impl * im, int32_t ig, int32_t il, int32_t e, int32_t s, int32_t l2) {
+    impl::group & g = im->groups[(size_t) ig];
+    const impl::layer & l = im->layers[(size_t) il];
+    const impl::group::part & p = g.parts[(size_t) l.ip];
+    uint8_t * dst = l2_base + (size_t) l2*slot_bytes;
+    size_t off = 0;
+    GGML_ASSERT(s >= p.base && s < p.base + p.n_slots);
+    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+        const size_t es = (size_t) l.experts[ip]->nb[2];
+        GGML_ASSERT(ip < p.banks.size());
+        ggml_backend_tensor_get_async(wb_backend, p.banks[ip], dst + off, (size_t) (s - p.base)*es, es);
+        off += es;
+    }
+    GGML_ASSERT(off <= slot_bytes);
+    bytes += off;
+    n_submit++;
+    g.lru.unlink(s);
+    pending.push_back({ ig, il, e, s, l2, false });
+}
+
+// fork: 一轮的开头（begin_forward）。等上一轮的写回 event，按事务语义收尾：
+//   * 本轮被 L1 命中（aborted）-> L2 的暂存作废，slot 回空闲池，L1 slot 留在链表尾部（note_used 已处理）
+//   * 没被需要 -> DMA 完成，L2 副本转正，L1 slot 才释放，回链表头部（下次 miss 优先取到它）
+void llama_moe_cache::wb_state::begin_round(impl * im) {
+    n_round++;
+    if (log_every > 0 && n_round % (uint64_t) log_every == 0) {
+        log_stats();
+    }
+    poll_l3();
+    if (!pend_active || pending.empty()) {
+        pend_active = false;
+        return;
+    }
+    ggml_backend_event_synchronize(wb_event);
+    for (const pend & p : pending) {
+        moe_cache_lru & lru = im->groups[(size_t) p.ig].lru;
+        if (p.aborted) {
+            // 事务语义：本轮被 L1 命中 -> L1 的 slot 必须仍然有效（key_of 没被动过），L2 的暂存丢弃。
+            // slot 到现在才回到链表尾部：写回期间它一直摘在链表外，plan() 取不到它，DMA 的源不会被覆盖。
+            lru.relink_tail(p.s);
+            l2_release(p.l2);
+            n_abort++;
+            continue;
+        }
+        if (p.s >= 0 && p.s < lru.n_slots && lru.key_of[(size_t) p.s] == p.il*n_expert + p.e) {
+            lru.slot_map[(size_t) p.il][(size_t) p.e] = -1;
+            lru.key_of[(size_t) p.s] = -1;
+        }
+        lru.relink_head(p.s);
+        if (p.l2 >= 0 && p.l2 < (int32_t) l2_owner.size()) {
+            l2_owner[(size_t) p.l2] = p.il*n_expert + p.e; // L2 的副本转正
+        }
+        n_commit++;
+    }
+    pending.clear();
+    pend_active = false;
+}
+
+// fork: 本轮这个专家被需要 -> L1 命中继续用，L2 那边写了一半的副本作废。
+void llama_moe_cache::wb_state::note_used(impl * im, int32_t il, const int32_t * ids, size_t n_ids) {
+    if (pending.empty()) {
+        return;
+    }
+    for (pend & p : pending) {
+        if (p.il != il || p.aborted) {
+            continue;
+        }
+        for (size_t i = 0; i < n_ids; ++i) {
+            if (ids[i] == p.e) {
+                // 只标记，不动链表：写回的 DMA 还在读这个 slot，放回链表就会让 plan() 在本轮淘汰它、
+                // 源被 H2D 覆盖，DMA 读到的就是新专家。slot 到下一轮 begin_round（event 完成）才回链表。
+                p.aborted = true;
+                break;
+            }
+        }
+    }
+}
+
+// fork: plan() 淘汰了一个专家：排他式下必须先在 L2 落一份副本，L1 的 slot 才能被覆盖。
+// 这条路径是同步的（同一个 slot 紧接着就要被 H2D 覆盖，DMA 必须先读完）。稳态下 L1 的 free slot 水位够用，
+// 走不到这里；它只在 miss 超过 free slot 时触发。
+void llama_moe_cache::wb_state::evict_sync(impl * im, int32_t ig, const moe_cache_lru::evict & ev) {
+    if (wb_backend == nullptr || !l2_ensure()) {
+        return;
+    }
+    int32_t l2 = l2_alloc();
+    if (l2 < 0) {
+        l2 = force_l3(-1);
+    }
+    if (l2 < 0) {
+        // 排他式下这是丢数据：L2 / L3 都没有空位。这一步 host 仍装全集（全集 slot 是权威副本），所以不会
+        // 算错；下一步把 host 的全集去掉之后，这条路必须走 L4（从 GGUF 读回），见报告。
+        n_lost++;
+        return;
+    }
+    const impl::group & g = im->groups[(size_t) ig];
+    const impl::layer & l = im->layers[(size_t) ev.il];
+    const impl::group::part & p = g.parts[(size_t) l.ip];
+    uint8_t * dst = l2_base + (size_t) l2*slot_bytes;
+    size_t off = 0;
+    GGML_ASSERT(ev.slot >= p.base && ev.slot < p.base + p.n_slots);
+    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+        const size_t es = (size_t) l.experts[ip]->nb[2];
+        GGML_ASSERT(ip < p.banks.size());
+        ggml_backend_tensor_get_async(wb_backend, p.banks[ip], dst + off, (size_t) (ev.slot - p.base)*es, es);
+        off += es;
+    }
+    ggml_backend_event_record(wb_event, wb_backend);
+    ggml_backend_event_synchronize(wb_event);
+    bytes += off;
+    l2_owner[(size_t) l2] = ev.il*n_expert + ev.e;
+    n_sync++;
+}
+
+// fork: 提交本轮的批量写回。写回量按 L1 free slot 的富余程度负反馈：pool 空了就多写回，pool 满（没人要）
+// 就少写回 —— 写回是为了提前清空 slot，量应该跟 pool 的富余挂钩，不跟「这轮 miss 多少」挂钩。
+void llama_moe_cache::wb_state::submit_round(impl * im) {
+    if (!enabled || wb_backend == nullptr || im == nullptr) {
+        return;
+    }
+    if (!l2_ensure()) {
+        return;
+    }
+    int32_t n_free = 0;
+    for (const impl::group & g : im->groups) {
+        if (g.resident) {
+            continue;
+        }
+        for (int32_t s = 0; s < g.lru.n_slots; ++s) {
+            if (g.lru.key_of[(size_t) s] < 0) {
+                n_free++;
+            }
+        }
+    }
+    // 水位 = R1：free slot 低于 R1 就补到 R1，高于 R1 说明没人要，不写回
+    const int32_t want = std::min(r1, std::max(0, r1 - n_free));
+    if (want <= 0) {
+        return;
+    }
+    int32_t submitted = 0;
+    bool l2_empty = false;
+    std::vector<int32_t> skipped; // 本轮为了往下看而 touch 走的空 slot，结束时放回链表头部
+    for (size_t ig = 0; ig < im->groups.size() && submitted < want && !l2_empty; ++ig) {
+        impl::group & g = im->groups[ig];
+        if (g.resident || g.n_slots == 0) {
+            continue;
+        }
+        skipped.clear();
+        // guard：touch 对「partition 链表里只有它一个」的 slot 是 no-op（prev = next = -1），不加计数会死循环
+        for (int32_t guard = 0; guard < g.lru.n_slots && submitted < want && !l2_empty; ++guard) {
+            bool any = false;
+            for (size_t k = 0; k < g.parts.size() && submitted < want && !l2_empty; ++k) {
+                const int32_t v = g.lru.part_head[k];
+                if (v < 0) {
+                    continue;
+                }
+                if (g.lru.key_of[(size_t) v] < 0) {
+                    // 已经是空 slot：不用写回。touch 到尾部才能看到下一个候选，结束时放回头部（miss 优先取空 slot）
+                    skipped.push_back(v);
+                    g.lru.touch(v);
+                    any = true;
+                    continue;
+                }
+                const int32_t l2 = l2_alloc();
+                if (l2 < 0) {
+                    l2_empty = true; // L2 的预留空位用完了，本轮不再写回（积压留给下一轮）
+                    break;
+                }
+                const int32_t key = g.lru.key_of[(size_t) v];
+                submit(im, (int32_t) ig, key / n_expert, key % n_expert, v, l2);
+                submitted++;
+                any = true;
+            }
+            if (!any) {
+                break;
+            }
+        }
+        for (int32_t v : skipped) {
+            g.lru.unlink(v);
+            g.lru.relink_head(v);
+        }
+    }
+    if (submitted > 0) {
+        ggml_backend_event_record(wb_event, wb_backend);
+        pend_active = true;
+        rounds_with_wb++;
+    }
+
+    // fork: L2 满了 -> 把 L2 里最冷的一个已转正副本交给 worker，memcpy 到 L3 的预留空位（182 us/专家，
+    // 不挡 decode）。拷贝完成前 L2 的那个 slot 标记 -2（在途），apply 在下一轮开头的 poll_l3()。
+    // L3 也满了 -> l3_alloc 丢最早进入 L3 的那个专家到 L4（free + 计数归零）。
+    if ((int32_t) l2_free.size() < r2/2) {
+        int32_t l2 = -1;
+        for (int32_t i = 0; i < (int32_t) l2_owner.size(); ++i) {
+            if (l2_owner[(size_t) i] >= 0) {
+                l2 = i;
+                break;
+            }
+        }
+        if (l2 >= 0) {
+            const int32_t l3 = l3_alloc(l2_owner[(size_t) l2]);
+            if (l3 >= 0) {
+                l2_owner[(size_t) l2] = -2; // 在途：worker 正在读它
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    jobs.push_back({ l2, l3 });
+                }
+                cv_work.notify_one();
+            }
+        }
+    }
+}
+
+void llama_moe_cache::wb_state::log_stats() const {
+    if (!enabled || n_round == 0) {
+        return;
+    }
+    LLAMA_LOG_WARN("moe write-back: %llu rounds (%llu with a batch), submitted %llu, committed %llu, aborted by an L1 hit %llu, "
+                   "sync evictions %llu, L2->L3 %llu, L3->L4 %llu, lost %llu, %.2f MiB (%.1f experts per round, %.1f MiB per round)\n",
+            (unsigned long long) n_round, (unsigned long long) rounds_with_wb,
+            (unsigned long long) n_submit, (unsigned long long) n_commit, (unsigned long long) n_abort,
+            (unsigned long long) n_sync, (unsigned long long) n_l3, (unsigned long long) n_l4, (unsigned long long) n_lost,
+            bytes/1048576.0, (double) n_submit/std::max<uint64_t>(1, n_round), bytes/1048576.0/std::max<uint64_t>(1, n_round));
+}
+
 // fork: the buffer type of the cuda backend for host memory: it allocates page-locked memory
 // (cudaMallocHost), so the memory is page-locked by construction and the dma of the experts runs
 // at the full pcie bandwidth. nullptr if the backend does not provide it.
@@ -2972,6 +3646,11 @@ static size_t g_moe_log_pinned     = 0;
 static size_t g_moe_log_pageable   = 0;
 static size_t g_moe_resident_bytes = 0;
 
+// fork: L2 预留的全局量与释放函数定义在下面（要用到 slot 表的类型），这里是前置声明。
+// MSVC 下命名空间作用域的 static 变量只能有一处定义，所以定义放在这里。
+static size_t g_moe_l2_reserve_bytes = 0; // 本次加载划给 L2 预留的字节数
+static void llama_moe_expert_l2_reserve_release_all();
+
 void llama_moe_expert_host_set_budget(size_t bytes) {
     g_moe_pin_budget     = bytes;
     g_moe_pinned_bytes   = 0;
@@ -2981,6 +3660,9 @@ void llama_moe_expert_host_set_budget(size_t bytes) {
     // fork: -fit 的 memory-fit 预演与真实加载是两次 llama_model_load，两次分配的张量指针不同：
     // 上一次登记的 slot 表必须清掉，否则预演留下的悬空指针会被当成真实 slot。
     llama_moe_expert_slots_reset();
+    // 同理：上一次加载留下的、没被 moe cache take 走的 L2 预留要放掉，否则这次加载会叠一块。
+    llama_moe_expert_l2_reserve_release_all();
+    g_moe_l2_reserve_bytes = 0;
 }
 
 void llama_moe_expert_host_add_pinned(size_t bytes) {
@@ -3006,7 +3688,7 @@ struct moe_slot_layer {
 };
 static std::unordered_map<const ggml_tensor *, moe_slot_tensor> g_moe_slots;
 static std::unordered_map<int32_t, moe_slot_layer>               g_moe_slot_layers;
-static size_t  g_moe_arena_bytes    = 0; // --moe-pin-mib 的 arena 大小，0 = 不限（全部专家进 arena）
+static size_t  g_moe_arena_bytes    = 0; // --moe-pin-mib 的锁页预算，0 = 不限（全部专家进 arena）
 static int32_t g_moe_arena_layers   = 1; // host 专家层数，arena 按层均分
 static size_t  g_moe_expert_bytes_min = 0; // 单个专家的字节数（该层全部专家张量的 nb[2] 之和），各层量化类型不同
 static size_t  g_moe_expert_bytes_max = 0;
@@ -3015,15 +3697,117 @@ static int64_t g_moe_page_experts   = 0; // 日志用：全部层进 pageable �
 static int64_t g_moe_arena_min      = -1;
 static int64_t g_moe_arena_max      = 0;
 
-void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer) {
+// fork: 写回的 L2 预留空位（cudaMemcpyAsync D2H 的目标）。
+// 它必须是 page-locked 的：cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝（驱动先拷到内部 pinned
+// buffer），写回因此挡住 decode —— 实测写回开 93.66 t/s vs 写回关 116.07 t/s，-19.0%。
+// 但锁页配额是有限的（bench 配置下主模型和 MTP draft 各 pin 一次 13.92 GiB 就满了），所以 L2 预留不能
+// 在专家 arena 之外再要 498 MiB，必须从同一个预算里划出来：总量守恒，专家 slot 少 r2 个。
+static size_t  g_moe_host_total_bytes = 0; // 这次加载的全部 host 专家字节（预算 = 0 时的隐含预算）
+// 剩余的专家 arena 预算与还没分配的层数：每层按「剩余 / 剩余层数」均分，用不完的余量滚到后面的层。
+// 不滚动的话，小层（1.69 MiB/专家）用不完的额度会被浪费，大层（1.95 MiB）则多落到 pageable：
+// 实测不滚动是 364 个 pageable 专家，滚动后接近必要的 256 个。
+static size_t  g_moe_arena_left        = 0;
+static int32_t g_moe_arena_left_layers = 0;
+static bool    g_moe_arena_capped      = false; // 预算有限（--moe-pin-mib > 0 或划出了 L2 预留）
+// g_moe_l2_reserve_bytes 的定义在上面（set_budget 之前）
+// 按 model 指针登记：一次加载一块。moe cache 构造时按自己的 model 指针 take 走。
+static std::unordered_map<const void *, ggml_backend_buffer_t> g_moe_l2_reserve_bufs;
+static std::unordered_map<const void *, int32_t>               g_moe_l2_reserve_slots;
+
+void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_t host_total_bytes, size_t expert_bytes_max) {
     g_moe_arena_bytes   = arena_bytes;
     g_moe_arena_layers  = n_host_layer > 0 ? n_host_layer : 1;
+    g_moe_host_total_bytes = host_total_bytes;
     g_moe_expert_bytes_min = 0;
     g_moe_expert_bytes_max = 0;
     g_moe_arena_experts = 0;
     g_moe_page_experts  = 0;
     g_moe_arena_min     = -1;
     g_moe_arena_max     = 0;
+    // 专家 arena 的预算 = 锁页预算 - L2 预留（预算 = 0 时锁页预算就是全部 host 专家字节）。
+    const size_t total = arena_bytes > 0 ? arena_bytes : host_total_bytes;
+    g_moe_arena_capped      = arena_bytes > 0 || g_moe_l2_reserve_bytes > 0;
+    g_moe_arena_left        = total > g_moe_l2_reserve_bytes ? total - g_moe_l2_reserve_bytes : 0;
+    g_moe_arena_left_layers = g_moe_arena_layers;
+}
+
+// fork: L2 预留要多少字节。写回关闭（LLAMA_MOE_WB=0）、显式不要锁页（LLAMA_MOE_WB_PIN=0）或 R2 = 0 时
+// 返回 0（不预留，专家 arena 拿全部预算）。R2 的默认值与 init_wb 里的一致（256）。
+size_t llama_moe_expert_l2_reserve_plan(size_t expert_bytes_max) {
+    g_moe_l2_reserve_bytes = 0;
+    if (expert_bytes_max == 0) {
+        return 0;
+    }
+    const char * wb_env = getenv("LLAMA_MOE_WB");
+    if (wb_env != nullptr && atoi(wb_env) == 0) {
+        return 0;
+    }
+    // LLAMA_MOE_WB_PIN=0 退回 pageable 的延迟分配（写回会挡 decode，仅用于对照）
+    const char * pin_env = getenv("LLAMA_MOE_WB_PIN");
+    if (pin_env != nullptr && atoi(pin_env) == 0) {
+        return 0;
+    }
+    int32_t r2 = 256;
+    if (const char * s = getenv("LLAMA_MOE_WB_R2")) {
+        r2 = std::max(0, atoi(s));
+    }
+    if (r2 <= 0) {
+        return 0;
+    }
+    g_moe_l2_reserve_bytes = (size_t) r2*expert_bytes_max;
+    return g_moe_l2_reserve_bytes;
+}
+
+// fork: 真正分配 L2 预留（cudaMallocHost）。在所有专家层分配之前调用：此时锁页配额还是空的，
+// 而专家 arena 随后会少分配同样多的字节，所以总量与之前实测能成功的配置相同。
+ggml_backend_buffer_t llama_moe_expert_l2_reserve_alloc(const void * owner, size_t bytes, int32_t n_slots) {
+    if (owner == nullptr || bytes == 0) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t pinned = llama_moe_pinned_host_buffer_type();
+    if (pinned == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(pinned, bytes);
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    g_moe_l2_reserve_bufs[owner]  = buf;
+    g_moe_l2_reserve_slots[owner] = n_slots;
+    // 不计入 g_moe_log_pinned：那是 host 专家权重的账（一个专家一份），L2 预留是写回副本的落点，
+    // 单独一行报告，否则 host weights 的 page-locked + pageable 会虚增 498 MiB。
+    LLAMA_LOG_WARN("%s: the write-back L2 reserve: %d slots x %.2f MiB = %.2f MiB page-locked (cudaMallocHost), "
+                   "carved out of the --moe-pin-mib budget\n",
+            __func__, n_slots, bytes/(double) std::max<int32_t>(1, n_slots)/1048576.0, bytes/1048576.0);
+    return buf;
+}
+
+// fork: moe cache 取走属于自己那次加载的 L2 预留 buffer（所有权转移，调用方负责释放）。
+ggml_backend_buffer_t llama_moe_expert_l2_reserve_take(const void * owner, int32_t * n_slots) {
+    const auto it = g_moe_l2_reserve_bufs.find(owner);
+    if (it == g_moe_l2_reserve_bufs.end()) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = it->second;
+    g_moe_l2_reserve_bufs.erase(it);
+    if (n_slots != nullptr) {
+        const auto is = g_moe_l2_reserve_slots.find(owner);
+        *n_slots = is == g_moe_l2_reserve_slots.end() ? 0 : is->second;
+    }
+    g_moe_l2_reserve_slots.erase(owner);
+    return buf;
+}
+
+// fork: 释放没有被 take 走的 L2 预留（no_alloc 预演、或那个 model 根本没有建 moe cache）。
+static void llama_moe_expert_l2_reserve_release_all() {
+    for (auto & [owner, buf] : g_moe_l2_reserve_bufs) {
+        GGML_UNUSED(owner);
+        if (buf != nullptr) {
+            ggml_backend_buffer_free(buf);
+        }
+    }
+    g_moe_l2_reserve_bufs.clear();
+    g_moe_l2_reserve_slots.clear();
 }
 
 void llama_moe_expert_slots_reset() {
@@ -3068,9 +3852,15 @@ llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_conte
     g_moe_expert_bytes_max = std::max(g_moe_expert_bytes_max, leb);
 
     int64_t n_arena = n_expert;
-    if (g_moe_arena_bytes > 0) {
-        const size_t layer_budget = g_moe_arena_bytes/(size_t) g_moe_arena_layers;
+    // fork: 锁页预算在专家 arena 与写回的 L2 预留之间划分 —— L2 预留先划走，剩下的给 arena。
+    // 预算 = 0（不限）时的隐含预算是全部 host 专家字节，L2 预留同样从里面扣，总量守恒不扩容。
+    // 每层按「剩余预算 / 剩余层数」均分，余量滚到后面的层。
+    if (g_moe_arena_capped && g_moe_arena_left_layers > 0) {
+        const size_t layer_budget = g_moe_arena_left/(size_t) g_moe_arena_left_layers;
         n_arena = (int64_t) std::min<size_t>((size_t) n_expert, layer_budget/leb);
+        const size_t used = (size_t) n_arena*leb;
+        g_moe_arena_left        = g_moe_arena_left > used ? g_moe_arena_left - used : 0;
+        g_moe_arena_left_layers--;
     }
     const int64_t n_page = n_expert - n_arena;
 
@@ -3477,10 +4267,11 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
     //   ring reads the host experts through this table.
     init_host_ptr(model);
     init_tier(model);
+    init_wb(model);
 
     const bool want_res = resident && llama_moe_cache_resident_configured();
     if (size > 0 || want_res) {
-        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get()));
+        pimpl.reset(new impl(model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get(), wb.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3511,6 +4302,9 @@ void llama_moe_cache::unpin_host_experts(std::vector<pinned_range> & pinned) {
 
 llama_moe_cache::~llama_moe_cache() {
     log_heat_stats();
+    if (wb) {
+        wb->log_stats();
+    }
 }
 
 // fork: prefill 专家统计（LLAMA_MOE_HEAT_STATS=1）。见头文件与 heat_stats 的说明。
@@ -3785,6 +4579,8 @@ void llama_moe_cache::log_heat_stats() const {
 }
 
 void llama_moe_cache::release_banks() {
+    // fork: banks 没了，L1 的 slot 连同内容一起消失：pending 的写回全部作废（等 event 再丢弃）
+    wb_abort_all();
     if (pimpl) {
         LLAMA_LOG_INFO("%s: releasing the MoE cache banks (%.2f MiB%s)\n", __func__, size_bytes/1024.0/1024.0,
                 resident_active ? " + resident" : "");
@@ -3813,11 +4609,12 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
 
     const size_t prev = size_bytes;
     const bool   prev_res = resident_active;
+    wb_abort_all();   // fork: L1 即将消失，pending 的写回全部作废
     pimpl.reset(); // the banks go back to the device before the new ones are allocated
     resident_active = false;
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get()));
+        pimpl.reset(new impl(*model, backends, bufts, size, *pinned_ref, want_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get(), wb.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3838,7 +4635,7 @@ bool llama_moe_cache::resize(size_t size, bool resident) {
     }
 
     try {
-        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get()));
+        pimpl.reset(new impl(*model, backends, bufts, prev, *pinned_ref, prev_res, heat.get(), &host_ptr, host_ptr_stride, host_n_expert, &host_arena, tier.get(), wb.get()));
         if (pimpl->groups.empty()) {
             pimpl.reset();
             size_bytes = 0;
@@ -3904,7 +4701,13 @@ ggml_tensor * llama_moe_cache::cpu_recv(ggml_context * ctx, ggml_tensor * expert
     return pimpl ? pimpl->cpu_recv(ctx, experts, slots) : experts;
 }
 
+// fork: 一轮的边界（见 wb_state 的说明）：等上一轮的写回 event -> 转正 / 作废暂存 -> 按 L1 free slot
+// 的富余提交本轮的批量写回。fetch 关闭时 begin_forward_impl 不跑，这一轮仍然要做。
 void llama_moe_cache::begin_forward() {
+    if (wb && wb->enabled && pimpl) {
+        wb->begin_round(pimpl.get());
+        wb->submit_round(pimpl.get());
+    }
     if (pimpl) {
         pimpl->begin_forward();
     }
@@ -4145,6 +4948,121 @@ void llama_moe_cache::init_tier(const llama_model & model) {
     } else {
         LLAMA_LOG_INFO("%s: LLAMA_MOE_LRU=0, the layout stays the uniform one of 2a for %zu layer(s) "
                        "(the access statistics still run)\n", __func__, n_ok);
+    }
+}
+
+// fork: 初始化排他式写回的状态（见 wb_state 的说明）。
+// L2 预留空位用 malloc + ggml_backend_register_host_buffer 锁页，而不是 cudaMallocHost：CUDA_Host 的
+// alloc_buffer 失败会 GGML_ABORT，而锁页配额在 --moe-pin-mib 之外再要几百 MiB 很容易不够（实测 register
+// 0.48 GiB 之后 staging 的 193 MiB cudaMallocHost 就 OOM）。register 失败就保持 pageable：写回会退化成
+// 同步拷贝、挡住 decode，但不崩。
+void llama_moe_cache::init_wb(const llama_model & model) {
+    if (model.hparams.no_alloc) {
+        return;
+    }
+    const char * wb_env = getenv("LLAMA_MOE_WB");
+    if (wb_env != nullptr && atoi(wb_env) == 0) {
+        LLAMA_LOG_INFO("%s: LLAMA_MOE_WB=0, the eviction stays free (the experts are dropped from L1)\n", __func__);
+        return;
+    }
+    ggml_backend_t be = nullptr;
+    for (ggml_backend_t b : backends) {
+        const auto t = ggml_backend_dev_type(ggml_backend_get_device(b));
+        if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            be = b;
+            break;
+        }
+    }
+    if (be == nullptr) {
+        return;
+    }
+    auto t = std::make_unique<wb_state>();
+    t->n_layer  = (int32_t) model.layers.size();
+    t->n_expert = (int32_t) model.hparams.n_expert;
+    t->stride   = host_ptr_stride;
+
+    // 单专家字节数：各层量化类型不同（1.69..1.95 MiB），L2 / L3 的 slot 按最大的那个分配
+    size_t slot_bytes = 0;
+    bool any = false;
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        const auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+        if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+            continue;
+        }
+        size_t leb = 0;
+        for (const ggml_tensor * w : experts) {
+            leb += (size_t) w->nb[2];
+        }
+        slot_bytes = std::max(slot_bytes, leb);
+        any = true;
+    }
+    if (!any || slot_bytes == 0 || t->n_expert <= 0) {
+        return;
+    }
+    t->slot_bytes = slot_bytes;
+    if (const char * s = getenv("LLAMA_MOE_WB_R1")) {
+        t->r1 = std::max(0, atoi(s));
+    }
+    if (const char * s = getenv("LLAMA_MOE_WB_R2")) {
+        t->r2 = std::max(0, atoi(s));
+    }
+    if (const char * s = getenv("LLAMA_MOE_WB_R3")) {
+        t->r3 = std::max(0, atoi(s));
+    }
+    if (t->r1 <= 0 || t->r2 <= 0) {
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_WB_R1=%d / LLAMA_MOE_WB_R2=%d, the write-back needs both > 0\n", __func__, t->r1, t->r2);
+        return;
+    }
+    if (const char * s = getenv("LLAMA_MOE_WB_LOG")) {
+        t->log_every = std::max<int64_t>(0, atoll(s)); // 诊断用：每 N 轮打印一次写回统计
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    const size_t l2_bytes = (size_t) t->r2*slot_bytes;
+
+    // fork: L2 预留优先用 loader 从 --moe-pin-mib 预算里划出来的那块 page-locked buffer（cudaMallocHost）。
+    // cudaMemcpyAsync D2H 到 pageable 会退化成同步拷贝，写回因此挡住 decode（实测 -19.0%），所以这块必须
+    // 锁页；而锁页配额装不下「专家 arena + 额外的 498 MiB」，所以它是从 arena 的预算里划出来的，总量守恒。
+    // 拿不到（LLAMA_MOE_WB_PIN=0、没有走 slot 化分配、或 R2 在两次读取之间变了）就退回 wb_state::l2_ensure
+    // 的延迟分配（默认 pageable，不崩）。
+    bool l2_adopted = false;
+    {
+        int32_t n_slots = 0;
+        ggml_backend_buffer_t buf = llama_moe_expert_l2_reserve_take(&model, &n_slots);
+        if (buf != nullptr) {
+            const size_t got = ggml_backend_buffer_get_size(buf);
+            if (n_slots > 0 && (size_t) n_slots*slot_bytes == got) {
+                l2_adopted = t->l2_adopt(buf, n_slots);
+            }
+            if (!l2_adopted) {
+                // 大小对不上（env 变了 / 单专家字节数与 loader 扫到的不一致）：放掉，走延迟分配，不泄漏
+                ggml_backend_buffer_free(buf);
+            }
+        }
+    }
+
+    // 写回走同一 device 的第二个 backend 实例（独立 stream）：DMA 引擎不占 SM，也不排在计算的 stream 上，
+    // 所以写回能藏在计算里（实测 burn + D2H 300.137 ms vs burn 300.163 ms，零拖慢）。
+    t->wb_backend = ggml_backend_dev_init(dev, nullptr);
+    t->wb_event   = t->wb_backend ? ggml_backend_event_new(dev) : nullptr;
+    if (t->wb_backend == nullptr || t->wb_event == nullptr) {
+        LLAMA_LOG_WARN("%s: no second stream or events on %s, the write-back is off\n", __func__, ggml_backend_dev_name(dev));
+        return;
+    }
+    t->enabled = true;
+    LLAMA_LOG_WARN("%s: exclusive write-back on: R1=%d (batch per round), R2=%d L2 slots (%.2f MiB, %s), "
+                   "R3=%d L3 slots (lazy, %.2f MiB when used), one slot = %.2f MiB\n",
+            __func__, t->r1, t->r2, l2_bytes/1048576.0,
+            l2_adopted ? "page-locked, carved out of the --moe-pin-mib budget"
+                       : "not reserved at load time: allocated lazily, pageable unless LLAMA_MOE_WB_PIN=1",
+            t->r3, (double) t->r3*slot_bytes/1048576.0, slot_bytes/1048576.0);
+    wb = std::move(t);
+}
+
+// fork: banks 没了（release_banks / resize 重建）：L1 的 slot 连同内容一起消失，所有 pending 作废。
+void llama_moe_cache::wb_abort_all() {
+    if (wb) {
+        wb->abort_all();
     }
 }
 

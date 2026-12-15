@@ -2631,6 +2631,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    // fork: set the device first. Without it a D2H on this backend's stream fails with "invalid argument"
+    // when the caller is not the thread that created the backend (the MoE write-back issues its copies from
+    // the copy callback of the scheduler, which runs on the slot thread, not on the thread that created the
+    // second stream). Every other entry point of the backend sets the device.
+    ggml_cuda_set_device(cuda_ctx->device);
+
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
