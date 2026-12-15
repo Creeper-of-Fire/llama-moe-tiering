@@ -344,6 +344,10 @@ extern "C" {
         // 加载期按它把每层最热的专家留在 L4（GGUF 文件），不读进 host；运行时 auto_resident 的实际大小以它为上限。
         size_t moe_cache_size;
 
+        // fork: 专家降级链第三级（L3，pageable host RAM）的字节预算 [EXPERIMENTAL]
+        // 0 = 默认 = 不给 pageable 内存 = L3 禁用（L2 满了直接把最冷的丢 L4）。
+        size_t moe_pageable_size;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data

@@ -325,6 +325,9 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         // -fit 的 memory-fit 预演与真实加载是两次 llama_model_load，预演的统计不能算进真实的那次。
         ml.moe_pin_bytes = params.moe_pin_size;
         llama_moe_expert_host_set_budget(params.moe_pin_size);
+        // fork: L3（pageable）的字节预算。它不参与上面 set_budget 的「清零重记」：只被 moe cache 的 wb_state 在
+        // 构造时快照一次，所以 draft（MTP）/ -fit 预演再走一次 llama_model_load 也不会改动已建好的 wb_state。
+        llama_moe_expert_host_set_pageable_budget(params.moe_pageable_size);
         // fork: 排他式：auto_resident 的硬上限在加载期就要已知（context 还没建），loader 靠它决定 L1 装多少专家
         ml.moe_cache_bytes = params.moe_cache_size;
 

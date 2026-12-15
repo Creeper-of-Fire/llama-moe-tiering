@@ -602,6 +602,8 @@ struct common_params {
     size_t moe_cache_size   = 0;               // 常驻显存的 MoE 专家（auto_resident，L1）的硬上限（字节），0 = 禁用（--moe-vram-mib，旧名 --moe-cache-mib-max / --moe-cache-mib）
     size_t moe_cache_margin = 1536*1024*1024; // auto_resident 生长时给 decode 的小分配留的空闲显存（字节），0 = 不留余量（--moe-vram-mib-margin，旧名 --moe-cache-mib-margin）
     size_t moe_pin_size     = 0;               // 专家张量的锁页主机内存预算（L2，字节），0 = 不限（--moe-pin-ram-mib，旧名 --moe-pin-mib）
+    size_t moe_pageable_size = 0;               // 专家降级链第三级（L3，pageable 主机内存）的字节预算（--moe-pageable-ram-mib）；
+                                                  // 0 = 默认 = 不给 pageable 内存 = L3 禁用（L2 满了直接把最冷的丢 L4）
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

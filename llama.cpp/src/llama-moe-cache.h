@@ -35,6 +35,10 @@ ggml_backend_buffer_type_t llama_moe_pinned_host_buffer_type();
 ggml_backend_buffer_type_t llama_moe_expert_host_buffer_type();
 // 专家张量的锁页预算（字节），0 = 不限。必须在分配任何专家 buffer 之前设置；设置时计数清零。
 void llama_moe_expert_host_set_budget(size_t bytes);
+// fork: L3（pageable host RAM）的字节预算。0 = 默认 = L3 禁用。与 set_budget 不同，它不清零任何计数：
+// wb_state 在构造时快照一次，之后的加载不再影响它；主模型与 draft 各自独立按这个值分配。
+void llama_moe_expert_host_set_pageable_budget(size_t bytes);
+size_t llama_moe_expert_host_pageable_budget();
 // 走 host 的权重的锁页字节数（预算 = 0 时专家走原来的单一 context，不经过本 buffer type 的
 // alloc_buffer，由 loader 按张量字节累加），只用于加载完成时的分布日志。
 void llama_moe_expert_host_add_pinned(size_t bytes);

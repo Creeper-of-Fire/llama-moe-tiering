@@ -3109,6 +3109,7 @@ llama_model_params llama_model_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.moe_pin_size                =*/ 0,
         /*.moe_cache_size              =*/ 0,
+        /*.moe_pageable_size           =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

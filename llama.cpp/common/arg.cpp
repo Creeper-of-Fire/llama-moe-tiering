@@ -2796,20 +2796,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_pin_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_MOE_PIN_MIB"));
-    // fork: L3（pageable host RAM）的独立预算：定义已加，但三段划分尚未接线。非 0 时 fail loud —— 静默
-    // 忽略一个显式设置的预算等于让用户以为它生效了。0（默认）= 不限，行为与改动前逐字节一致。
+    // fork: L3（pageable host RAM）的独立预算。L3 按需增长 —— 需要一个新 slot 时才分配它那一块，不预留；
+    // 超过预算就把最早进入 L3 的那个专家 free 掉（丢 L4，GGUF 有全集）。默认 0 = 不给 pageable 内存 = L3 禁用：
+    // L2 满了直接把最冷的丢 L4，不经过 L3。参数名锚定物理资源，不指定就是不给这个资源。
     add_opt(common_arg(
         {"--moe-pageable-ram-mib"}, "N",
-        "size in MiB of the pageable host RAM (L3, malloc) that holds the MoE expert weights (default: 0 = unlimited, the L3 budget is whatever the page-locked budget leaves over)\n"
-        "NOT WIRED YET: a non zero value is rejected instead of being silently ignored, the three way split of L2 / L3 is not implemented",
-        [](common_params &, int value) {
+        "size in MiB of the pageable host RAM (L3, malloc) that holds the MoE expert weights: L3 grows on demand, "
+        "nothing is reserved, and going over the budget frees the least recently demoted expert (it stays in the GGUF file)\n"
+        "(default: 0 = no pageable memory = L3 disabled, a full L2 drops its coldest expert straight to L4)",
+        [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
-            if (value != 0) {
-                throw std::invalid_argument("--moe-pageable-ram-mib is not wired yet: the L3 budget is still "
-                                            "whatever the page-locked budget (--moe-pin-ram-mib) leaves over");
-            }
+            params.moe_pageable_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_MOE_PAGEABLE_RAM_MIB"));
     add_opt(common_arg(
