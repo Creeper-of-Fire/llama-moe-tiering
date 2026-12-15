@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
+class llama_direct_reader; // fork: 排他式的 L4 读入用（llama-mmap.h），这里只要前向声明
 
 // fork: host_segments 一次最多返回的段数。2a 的初始布局下一层只有 2 段（锁页 arena 段 + pageable 段）；
 // 段内 LRU 换区之后，段内「专家编号顺序」与「物理 slot 顺序」不再一致，按「编号连续且地址连续」切段
@@ -49,22 +51,38 @@ struct llama_moe_expert_layer_bufs {
 // 规划：arena 总字节数（0 = 不限，该层的全部专家进 arena）与 host 专家层数。必须在 alloc_layer 之前调用。
 // host_total_bytes / expert_bytes_max 是这次加载的全部 host 专家字节数与单专家最大字节数（loader 扫一遍
 // ctx_map 得到）：写回的 L2 预留空位要从锁页预算里先划走，剩下的才给专家 arena —— 总量守恒，不扩容。
-void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_t host_total_bytes, size_t expert_bytes_max);
+// fork: 排他式（l1_bytes > 0）：每层按热度（LLAMA_MOE_LRU_HEAT_FILE，没有文件则按编号顺序）把最热的
+// n1 个专家留在 L4（不读进 host，等 banks 换入），其余的按热度顺序先进锁页 arena（L2）、再进 pageable（L3）。
+// layers / n_layers 是每层的（层号, 专家数, 单专家字节），n_layer_model 是模型的层数（热度文件的行数）。
+struct llama_moe_expert_layer_info {
+    int32_t il;
+    int32_t n_expert;
+    size_t  leb;
+};
+void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_t host_total_bytes, size_t expert_bytes_max,
+                                 const llama_moe_expert_layer_info * layers, size_t n_layers, size_t l1_bytes, int32_t n_layer_model);
 // fork: 写回 L2 预留空位的分配与交接。L2 预留是 cudaMemcpyAsync D2H 的目标，必须 page-locked
 // （D2H 到 pageable 会退化成同步拷贝、挡住 decode），所以它和专家 arena 一起在 model load 阶段分配，
 // 趁锁页配额最空的时候。alloc 在所有专家层分配之前调用；owner 是这次加载的 model 指针。
 //   plan  返回 L2 预留的字节数（0 = 不预留：写回关闭 / LLAMA_MOE_WB_PIN=0 / R2 = 0）
 //   alloc 真正 cudaMallocHost 出来，失败返回 nullptr（调用方退回 pageable 的延迟分配）
 //   take  moe cache 按 model 指针取走这块 buffer，所有权转移给 wb_state；没有则返回 nullptr
-size_t llama_moe_expert_l2_reserve_plan(size_t expert_bytes_max);
+size_t llama_moe_expert_l2_reserve_plan(size_t expert_bytes_max, bool force);
 ggml_backend_buffer_t llama_moe_expert_l2_reserve_alloc(const void * owner, size_t bytes, int32_t n_slots);
 ggml_backend_buffer_t llama_moe_expert_l2_reserve_take(const void * owner, int32_t * n_slots);
 // 分配一层 context 的全部专家 slot 并登记。ctx 里是该层的专家张量（gate/up/down），il 是层号。
 llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_context * ctx, int32_t il);
 // 该张量的 per-expert host 指针表（[ne[2]]），nullptr = 不在表里（no_alloc / 非 host 专家层）
 const std::vector<const uint8_t *> * llama_moe_expert_slots_of(const struct ggml_tensor * t);
-// 该张量前多少个专家在锁页 arena 段里（其余在 pageable 段）
+// 该张量前多少个专家在锁页 arena 段里（其余在 pageable 段）。排他式下这个前缀关系不成立，用下面那张表。
 int64_t llama_moe_expert_slots_n_arena(const struct ggml_tensor * t);
+// fork: 该张量每个专家是否在锁页 arena 段里（[ne[2]]，1 = arena，0 = pageable 或不在 host）
+const std::vector<uint8_t> * llama_moe_expert_slots_arena_of(const struct ggml_tensor * t);
+// fork: 排他式是否生效（loader 按 L1 预算把一部分专家留在了 L4）。生效时 host 指针表里的 nullptr
+// 表示「这个专家不在 host，要从 GGUF 读」，调用方不能再退回 data + e*nb[2] 的算术。
+bool llama_moe_expert_slots_exclusive();
+// fork: 登记专家张量在 GGUF 文件里的位置（排他式的 L4 读入要用）。loader 在 load_all_data 里登记。
+void llama_moe_expert_slots_set_src(const struct ggml_tensor * t, const char * path, size_t offs);
 void llama_moe_expert_slots_reset();
 // 加载完成时打印分布：host 权重的锁页 / pageable、显存常驻的专家，以及预算值。
 // 注意口径：只有 LLAMA_MOE_PRIVATE_EXPERTS=N>0 的前 N 层专家走 host，所以这里的锁页 / pageable
@@ -182,6 +200,19 @@ public:
     };
     int32_t host_segments(int32_t il, int32_t w, int64_t e0, int64_t e1, host_segment * out, int32_t max) const;
 
+    // fork: 排他式的 L4 读入。L1 / L2 / L3 都没有的专家从 GGUF 文件读进一块 host staging，再同步上传到 dst。
+    //   exclusive()            排他式是否生效（loader 按 L1 预算把一部分专家留在了 L4）
+    //   l4_upload(...)         (il, w) 的 [e0, e1) 里不在 host 的专家读进 dst（布局与 t 相同：第 e 个专家在 e*nb[2]），
+    //                          返回读入的专家数。dst 可以是 prefill 的 staging ring 槽，也可以是 banks
+    //   l4_upload_at(...)      同上，但由调用方给出专家编号与它们在 dst 里的字节偏移（banks 的 slot 号不是专家号）
+    //   l4_read(...)           读 (il, w) 第 e 个专家的 [off, off+len) 字节到 out（prefill 的 padding 用）
+    // 读与上传都是同步的：staging 缓冲在调用返回后可以立刻复用，不会有在飞的 DMA 读它。
+    bool exclusive() const { return excl; }
+    int64_t l4_upload(ggml_backend_t backend, const ggml_tensor * t, ggml_tensor * dst, int32_t il, int32_t w, int64_t e0, int64_t e1);
+    void l4_upload_at(ggml_backend_t backend, const ggml_tensor * t, ggml_tensor * dst, int32_t il, int32_t w,
+                      const std::vector<int64_t> & experts, const std::vector<size_t> & dst_off);
+    bool l4_read(int32_t il, int32_t w, int64_t e, size_t off, size_t len, void * out);
+
     // fork: 段内 LRU（锁页 arena 段 <-> pageable 段之间按热度交换专家的 slot）的两个入口，调用点在
     // llama_context::decode 的 moe_cache->begin_forward() 之前：
     //   tier_prepare()：推进 forward 计数并判定本 forward 开头是否要换区。纯统计，不同步、不分配。
@@ -244,9 +275,35 @@ private:
     struct wb_state;
     std::unique_ptr<wb_state> wb;
     void init_wb(const llama_model & model);
-    // banks 没了（release_banks / resize 重建）：L1 的全部 slot 连同它们的内容一起消失，所有 pending 的写回
-    // 作废，L2 的写回副本也一起丢弃（这一步 host 仍装全集，L2 的全集 slot 是权威副本）。
+    // banks 没了（release_banks / resize 重建）：L1 的全部 slot 连同它们的内容一起消失。
+    // 包含式：pending 的写回作废，L2 的写回副本也一起丢弃（host 的全集 slot 才是权威副本）。
+    // 排他式：先把 L1 写回 L2 / L3（wb_state::flush_all），pending 收尾转正，L2 / L3 的副本是唯一副本，绝不丢弃。
     void wb_abort_all();
+
+    // fork: 排他式的 L4 读入状态。放外层而不是 impl 里：prefill 时 release_banks() 会销毁 impl，而 L4 读入
+    // 在 prefill（staging ring）与 decode（banks 的 miss 换入）两条路径上都要用。声明在 pimpl 之前，
+    // 成员按声明逆序析构，impl 先于这份状态析构。
+    bool excl = false;
+    // fork: 排他式：banks 建好之后与加载期的预排对账（只做一次），补读多出来的 L1 专家到一块 late host 区
+    bool reconciled = false;
+    ggml_backend_buffer_t late_buf = nullptr;
+    void excl_reconcile();
+    // fork: 加载期全局量的快照。loader 的全局表会被下一次模型加载清空（投机解码的 draft 模型也走
+    // llama_model_load -> set_budget -> slots_reset），而 moe cache 是在主模型加载完、draft 加载之前构造的：
+    // 快照之后，draft 的加载不会让 L4 读入与对账失去文件偏移和分级计划。
+    std::map<const ggml_tensor *, std::pair<std::string, size_t>> l4_src; // 专家张量 -> (GGUF 路径, 文件偏移)
+    std::vector<int32_t> plan_il;    // [n_host_layer] 层号
+    std::vector<int32_t> plan_n1;    // [n_host_layer] 每层计划进 L1 的专家数
+    std::vector<int32_t> plan_order; // [n_host_layer*n_expert] 每层按热度降序的专家编号
+    int32_t plan_n_expert = 0;
+    size_t  host_pinned_bytes   = 0; // 加载期账目的快照（对账日志用）
+    size_t  host_pageable_bytes = 0;
+    std::vector<std::string> l4_paths;
+    std::vector<std::unique_ptr<llama_direct_reader>> l4_readers;
+    std::vector<uint8_t> l4_stage; // 单次 L4 读入的 staging，按需扩容；读与上传都同步，所以可以立刻复用
+    uint64_t l4_reads = 0;
+    uint64_t l4_bytes = 0;
+    llama_direct_reader * l4_reader(const std::string & path);
 
     std::unique_ptr<impl> pimpl;
 

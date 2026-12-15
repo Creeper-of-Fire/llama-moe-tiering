@@ -168,6 +168,9 @@ struct llama_model_loader {
     // 必须在创建任何专家张量之前设好（llama_model_load 在构造 loader 之后立即设置）。
     size_t moe_pin_bytes = 0;
 
+    // fork: 排他式：banks（L1）的预算（字节），0 = 不预排 L1。加载期按它把最热的专家留在 L4。
+    size_t moe_cache_bytes = 0;
+
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
     std::string first_tensor_moved_name;

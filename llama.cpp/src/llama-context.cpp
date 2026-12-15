@@ -3683,28 +3683,61 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // fork: 上传 [a, b) 这段专家。slot 化之后一层的专家在 host 内存里最多两段（锁页 arena 段 +
     // pageable 段），必须按段切分，否则会越过段的边界读到别的专家。decoy_src 非空时保持从零缓冲算起。
     // 返回上传的字节数。fast path 与 slow path 共用，所以定义在两者的分叉之前。
+    // fork: 排他式：这一段里不在 host 的专家（L1 计划内 / L4）从 GGUF 读进来（同步上传），在 host 的那些照常上传。
+    const bool excl = lctx->moe_cache && lctx->moe_cache->exclusive() && h_w >= 0;
     auto upload_range = [&](ggml_backend_t be, int64_t a, int64_t b, size_t padding, const uint8_t * decoy_src) -> size_t {
         if (a >= b) {
             return 0;
         }
+        const bool ex = excl && decoy_src == nullptr;
+        if (ex) {
+            lctx->moe_cache->l4_upload(be, src, dst, h_il, h_w, a, b);
+        }
         llama_moe_cache::host_segment segs[LLAMA_MOE_MAX_SEGS];
         int32_t n_seg = (decoy_src == nullptr && lctx->moe_cache && h_w >= 0) ?
             lctx->moe_cache->host_segments(h_il, h_w, a, b, segs, LLAMA_MOE_MAX_SEGS) : 0;
-        if (n_seg <= 0) {
+        size_t bytes = 0;
+        if (n_seg > 0) {
+            for (int32_t s = 0; s < n_seg; ++s) {
+                ggml_backend_tensor_set_async(be, dst, segs[s].ptr, (size_t) segs[s].first*expert_size, (size_t) segs[s].n*expert_size);
+                bytes += (size_t) segs[s].n*expert_size;
+            }
+        } else if (ex) {
+            // 排他式：逐专家上传在 host 的那些（L4 的已经由 l4_upload 上传）；不能退回 data + e*expert_size，
+            // 排他式下 tensor->data 只指向该张量的第一个 host slot
+            for (int64_t e = a; e < b; ++e) {
+                const uint8_t * h = lctx->moe_cache->host_expert(h_il, e, h_w);
+                if (h != nullptr) {
+                    ggml_backend_tensor_set_async(be, dst, h, (size_t) e*expert_size, expert_size);
+                    bytes += expert_size;
+                }
+            }
+        } else {
             const uint8_t * src = decoy_src ? decoy_src + (size_t) a*expert_size : host_at(a);
             const size_t len = (size_t) (b - a)*expert_size + padding;
             ggml_backend_tensor_set_async(be, dst, src, (size_t) a*expert_size, len);
             return len;
         }
-        size_t bytes = 0;
-        for (int32_t s = 0; s < n_seg; ++s) {
-            ggml_backend_tensor_set_async(be, dst, segs[s].ptr, (size_t) segs[s].first*expert_size, (size_t) segs[s].n*expert_size);
-            bytes += (size_t) segs[s].n*expert_size;
-        }
         if (padding > 0) {
             // fork: padding 不能从最后一个专家的末尾越界读（那可能是 arena / pageable 段的末尾），
             // 改为从最后一个专家的开头再读一次：真实权重，同样没有 NaN（MMQ 的要求）。
-            ggml_backend_tensor_set_async(be, dst, host_at(b - 1), (size_t) b*expert_size, padding);
+            const uint8_t * pad_src = host_at(b - 1);
+            if (ex) {
+                const uint8_t * h = lctx->moe_cache->host_expert(h_il, b - 1, h_w);
+                if (h != nullptr) {
+                    pad_src = h;
+                } else {
+                    // 排他式：这个专家只在 GGUF 文件里。padding 的源是块本地缓冲，所以这次上传用同步的
+                    // ggml_backend_tensor_set（异步的话 DMA 会在缓冲析构后还读它）。
+                    std::vector<uint8_t> pad_buf(padding);
+                    if (lctx->moe_cache->l4_read(h_il, h_w, b - 1, 0, padding, pad_buf.data())) {
+                        ggml_backend_tensor_set(dst, pad_buf.data(), (size_t) b*expert_size, padding);
+                        bytes += padding;
+                    }
+                    return bytes;
+                }
+            }
+            ggml_backend_tensor_set_async(be, dst, pad_src, (size_t) b*expert_size, padding);
             bytes += padding;
         }
         return bytes;
@@ -3756,12 +3789,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             ggml_backend_synchronize(backend);
             // fork: slot 化之后一层的专家在 host 内存里最多两段（锁页 arena 段 + pageable 段），
             // 整层上传必须按段切分。查不到分段信息时退回原来的单段算术。
+            if (excl) {
+                lctx->moe_cache->l4_upload(backend, src, dst, h_il, h_w, 0, n_expert);
+            }
             llama_moe_cache::host_segment segs[LLAMA_MOE_MAX_SEGS];
             const int32_t n_seg = (lctx->moe_cache && h_w >= 0) ?
                 lctx->moe_cache->host_segments(h_il, h_w, 0, n_expert, segs, LLAMA_MOE_MAX_SEGS) : 0;
             if (n_seg > 0) {
                 for (int32_t s = 0; s < n_seg; ++s) {
                     ggml_backend_tensor_set(dst, segs[s].ptr, (size_t) segs[s].first*expert_size, (size_t) segs[s].n*expert_size);
+                }
+            } else if (excl) {
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    const uint8_t * h = lctx->moe_cache->host_expert(h_il, e, h_w);
+                    if (h != nullptr) {
+                        ggml_backend_tensor_set(dst, h, (size_t) e*expert_size, expert_size);
+                    }
                 }
             } else {
                 ggml_backend_tensor_set(dst, host_at(0), 0, nbytes);

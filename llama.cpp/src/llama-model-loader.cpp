@@ -1763,14 +1763,22 @@ bool llama_model_loader::load_all_data(
                     // 绝不两份。read_at_unbuffered 的目标指针是任意的（逐块 memcpy 到 ptr + copied），不要求
                     // 目标连续，所以逐专家读不会多出一次 memcpy：整张量读本来就是 stage -> 目标的 memcpy，
                     // 代价只是 syscall 从「每张量一次」变成「每专家一次」。
+                    // fork: 排他式：slot 指针为 nullptr 的专家（L1 计划内 / L4）不读进内存 —— 它们只在 GGUF
+                    // 文件里，等 banks 换入时按这里的文件偏移读（llama_moe_expert_slots_set_src）。
+                    llama_moe_expert_slots_set_src(cur, file->path().c_str(), weight->offs);
                     const size_t es = (size_t) cur->nb[2];
                     for (int64_t e = 0; e < (int64_t) cur->ne[2]; ++e) {
-                        file->read_at_unbuffered(weight->offs + (size_t) e*es, (void *) (*slots)[(size_t) e], es);
+                        const uint8_t * slot = (*slots)[(size_t) e];
+                        if (slot == nullptr) {
+                            continue;
+                        }
+                        file->read_at_unbuffered(weight->offs + (size_t) e*es, (void *) slot, es);
                     }
                     if (check_tensors) {
                         validation_result.emplace_back(std::async(std::launch::async, [cur, slots, es] {
                             for (int64_t e = 0; e < (int64_t) cur->ne[2]; ++e) {
-                                if (!ggml_validate_row_data(cur->type, (*slots)[(size_t) e], es)) {
+                                const uint8_t * slot = (*slots)[(size_t) e];
+                                if (slot != nullptr && !ggml_validate_row_data(cur->type, slot, es)) {
                                     return std::make_pair(cur, false);
                                 }
                             }

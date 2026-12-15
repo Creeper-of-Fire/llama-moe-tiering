@@ -325,6 +325,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         // -fit 的 memory-fit 预演与真实加载是两次 llama_model_load，预演的统计不能算进真实的那次。
         ml.moe_pin_bytes = params.moe_pin_size;
         llama_moe_expert_host_set_budget(params.moe_pin_size);
+        // fork: 排他式：banks 的硬上限在加载期就要已知（context 还没建），loader 靠它决定 L1 装多少专家
+        ml.moe_cache_bytes = params.moe_cache_size;
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));

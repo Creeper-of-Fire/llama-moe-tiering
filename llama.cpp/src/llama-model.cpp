@@ -1932,6 +1932,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         int32_t n_moe_shard = 0;
         size_t  host_total  = 0; // 这次加载的全部 host 专家字节（--moe-pin-mib = 0 时的隐含预算）
         size_t  leb_max     = 0; // 单专家最大字节数：写回的 L2 预留按它算 slot 大小
+        std::vector<llama_moe_expert_layer_info> moe_layers; // 排他式：每层的（层号, 专家数, 单专家字节）
         for (const auto & [key, ctx_ptr] : ml.ctx_map) {
             if (key.moe_shard < 0) {
                 continue;
@@ -1945,13 +1946,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             host_total += leb*(size_t) ne;
             leb_max     = std::max(leb_max, leb);
+            moe_layers.push_back({ key.moe_shard, (int32_t) ne, leb });
         }
         if (n_moe_shard > 0) {
+            // fork: 排他式（LLAMA_MOE_EXCL=0 可关掉，退回包含式）。L1 的预算是 banks 的硬上限
+            // （--moe-cache-mib-max）：加载发生在 moe cache 构造之前，banks 的实际大小要等第一次 decode
+            // 的 moe_cache_fit_to_free() 才知道，所以加载期只能按上限预排，运行时再对账（见 init_wb 的日志）。
+            const char * excl_env = getenv("LLAMA_MOE_EXCL");
+            const bool   excl     = ml.moe_cache_bytes > 0 && (excl_env == nullptr || atoi(excl_env) != 0);
             // fork: 锁页预算在专家 arena 与写回的 L2 预留之间划分：L2 预留先划走（page-locked，cudaMemcpyAsync
             // D2H 的目标必须是锁页内存，否则退化成同步拷贝、挡住 decode），剩下的给 arena，总量守恒不扩容。
             // L2 预留在这里就分配出来 —— 趁锁页配额还是空的；专家 arena 随后会少分配同样多的字节。
-            const size_t l2_bytes = llama_moe_expert_l2_reserve_plan(leb_max);
-            llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard, host_total, leb_max);
+            // 排他式下 host 不装全集，淘汰必须写回，所以写回不能被 LLAMA_MOE_WB=0 关掉（force）。
+            const size_t l2_bytes = llama_moe_expert_l2_reserve_plan(leb_max, excl);
+            llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard, host_total, leb_max,
+                    moe_layers.data(), moe_layers.size(), excl ? ml.moe_cache_bytes : 0, (int32_t) hparams.n_layer());
             if (!ml.no_alloc && l2_bytes > 0 && leb_max > 0) {
                 llama_moe_expert_l2_reserve_alloc(static_cast<const llama_model *>(this), l2_bytes, (int32_t) (l2_bytes/leb_max));
             }
@@ -3092,6 +3101,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.moe_pin_size                =*/ 0,
+        /*.moe_cache_size              =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

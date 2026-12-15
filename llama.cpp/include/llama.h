@@ -340,6 +340,10 @@ extern "C" {
         // fork: 专家张量的锁页预算（字节），0 = 不限（超过驱动锁页上限会加载失败）[EXPERIMENTAL]
         size_t moe_pin_size;
 
+        // fork: 排他式：banks（L1）的预算（字节），0 = 不预排 L1（host 装全集，与之前一致）[EXPERIMENTAL]
+        // 加载期按它把每层最热的专家留在 L4（GGUF 文件），不读进 host；运行时 banks 的实际大小以它为上限。
+        size_t moe_cache_size;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
