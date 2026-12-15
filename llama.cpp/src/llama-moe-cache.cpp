@@ -4366,6 +4366,11 @@ static size_t  g_moe_expert_bytes_min = 0; // 单个专家的字节数（该层�
 static size_t  g_moe_expert_bytes_max = 0;
 static int64_t g_moe_arena_experts  = 0; // 日志用：全部层进 arena 的专家数之和
 static int64_t g_moe_page_experts   = 0; // 日志用：全部层进 pageable 的专家数之和
+// fork: L3（pageable）已经用掉的字节。--moe-pageable-ram-mib 的预算（llama_moe_expert_host_pageable_budget）
+//   按层顺序扣，扣完为止；装不下的专家留在 L4（GGUF），ptr[e] 保持 nullptr —— 一个专家只有一份。
+//   预算为 0（默认）时 L3 一字节都不分配：锁页配额不够时专家直接留在 L4，而不是悄悄吃掉无上限的
+//   pageable 内存（实测 --moe-pageable-ram-mib 2048 时实际分配了 8.13 GiB）。
+static size_t  g_moe_pageable_used  = 0;
 static int64_t g_moe_arena_min      = -1;
 static int64_t g_moe_arena_max      = 0;
 
@@ -4431,6 +4436,7 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
     g_moe_expert_bytes_max = 0;
     g_moe_arena_experts = 0;
     g_moe_page_experts  = 0;
+    g_moe_pageable_used = 0;
     g_moe_arena_min     = -1;
     g_moe_arena_max     = 0;
     // 专家 arena 的预算 = 锁页预算（预算 = 0 时锁页预算就是全部 host 专家字节）。
@@ -4603,7 +4609,19 @@ llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_conte
             g_moe_arena_left_layers--;
         }
     }
-    const int64_t n_page = n_host - n_arena;
+    // fork: L3 的预算（--moe-pageable-ram-mib，默认 0 = 不启用 L3）。装不下的专家留在 L4。
+    int64_t n_page = n_host - n_arena;
+    {
+        const size_t page_budget = llama_moe_expert_host_pageable_budget();
+        const size_t page_left   = page_budget > g_moe_pageable_used ? page_budget - g_moe_pageable_used : 0;
+        const int64_t n_page_max = leb > 0 ? (int64_t) (page_left/leb) : 0;
+        if (n_page > n_page_max) {
+            n_page = n_page_max;
+        }
+        g_moe_pageable_used += (size_t) n_page*leb;
+    }
+    // 实际进 host 的专家数：L2（锁页）+ L3（pageable）。其余的留在 L4。
+    const int64_t n_host_eff = n_arena + n_page;
 
     if (n_arena > 0) {
         ggml_backend_buffer_type_t pinned = llama_moe_pinned_host_buffer_type();
@@ -4655,7 +4673,8 @@ llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_conte
         const uint8_t * aw = abase ? abase + a_off : nullptr;
         const uint8_t * pw = pbase ? pbase + p_off : nullptr;
         if (order != nullptr) {
-            for (int64_t i = 0; i < n_host; ++i) {
+            // fork: 只填真正进了 host 的 n_host_eff 个；L3 预算装不下的那些保持 nullptr（留在 L4）。
+            for (int64_t i = 0; i < n_host_eff; ++i) {
                 // fork: ident 层按专家编号顺序填（物理 slot i = 专家 i），t->data + e*nb[2] 才是第 e 个专家
                 const int64_t e = ident ? i : order[n1 + i];
                 if (e < 0 || e >= ne2) {
@@ -4676,7 +4695,7 @@ llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_conte
             }
         }
         a_off += (size_t) std::min(n_arena, ne2)*es;
-        p_off += (size_t) (std::min(n_host, ne2) - std::min(n_arena, ne2))*es;
+        p_off += (size_t) (std::min(n_host_eff, ne2) - std::min(n_arena, ne2))*es;
 
         t->buffer = n_arena > 0 ? res.arena : res.pageable;
         t->data   = (void *) (n_arena > 0 ? aw : pw);
@@ -4686,7 +4705,8 @@ llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_conte
     LLAMA_LOG_INFO("%s: layer %2d: %lld experts, %lld in the page-locked arena (%.2f MiB at %p), %lld pageable (%.2f MiB at %p)%s\n",
             __func__, il, (long long) n_expert, (long long) n_arena, (double) n_arena*leb/1048576.0, (void *) abase,
             (long long) n_page, (double) n_page*leb/1048576.0, (void *) pbase,
-            tier_i >= 0 ? format(", %lld left in L4 for the auto_resident (not loaded)", (long long) n1).c_str() : "");
+            tier_i >= 0 ? format(", %lld left in L4 (not loaded: %lld planned for L1, %lld over the L3 budget)",
+                    (long long) (n_expert - n_host_eff), (long long) n1, (long long) (n_host - n_host_eff)).c_str() : "");
 
     return res;
 }
