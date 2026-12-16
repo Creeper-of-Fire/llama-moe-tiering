@@ -2878,6 +2878,8 @@ struct llama_moe_cache::impl {
     }
 
     void begin_forward_impl(bool read) {
+        // fork: 打印 slot_map 不一致的细节（默认关闭）。
+        static const bool mismatch_log = getenv("LLAMA_MOE_MISMATCH_LOG") != nullptr;
         // fork: begin_forward_impl 的分段耗时（LLAMA_MOE_FWD_PROF=N：每 N 轮打印一次平均，默认关闭）。
         //   每一轮（= 每个 decode token）跑一次，这里的每一微秒都是固定开销，与 L1 容量、命中率无关 ——
         //   定位「decode 比基线慢」时先看这一行。关闭时只有一次 prof_every > 0 的判断，不取时间戳。
@@ -3030,6 +3032,15 @@ struct llama_moe_cache::impl {
                     f_hit++;
                 } else {
                     f_mismatch++;
+                    // fork: GPU 说专家 e 命中在 slot s（没有 NEW / TRANS 标志），host 的 slot_map[il][e] 却是别的值。
+                    //   只在 LLAMA_MOE_MISMATCH_LOG 打开时打印，看清是哪一种不一致。
+                    if (mismatch_log) {
+                        LLAMA_LOG_WARN("moe mismatch: il=%d e=%d gpu_slot=%d host_slot=%d key_of[gpu_slot]=%d "
+                                       "slot_of[key]=%d flags=0x%x\n",
+                                il, e, s, g.lru.slot_map[il][e], g.lru.key_of[sg],
+                                g.lru.key_of[sg] >= 0 ? g.lru.slot_map[g.lru.key_of[sg] / NE][g.lru.key_of[sg] % NE] : -1,
+                                (unsigned) (v >> 29));
+                    }
                 }
             }
         }
