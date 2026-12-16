@@ -70,6 +70,17 @@ static int llama_moe_expert_layer(const std::string & name) {
 //   条件：MoE 开启（moe_cache_bytes > 0）且 MTP 层真的被加载（load_mtp）。LLAMA_MOE_MTP_HOST=1 恢复旧的
 //   host 零拷贝，只用于 A/B 对照。
 static bool llama_moe_mtp_experts_in_vram(const llama_hparams & hparams, int il, size_t moe_cache_bytes, bool load_mtp) {
+    // fork: LLAMA_MOE_RESIDENT_LAYERS=N 让前 N 个 MoE 层的专家常驻显存（默认 0 = 只有 MTP 层）。
+    //   常驻层既不进 L1 也不进 host，所以剩下那些层的 L1 可以全部交给 LRU —— 基线 0cfdef4 就是
+    //   31 层进 L1（3911 个 slot 全给 LRU）+ 9 层常驻显存（4.0 GiB），而排他式下 40 层全进 L1 时
+    //   必须预排 2880 个兜底、LRU 只剩 1628 个（实测 90.60 vs 基线 108.76 t/s）。
+    //   代价是显存：N 层 x 256 专家 x 1.77 MiB，9 层约 4.0 GiB。8 GB 机器上开了会把 L1 压到
+    //   4 GiB 以下，所以默认关闭 —— 这是显存换性能的取舍，由调用方决定。
+    //   这一段必须在下面的 load_mtp 早退之前：spec=none 时 load_mtp 是 false，常驻层与 MTP 无关。
+    static const int resident_n = getenv("LLAMA_MOE_RESIDENT_LAYERS") ? atoi(getenv("LLAMA_MOE_RESIDENT_LAYERS")) : 0;
+    if (resident_n > 0 && moe_cache_bytes > 0 && il < resident_n) {
+        return true;
+    }
     if (moe_cache_bytes == 0 || !load_mtp) {
         return false;
     }
