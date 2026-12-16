@@ -510,6 +510,12 @@ struct moe_box_worker {
     int32_t    cap        = 0;       // staging 容量（专家个数）
 
     const uint8_t * const * h_ptr = nullptr; // per-expert host 指针表，nullptr 项 = 不在 host（L4）
+    // fork: in-flight 引用 [n_layer*h_n_expert]。worker 读 host 内存期间置 1，主线程要改 host_ptr[key]
+    //   （clear_home / set_home_slot）或把该 key 的 host slot 释放回空闲栈（slot_release，之后可能被
+    //   写回 DMA 覆盖）时必须等它清零 —— 否则 worker 的 memcpy 会读到别的专家的数据。
+    //   这个保护就是 c58e41b 用「一律读 GGUF」绕过去的那个竞争：读磁盘每专家 805~827 us，而数据就在
+    //   锁页内存里（零拷贝读 92 us）。
+    std::atomic<uint8_t> * inflight = nullptr;
     int32_t h_ptr_stride = 0;
     int32_t h_n_expert   = 0;
 
@@ -619,32 +625,45 @@ struct moe_box_worker {
             if (e < 0 || e >= h_n_expert || k < 0 || k >= cap) {
                 continue;
             }
+            // fork: take the in-flight reference for the whole expert (all its tensors), so that the main
+            //   thread cannot change host_ptr or release the host slot while any of the memcpys is running.
+            const size_t ikey = (size_t) il*(size_t) h_n_expert + (size_t) e;
+            if (inflight != nullptr) {
+                inflight[ikey].store(1, std::memory_order_release);
+            }
             for (int w = 0; w < nw; ++w) {
                 const size_t es  = w_size[(size_t) il*(size_t) stride + (size_t) w];
                 uint8_t * dst    = stage + area_off[(size_t) w] + (size_t) k*max_size[(size_t) w];
-                // fork: 一律从 GGUF 读权威数据，不走 h_ptr。
-                //   h_ptr 直接指向外层的 host_ptr 表，而这个 worker 线程与主线程并发：主线程的 begin_forward 会
-                //   clear_home / set_home_slot / slot_release 改那张表，而写回 DMA 是异步的 —— 主线程提交 DMA 后
-                //   立刻返回，slot 可能已被释放并分配给另一个专家的写回，worker 的 memcpy 还在读它。
-                //   实测（L1 bank 与 GGUF 逐字节比对）这样会读到别的专家的数据：7b3764e 的 target 输出因此与
-                //   基线分叉，draft acceptance 从 0.80 掉到 0.38。
-                //   GGUF 是唯一权威副本，读它不可能拿到别人的数据。代价是 host pageable 段的专家也要走磁盘
-                //   （每 forward 约 0.45 个 box job x 1-3 ms）。要拿回这条快路径得给 slot 加 in-flight 引用，
-                //   让主线程在 ack 之前不能释放 / 复用它 —— 那是性能任务的事，正确性先这样。
-                if (owner == nullptr) {
-                    // fork: fail loud —— box 路径的全部数据都来自 GGUF，拿不到 owner 就一个字节都读不了。
-                    //   继续跑只会让 copy kernel 读到 staging 里上一层留下的数据，静默产生垃圾。
-                    GGML_ABORT("moe box worker: layer %d expert %d has no owner to read the expert from the GGUF file", il, e);
+                // fork: 优先读 host 内存（锁页 arena / pageable），只有真的不在 host（L4）才读 GGUF。
+                //   c58e41b 为了绕开与主线程的竞争改成「一律读 GGUF」，每专家 805~827 us；而数据其实就在
+                //   锁页内存里，memcpy 进来只要 ~92 us。竞争现在由 inflight 引用解决：读之前置位（见上面），
+                //   主线程改 host_ptr[key] 或释放该 key 的 host slot 之前等它清零。
+                const uint8_t * src = nullptr;
+                if (h_ptr != nullptr && e < h_n_expert && w < h_ptr_stride) {
+                    src = h_ptr[((size_t) il*(size_t) h_n_expert + (size_t) e)*(size_t) h_ptr_stride + (size_t) w];
                 }
-                if (!owner->l4_read(il, w, e, 0, es, dst)) {
-                    // fork: fail loud —— 读不到就是配置错了（!excl / 张量不在 l4_src 里 / 下标越界），
-                    //   不是「这个专家恰好不在文件里」。放过去 copy kernel 就读 staging 里的旧数据。
-                    GGML_ABORT("moe box worker: cannot read layer %d expert %d tensor %d from the GGUF file", il, e, w);
+                if (src != nullptr) {
+                    memcpy(dst, src, es);
+                } else {
+                    if (owner == nullptr) {
+                        // fork: fail loud —— 不在 host 就只能读 GGUF，拿不到 owner 就一个字节都读不了。
+                        //   继续跑只会让 copy kernel 读到 staging 里上一层留下的数据，静默产生垃圾。
+                        GGML_ABORT("moe box worker: layer %d expert %d has no owner to read the expert from the GGUF file", il, e);
+                    }
+                    if (!owner->l4_read(il, w, e, 0, es, dst)) {
+                        // fork: fail loud —— 读不到就是配置错了（!excl / 张量不在 l4_src 里 / 下标越界），
+                        //   不是「这个专家恰好不在文件里」。放过去 copy kernel 就读 staging 里的旧数据。
+                        GGML_ABORT("moe box worker: cannot read layer %d expert %d tensor %d from the GGUF file", il, e, w);
+                    }
+                    // fork: one per tensor here, summed by the caller -- the inner loop runs once per expert
+                    //   tensor (gate/up/down), so counting per tensor reported three times the number of L4 reads.
+                    st_l4++;
                 }
             }
-            // fork: one per expert, not per tensor -- the inner loop runs once per expert tensor (gate/up/down),
-            //   so counting inside it reported three times the number of L4 reads (the percentage printed as 300%).
-            st_l4++;
+            // fork: st_l4 is now incremented only on the GGUF branch inside the tensor loop.
+            if (inflight != nullptr) {
+                inflight[ikey].store(0, std::memory_order_release);
+            }
         }
     }
 };
@@ -1424,8 +1443,23 @@ struct llama_moe_cache::wb_state {
         return 1; // 异步：源 slot 要等 poll_demote() 转正才回空闲栈（0 = 丢 L4，源立刻可用）
     }
 
+    // fork: in-flight 引用（impl 的 inflight），box worker 读 host 内存期间置 1。
+    std::atomic<uint8_t> * inflight = nullptr;
+    int32_t inflight_n_expert = 0;
+    // fork: 等 box worker 读完这个专家的 host 内存。worker 的 memcpy 是 1.95 MiB（~92 us），
+    //   比它去读 GGUF（805~827 us）快得多，所以主线程等它是划算的。
+    void wait_inflight(int32_t key) {
+        if (inflight == nullptr || key < 0 || key >= (int32_t) inflight_n_expert) {
+            return;
+        }
+        while (inflight[key].load(std::memory_order_acquire) != 0) {
+            std::this_thread::yield();
+        }
+    }
+
     // fork: 排他式：专家进了 L1（auto_resident），host 的副本作废 —— 一个专家只有一份。
     void clear_home(int32_t key) {
+        wait_inflight(key);
         if (!exclusive || host_ptr == nullptr || host_arena == nullptr || key < 0) {
             return;
         }
@@ -1457,6 +1491,7 @@ struct llama_moe_cache::wb_state {
     // fork: 专家 key 占的 host slot 变成可复用。key 不占任何 slot（late 区的专家 / 已经在 L2 / L3 预留空位里）
     // 时是 no-op。
     void slot_release(int32_t key) {
+        wait_inflight(key);
         if (key_slot == nullptr || slot_owner == nullptr || key < 0 || key >= (int32_t) key_slot->size()) {
             return;
         }
@@ -1517,6 +1552,7 @@ struct llama_moe_cache::wb_state {
 
     // fork: 专家 key 的落脚点设成 slot s（按张量逐个写表）
     void set_home_slot(int32_t key, int32_t s) {
+        wait_inflight(key);
         if (!exclusive || host_ptr == nullptr || host_arena == nullptr || key < 0 || s < 0) {
             return;
         }
@@ -1559,6 +1595,9 @@ struct llama_moe_cache::wb_state {
     // 一轮的入口（定义在 impl 之后：要用 impl 的 bank / LRU）
     void submit(impl * im, int32_t ig, int32_t il, int32_t e, int32_t s, int32_t hslot);
     void begin_round(impl * im);
+    // fork: impl 的 in-flight 表在 impl 构造之后才存在，而 wb_state 在它之前构造（init_wb），
+    //   所以在这里接上。begin_round 是每轮的第一个 wb 调用，早于任何 clear_home / set_home_slot。
+    void bind_inflight(impl * im);
     // fork: 收尾 pending 的写回。blocking = false 时只处理不需要等 event 的部分（abort 的 L1 slot 立即回链表），
     // commit 的转正与 quarantine 的释放等 event：非阻塞查一次，没完成就原样留着。blocking = true 是异常路径
     // （host 暂存池空了，必须等），调用方负责计数与打印诊断。
@@ -2225,6 +2264,12 @@ struct llama_moe_cache::impl {
     FILE * f_trace_file = nullptr;
     size_t f_trace_fwd  = 0;
     std::vector<int32_t> f_host;
+    // fork: in-flight 引用 [n_layer * host_n_expert]，box worker 读 host 内存期间置 1。
+    //   主线程要改 host_ptr[key]（clear_home / set_home_slot）或释放该 key 的 host slot（slot_release，
+    //   之后可能被写回 DMA 覆盖）时必须等它清零 —— 否则 worker 的 memcpy 读到别的专家的数据。
+    //   c58e41b 用「box 一律读 GGUF」绕开这个竞争（每专家 805~827 us，而数据就在锁页内存里、
+    //   memcpy 只要 ~92 us）；这里把它真正修掉。
+    std::unique_ptr<std::atomic<uint8_t>[]> inflight;
     std::vector<std::vector<uint8_t>> f_reserved; // [group][slot]: in the free pool
     size_t f_hit = 0, f_new = 0, f_tr = 0, f_evict = 0, f_forwards = 0, f_mismatch = 0, f_calls = 0, f_cpu = 0;
 
@@ -2631,6 +2676,14 @@ struct llama_moe_cache::impl {
                     (int64_t) ((uintptr_t) stage_dev + area_off[(size_t) w] + (size_t) k*max_size[(size_t) w]);
             }
         }
+        // fork: in-flight 引用表，box worker 与主线程共用（见 impl 的 inflight 成员说明）。
+        if (host_n_expert > 0 && n_layer > 0) {
+            const size_t n_inf = (size_t) n_layer*(size_t) host_n_expert;
+            inflight.reset(new std::atomic<uint8_t>[n_inf]);
+            for (size_t i = 0; i < n_inf; ++i) {
+                inflight[i].store(0, std::memory_order_relaxed);
+            }
+        }
         auto wk = std::make_unique<moe_box_worker>();
         wk->box          = box_h;
         wk->stage        = stage_base;
@@ -2645,6 +2698,7 @@ struct llama_moe_cache::impl {
         wk->area_off     = std::move(area_off);
         wk->max_size     = std::move(max_size);
         wk->owner        = owner;
+        wk->inflight     = inflight.get();
         box_worker = std::move(wk);
         box_worker->start();
         force_box = getenv("LLAMA_MOE_FORCE_BOX") != nullptr;
@@ -2878,6 +2932,20 @@ struct llama_moe_cache::impl {
     }
 
     void begin_forward_impl(bool read) {
+        // TEMP PROBE (LLAMA_MOE_SLOT_SPREAD=N): per layer, the min / max slot touched and the mean jump
+        //   between consecutive slots, averaged over N rounds.
+        static const int64_t slot_spread = getenv("LLAMA_MOE_SLOT_SPREAD") ? atoll(getenv("LLAMA_MOE_SLOT_SPREAD")) : 0;
+        static std::vector<int32_t>  spread_min, spread_max, spread_prev;
+        static std::vector<int64_t>  spread_cnt, spread_jump, spread_jump_n;
+        static int64_t spread_rounds = 0;
+        if (slot_spread > 0 && spread_min.empty()) {
+            spread_min.assign(layers.size(), -1);
+            spread_max.assign(layers.size(), -1);
+            spread_prev.assign(layers.size(), -1);
+            spread_cnt.assign(layers.size(), 0);
+            spread_jump.assign(layers.size(), 0);
+            spread_jump_n.assign(layers.size(), 0);
+        }
         // fork: 打印 slot_map 不一致的细节（默认关闭）。
         static const bool mismatch_log = getenv("LLAMA_MOE_MISMATCH_LOG") != nullptr;
         // fork: begin_forward_impl 的分段耗时（LLAMA_MOE_FWD_PROF=N：每 N 轮打印一次平均，默认关闭）。
@@ -2981,6 +3049,21 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 const int32_t s = v & ((1 << 29) - 1);
+                // TEMP PROBE (LLAMA_MOE_SLOT_SPREAD=1): how far apart are the slots a layer touches in one
+                //   forward? The baseline's resident layers index a 256-expert weight tensor with the expert
+                //   number itself, so their 8 reads land in 453 MiB of contiguous memory; the L1 bank is
+                //   indexed by a slot number that the LRU hands out, so the 8 reads can be anywhere in 11 GiB.
+                //   If the spread is the reason the resident layers are faster, this is where it shows.
+                if (slot_spread) {
+                    if (spread_min[il] < 0 || s < spread_min[il]) { spread_min[il] = s; }
+                    if (s > spread_max[il]) { spread_max[il] = s; }
+                    spread_cnt[il]++;
+                    if (spread_prev[il] >= 0) {
+                        spread_jump[il] += std::abs(s - spread_prev[il]);
+                        spread_jump_n[il]++;
+                    }
+                    spread_prev[il] = s;
+                }
                 if (v & ((1 << 29) | (1 << 30))) {
                     miss_g[g.parts[layers[il].ip].pool_row]++;
                     miss_total++;
@@ -3244,6 +3327,38 @@ struct llama_moe_cache::impl {
                 boxp[5] = (int32_t) il;
             } else {
                 memset(boxp, 0, 6*sizeof(int32_t));
+            }
+        }
+        if (slot_spread > 0 && read) {
+            spread_rounds++;
+            if (spread_rounds % slot_spread == 0) {
+                int64_t tot_cnt = 0, tot_jump = 0, tot_jump_n = 0;
+                int32_t g_min = INT32_MAX, g_max = -1;
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    if (spread_cnt[il] == 0) { continue; }
+                    tot_cnt += spread_cnt[il];
+                    tot_jump += spread_jump[il];
+                    tot_jump_n += spread_jump_n[il];
+                    g_min = std::min(g_min, spread_min[il]);
+                    g_max = std::max(g_max, spread_max[il]);
+                }
+                LLAMA_LOG_WARN("slot-spread: %lld rounds, %lld slot reads | global slot range %d..%d | "
+                               "mean jump between consecutive slots %.1f slots (%.1f MiB at 1.77 MiB per slot)\n",
+                        (long long) spread_rounds, (long long) tot_cnt, g_min, g_max,
+                        tot_jump_n ? (double) tot_jump/tot_jump_n : 0.0,
+                        tot_jump_n ? (double) tot_jump/tot_jump_n*1.77 : 0.0);
+                for (size_t il = 0; il < layers.size() && il < 4; ++il) {
+                    if (spread_cnt[il] == 0) { continue; }
+                    LLAMA_LOG_WARN("slot-spread: layer %zu: range %d..%d, mean jump %.1f slots\n",
+                            il, spread_min[il], spread_max[il],
+                            spread_jump_n[il] ? (double) spread_jump[il]/spread_jump_n[il] : 0.0);
+                }
+                std::fill(spread_min.begin(), spread_min.end(), -1);
+                std::fill(spread_max.begin(), spread_max.end(), -1);
+                std::fill(spread_prev.begin(), spread_prev.end(), -1);
+                std::fill(spread_cnt.begin(), spread_cnt.end(), 0);
+                std::fill(spread_jump.begin(), spread_jump.end(), 0);
+                std::fill(spread_jump_n.begin(), spread_jump_n.end(), 0);
             }
         }
         const int64_t p_t2 = prof_every > 0 ? ggml_time_us() : 0;
@@ -3843,7 +3958,16 @@ void llama_moe_cache::wb_state::submit(impl * im, int32_t ig, int32_t il, int32_
 // fork: 一轮的开头（begin_forward）。等上一轮的写回 event，按事务语义收尾：
 //   * 本轮被 L1 命中（aborted）-> L2 的暂存作废，slot 回空闲池，L1 slot 留在链表尾部（note_used 已处理）
 //   * 没被需要 -> DMA 完成，L2 副本转正，L1 slot 才释放，回链表头部（下次 miss 优先取到它）
+void llama_moe_cache::wb_state::bind_inflight(impl * im) {
+    if (im == nullptr || im->inflight == nullptr) {
+        return;
+    }
+    inflight          = im->inflight.get();
+    inflight_n_expert = (int32_t) (im->layers.size()*(size_t) im->host_n_expert);
+}
+
 void llama_moe_cache::wb_state::begin_round(impl * im) {
+    bind_inflight(im);
     n_round++;
     // fork: 排他式：上一个 forward 的预取上传早已结束，把它换入 L1 的专家占的预留空位还回空闲池
     if (!deferred.empty()) {
