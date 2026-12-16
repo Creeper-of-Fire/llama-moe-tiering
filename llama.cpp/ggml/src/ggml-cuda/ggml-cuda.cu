@@ -1288,10 +1288,18 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
     if (ptr == nullptr) {
         // fork: no silent fallback. A plain CPU buffer is not page-locked, so the MoE expert
         // uploads would run at 5..16 GB/s instead of the full pcie bandwidth and the gpu-side
-        // MoE cache lookup would stay off. Fail here and let the caller lower
-        // LLAMA_MOE_PRIVATE_EXPERTS / -ncmoe instead of running slow without saying why.
+        // MoE cache lookup would stay off. Fail here and let the caller fix the configuration
+        // instead of running slow without saying why.
+        //   The page-locked budget is what runs out on a small-VRAM machine: the exclusive layout
+        //   puts every expert that is not planned for L1 into host memory, so a small L1 means a
+        //   large host demand. Lowering LLAMA_MOE_PRIVATE_EXPERTS / -ncmoe is one way out, but the
+        //   two that keep the model intact are a pageable budget (--moe-pageable-ram-mib, the
+        //   experts that do not fit stay in L4) and a bigger L1 (--moe-vram-mib).
         GGML_ABORT("cudaMallocHost of %.2f GiB failed: the host experts would fall back to "
-                   "non-page-locked memory. Lower LLAMA_MOE_PRIVATE_EXPERTS and -ncmoe.",
+                   "non-page-locked memory. Lower LLAMA_MOE_PRIVATE_EXPERTS and -ncmoe, or give "
+                   "the pageable tier a budget with --moe-pageable-ram-mib (the experts that do not "
+                   "fit stay in L4), or raise --moe-vram-mib so fewer experts have to live in host "
+                   "memory.",
                    size/(1024.0*1024.0*1024.0));
     }
 
