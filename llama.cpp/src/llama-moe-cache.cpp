@@ -4454,6 +4454,17 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
     g_moe_arena_max     = 0;
     // 专家 arena 的预算 = 锁页预算（预算 = 0 时锁页预算就是全部 host 专家字节）。
     const size_t total = arena_bytes > 0 ? arena_bytes : host_total_bytes;
+    // fork: LLAMA_MOE_PAGEABLE_AUTO=1：没显式给 --moe-pageable-ram-mib（预算 0 = 不启用 L3）时，
+    //   把「锁页装不下的那部分」自动给 L3。锁页预算不限（--moe-pin-mib 0）时它是 0，与默认行为一致；
+    //   锁页预算有限时它等于 host 专家总量减去锁页预算，装不下的专家仍然留在 L4。
+    //   这是给「不想逐个调参」的场景准备的开关，默认不启用 —— L3 预算为 0 时专家直接留在 L4，
+    //   每次 miss 读 GGUF（实测每个专家 805~827 us），是 fail loud 的选择。
+    if (llama_moe_expert_host_pageable_budget() == 0 && getenv("LLAMA_MOE_PAGEABLE_AUTO") != nullptr) {
+        llama_moe_expert_host_set_pageable_budget(host_total_bytes > total ? host_total_bytes - total : 0);
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_PAGEABLE_AUTO: the pageable tier gets %.2f GiB (the host experts that the "
+                       "%.2f GiB page-locked budget cannot hold)\n",
+                __func__, (host_total_bytes > total ? host_total_bytes - total : 0)/1073741824.0, total/1073741824.0);
+    }
     g_moe_arena_capped      = arena_bytes > 0;
     g_moe_arena_left        = total;
     g_moe_arena_left_layers = g_moe_arena_layers;
