@@ -641,8 +641,10 @@ struct moe_box_worker {
                     //   不是「这个专家恰好不在文件里」。放过去 copy kernel 就读 staging 里的旧数据。
                     GGML_ABORT("moe box worker: cannot read layer %d expert %d tensor %d from the GGUF file", il, e, w);
                 }
-                st_l4++;
             }
+            // fork: one per expert, not per tensor -- the inner loop runs once per expert tensor (gate/up/down),
+            //   so counting inside it reported three times the number of L4 reads (the percentage printed as 300%).
+            st_l4++;
         }
     }
 };
