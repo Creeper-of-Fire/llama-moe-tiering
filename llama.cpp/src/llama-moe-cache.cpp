@@ -5669,8 +5669,20 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
 //   并且只装 n_expert - n1 个专家；只有 ident 层（draft context 会跑的层）是「物理 slot 号 = 专家编号
 //   且全部专家都在 host」。这两种之外的层，CPU 的 mul_mat_id 用 data + e*nb[2] 定位专家就是错的。
 bool llama_moe_cache::host_layout_identity(int32_t il) const {
+    // fork: 专家常驻显存的层（MTP / draft 层、LLAMA_MOE_RESIDENT_LAYERS 的前 N 层）不在 host 的 slot 表里，
+    //   它们不能走 L1（会与主模型的专家抢 slot，而 MTP 层的专家与主模型完全不同），交给 mul_mat_id 直接读
+    //   显存里的张量。判据与 init_slots 一致：slot 表里没有这一层 = 它不是 host 专家层。
+    if (model != nullptr && il >= 0 && il < (int32_t) model->layers.size()) {
+        const auto experts = llama_moe_cache_layer_experts(model->layers[il]);
+        if (experts.empty() || experts[0] == nullptr || llama_moe_expert_slots_of(experts[0]) == nullptr) {
+            return true;
+        }
+    }
+    // fork: 包含式：专家都在 host，L1 是它们的缓存，必须走 fetch。原来这里无条件返回 true，graph 就早退
+    //   不建 fetch op，L1 的 slot 全部闲置、每次 MoE 都零拷贝读 host —— 实测 8192 MiB 档 20.00 t/s，
+    //   而 fetch 生效时同配置是 89.86 t/s（origin 0cfdef4 的包含式 fetch 一直生效，hit 98.9%）。
     if (!excl) {
-        return true; // 非排他式：包含式布局，一个专家都不缺
+        return false;
     }
     for (size_t i = 0; i < plan_il.size(); ++i) {
         if (plan_il[i] == il) {
