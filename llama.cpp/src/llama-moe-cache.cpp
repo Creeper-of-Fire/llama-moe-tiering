@@ -4492,7 +4492,10 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
     const double avg_leb = (double) host_total_bytes/((double) n_layers*(double) n_expert);
     const double n_trans = 2.0*24.0; // 见 impl 的 f_trans，按 type partition 份数
     const double reserve = 0.05;
-    const double l1_slots = ((double) l1_bytes/avg_leb - n_trans)*(1.0 - reserve);
+    // fork: clamp —— l1_bytes 扣掉 MTP 常驻显存与 margin 之后可能小于 n_trans 个 slot（实测 2 GiB 的 L1
+    //   配 MTP 时只剩 0.01 GiB），原来的式子会算出负数（-40 slot、frac -0.4%），n1 被 max(0, ...) 兜成 0。
+    //   负数不是「L1 装不下」的正确表达，只是碰巧走到了同一个结果。
+    const double l1_slots = std::max(0.0, ((double) l1_bytes/avg_leb - n_trans)*(1.0 - reserve));
     const double frac    = l1_slots/((double) n_layers*(double) n_expert);
     int64_t n1_total = 0;
     for (size_t i = 0; i < n_layers; ++i) {
@@ -4514,6 +4517,16 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
             __func__, l1_bytes/1073741824.0, host_total_bytes/1073741824.0, 100.0*frac, n_layers, n_expert,
             (long long) n1_total, (long long) ((int64_t) n_layers*n_expert - n1_total),
             "expert index order");
+    if (n1_total == 0) {
+        // fork: fail loud —— 没有任何专家预排进 L1，host 就得装全集，布局退化成包含式（淘汰不需要写回，
+        //   miss 走零拷贝读 host 而不是 box / L4）。这不是排他式，但它是安全的（host 有全集），而且实测比
+        //   排他式快（2 GiB 的 L1：66.61 vs 29.98 t/s）。只是不能悄悄发生 —— L1 的预算是被 MTP 常驻显存和
+        //   margin 吃掉的，调用方需要知道。
+        LLAMA_LOG_WARN("%s: no expert is planned for L1 (the budget of %.2f GiB is below one expert per layer): "
+                       "the host keeps the full set, so the layout is INCLUSIVE and the L1 slots are left to the LRU. "
+                       "Raise --moe-vram-mib or drop the MTP layers to get the exclusive layout back.\n",
+                __func__, l1_bytes/1073741824.0);
+    }
 }
 
 // fork: L2 预留要多少字节。写回关闭（LLAMA_MOE_WB=0）、显式不要锁页（LLAMA_MOE_WB_PIN=0）或 R2 = 0 时
