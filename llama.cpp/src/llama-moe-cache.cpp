@@ -4535,6 +4535,15 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
         }
         // 至少留一个专家在 host：全层都不在 host 的话 tensor->data 没有可指的 slot
         int32_t n1 = std::max(0, std::min((int32_t) std::floor(frac*(double) n_expert), n_expert - 1));
+        // fork: 给了锁页预算（--moe-pin-mib > 0）时，n1 的最优值是「让 host 刚好装得下」：
+        //   host 每层能装 arena_bytes/expert_bytes_max/n_layers 个专家，装不下的必须预排进 L1
+        //   （否则只在 L4），装得下的就该留给 LRU —— 实测预排越少越快（90.24 → 100.53 t/s），
+        //   直到锁页配额用完。--moe-pin-mib 0（不限）时这一步不生效，行为与改动前一致。
+        if (arena_bytes > 0 && expert_bytes_max > 0 && n_layers > 0) {
+            const int64_t host_cap = (int64_t) (arena_bytes/expert_bytes_max/(size_t) n_layers);
+            const int32_t n1_opt  = std::max(0, n_expert - (int32_t) host_cap);
+            n1 = std::min(n1, n1_opt);
+        }
         if (n1_max_env >= 0) {
             n1 = std::min(n1, n1_max_env);
         }
