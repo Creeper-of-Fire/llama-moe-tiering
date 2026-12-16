@@ -1962,8 +1962,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             //   只装得下 5914 slot）；MTP 层的专家常驻显存，同样占掉 L1 的额度。不扣的话预排按偏高的 frac 估，
             //   装不下的专家全留在 L4，运行时再由 excl_reconcile 塞进 late host 区（实测 960 个 / 1.70 GiB）。
             const size_t l1_reserved = ml.moe_mtp_vram_bytes + ml.moe_cache_margin;
-            const size_t l1_bytes = excl && ml.moe_cache_bytes > l1_reserved
-                    ? ml.moe_cache_bytes - l1_reserved : 0;
+            // fork: fail loud —— 排他式下 L1 的预算被 MTP 常驻显存与 margin 吃光时不能悄悄退化成包含式
+            //   （那正是「host 装全集」那条退路，已删除）。要排他式就给够 L1 预算，否则直接失败。
+            if (excl && ml.moe_cache_bytes <= l1_reserved) {
+                throw std::runtime_error(format(
+                        "moe exclusive: the L1 budget (--moe-vram-mib %.2f MiB) is not larger than what the MTP "
+                        "layers (%.2f MiB) and the margin (%.2f MiB) reserve, so no expert could be planned for L1 "
+                        "and the layout would degrade to the inclusive one. Raise --moe-vram-mib or drop the MTP "
+                        "layers.",
+                        ml.moe_cache_bytes/1048576.0, ml.moe_mtp_vram_bytes/1048576.0,
+                        ml.moe_cache_margin/1048576.0));
+            }
+            const size_t l1_bytes = excl ? ml.moe_cache_bytes - l1_reserved : 0;
             llama_moe_expert_slots_plan(ml.moe_pin_bytes, n_moe_shard, host_total, leb_max,
                     moe_layers.data(), moe_layers.size(), l1_bytes, (int32_t) hparams.n_layer(),
                     il_draft_first);

@@ -293,6 +293,9 @@ private:
     struct wb_state;
     std::unique_ptr<wb_state> wb;
     void init_wb(const llama_model & model);
+    // fork: 排他式 load 期预填 L1：把 plan 里不进 host 的 n1 个专家（host_ptr 为 nullptr，此刻只在 GGUF 文件里）
+    //   从 L4 读进 L1 的 slot。必须在 impl 构造之后调用（要 L1 的 bank 与 slot map）。
+    void prefill_l1();
     // auto_resident 没了（release_auto_resident / resize 重建）：L1 的全部 slot 连同它们的内容一起消失。
     // 包含式：pending 的写回作废，L2 的写回副本也一起丢弃（host 的全集 slot 才是权威副本）。
     // 排他式：先把 L1 写回 L2 / L3（wb_state::flush_all），pending 收尾转正，L2 / L3 的副本是唯一副本，绝不丢弃。

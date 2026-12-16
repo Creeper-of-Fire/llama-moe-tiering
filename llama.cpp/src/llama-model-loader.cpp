@@ -1783,14 +1783,18 @@ bool llama_model_loader::load_all_data(
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
                 const auto * slots = llama_moe_expert_slots_of(cur);
+                // fork: 无论这一层有没有分配 host slot 都要登记 GGUF 偏移。整层预排进 L1 的专家张量
+                //   slots 为 nullptr（不分配 host slot），它们只在 GGUF 文件里；excl_reconcile 补读与
+                //   l4_upload 换入都要按这个偏移读回来。原来只在 slots != nullptr 时登记，于是 L1 预算小到
+                //   整层进 L1 时 reconcile 直接 abort（"has no recorded file offset"）。
+                llama_moe_expert_slots_set_src(cur, file->path().c_str(), weight->offs);
                 if (slots != nullptr) {
                     // fork: 专家张量按专家读进各自的 slot —— 一个专家要么在锁页 arena 段、要么在 pageable 段，
                     // 绝不两份。read_at_unbuffered 的目标指针是任意的（逐块 memcpy 到 ptr + copied），不要求
                     // 目标连续，所以逐专家读不会多出一次 memcpy：整张量读本来就是 stage -> 目标的 memcpy，
                     // 代价只是 syscall 从「每张量一次」变成「每专家一次」。
                     // fork: 排他式：slot 指针为 nullptr 的专家（L1 计划内 / L4）不读进内存 —— 它们只在 GGUF
-                    // 文件里，等 auto_resident 换入时按这里的文件偏移读（llama_moe_expert_slots_set_src）。
-                    llama_moe_expert_slots_set_src(cur, file->path().c_str(), weight->offs);
+                    // 文件里，等 auto_resident 换入时按这里的文件偏移读。
                     const size_t es = (size_t) cur->nb[2];
                     for (int64_t e = 0; e < (int64_t) cur->ne[2]; ++e) {
                         const uint8_t * slot = (*slots)[(size_t) e];

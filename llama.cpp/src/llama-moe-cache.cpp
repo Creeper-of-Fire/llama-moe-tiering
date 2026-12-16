@@ -2281,6 +2281,12 @@ struct llama_moe_cache::impl {
     int32_t cpu_maxtok  = 1; // max tokens of the batch per CPU expert
     int32_t cpu_flags   = 0;
     ggml_backend_buffer_ptr cpu_box_buf;
+    // fork: prefill 跨 cuda context 读 L1 的中转（page-locked，懒分配）。prefill 的 upload backend 常常是
+    //   ggml_backend_dev_init 建的独立实例，有自己的 context 与地址空间，bank 在那边不可寻址、D2D 会静默
+    //   产生垃圾 —— 原来的做法是直接 return 0 跳过 L1 命中。懒分配，32 个专家一批。
+    ggml_backend_buffer_ptr cross_stage_buf;
+    void   * cross_stage     = nullptr;
+    size_t   cross_stage_cap = 0;
     ggml_moe_cpu_box * cpu_box     = nullptr; // host address
     void             * cpu_box_dev = nullptr; // device address
     std::unique_ptr<moe_cpu_worker> worker;
@@ -3486,18 +3492,6 @@ struct llama_moe_cache::impl {
         }
         const binding & b = it->second;
         const group & g = groups[layers[b.il].ig];
-        // fork: the copy has to be issued on a backend whose cuda context owns the bank: the bank and the
-        // destination of the copy must live in the same cuda context, a device to device copy across two
-        // contexts is not allowed and silently produces garbage. the upload backend of the streamed mode
-        // is a second instance of the device with its own context when it was created with
-        // ggml_backend_dev_init, so the copies are skipped there and the experts are uploaded over pcie.
-        // the pointer comparison used to exclude the shared one as well: it is created by
-        // ggml_backend_init_upload and shares the context of the main backend, where the device to device
-        // copy is safe and the hits of the auto_resident cost no pcie traffic at all.
-        if (backend != devices[g.id].backend && !moe_backends_share_context(backend, devices[g.id].backend)) {
-            return 0;
-        }
-
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
         if (slots == nullptr || slots[e] < 0) {
@@ -3511,6 +3505,42 @@ struct llama_moe_cache::impl {
         // fork: the auto_resident storage of the partition of the layer, the slot map holds the index inside the partition
         const group::part & p = g.parts[layers[b.il].ip];
         ggml_tensor * bank = p.auto_resident[b.ip];
+
+        if (backend != devices[g.id].backend && !moe_backends_share_context(backend, devices[g.id].backend)) {
+            // fork: 跨 cuda context 不能 D2D —— bank 在主 context 里，这边不可寻址，D2D 会静默产生垃圾。
+            //   但 L1 里有专家就必须读：原来这里直接 return 0 跳过 L1 命中，于是 prefill 读不到 L1 里的
+            //   任何专家，L2 装不下的部分全去读 L4。实测 n1 装满时 L1 有 5920 个专家、prefill 一个都没读
+            //   （stats_copy.hits == 0），prefill 慢 45%。这里走 L2 staging 中转：bank → staging（D2H）
+            //   → dst（H2D）。1.95 MiB 两次 PCIe 25 GB/s 约 156 us，比 L4 读盘 ~975 us 快 6 倍。
+            const size_t es = (size_t) bank->nb[2];
+            if (cross_stage == nullptr) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(devices[g.id].backend);
+                ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
+                if (hbt == nullptr) {
+                    return 0;
+                }
+                cross_stage_cap = 32*es;
+                cross_stage_buf.reset(ggml_backend_buft_alloc_buffer(hbt, cross_stage_cap));
+                if (!cross_stage_buf) {
+                    cross_stage_cap = 0;
+                    return 0;
+                }
+                cross_stage = ggml_backend_buffer_get_base(cross_stage_buf.get());
+            }
+            if (cross_stage_cap < es) {
+                return 0;
+            }
+            const int64_t per = (int64_t) (cross_stage_cap/es);
+            for (int64_t i = 0; i < n; i += per) {
+                const int64_t m = std::min(per, n - i);
+                ggml_backend_tensor_get(bank, cross_stage, ((size_t) slots[e] + (size_t) i)*es, (size_t) m*es);
+                ggml_backend_tensor_set(dst, cross_stage, ((size_t) e + (size_t) i)*(size_t) dst->nb[2], (size_t) m*es);
+            }
+            stats_copy.hits  += n;
+            stats_copy.bytes += (size_t) n*es;
+            return n;
+        }
+
         ggml_reset(ctx_views.get());
         ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
         ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
@@ -4564,8 +4594,8 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
     g_moe_tier.ident.assign(n_layers, 0);
     // fork: LLAMA_MOE_N1_MAX=N 给预排进 L1 的专家数封顶（默认 -1 = 不封顶，行为与改动前一致）。
     //   预排的专家占着 L1 的 slot 但不一定热，留给 LRU 的只有 6254 - 5920 = 334 个；基线是 3911 个
-    //   slot 全部由 LRU 管理。实测（13000 MiB L1，前 2000 token）：默认 90.69 t/s，N1_MAX=64 是
-    //   100.39 t/s（+10.7%），N1_MAX=32 因为 host 要装 8960 个专家、锁页配额不够直接 abort。
+    //   slot 全部由 LRU 管理。实测预排越少越快（n1 = 148 -> 120 -> 96 -> 72：91.17 -> 94.32 -> 97.20
+    //   -> 99.83 t/s）。N1_MAX 小于 1 时按 1 算：n1 = 0 是「host 装全集」的包含式退路，已删除。
     static const int n1_max_env = getenv("LLAMA_MOE_N1_MAX") ? atoi(getenv("LLAMA_MOE_N1_MAX")) : -1;
     g_moe_tier.order.resize(n_layers*(size_t) n_expert);
     // fork: 预排按 L1 实际能装载的 slot 数算，不是按预算字节的比例。预算字节只是上限，L1 实际装得下的
@@ -4598,17 +4628,37 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
         }
         // 至少留一个专家在 host：全层都不在 host 的话 tensor->data 没有可指的 slot
         int32_t n1 = std::max(0, std::min((int32_t) std::floor(frac*(double) n_expert), n_expert - 1));
-        // fork: 给了锁页预算（--moe-pin-mib > 0）时，n1 的最优值是「让 host 刚好装得下」：
-        //   host 每层能装 arena_bytes/expert_bytes_max/n_layers 个专家，装不下的必须预排进 L1
-        //   （否则只在 L4），装得下的就该留给 LRU —— 实测预排越少越快（90.24 → 100.53 t/s），
-        //   直到锁页配额用完。--moe-pin-mib 0（不限）时这一步不生效，行为与改动前一致。
+        // fork: 锁页预算（--moe-pin-mib > 0）给的是 n1 的**上界**：host 每层能装
+        //   arena_bytes/expert_bytes_max/n_layers 个专家，装不下的必须预排进 L1（否则只在 L4），
+        //   装得下的就留给 LRU —— 实测预排越少越快（n1 = 148 -> 120 -> 96 -> 72：91.17 -> 94.32 ->
+        //   97.20 -> 99.83 t/s），因为预排占满 L1 时 LRU 只剩 334 个 slot（每轮 decode 正好要
+        //   40 x 8 = 320 个），几乎没有动态调整的余地。--moe-pin-mib 0（不限）时这一步不生效。
         if (arena_bytes > 0 && expert_bytes_max > 0 && n_layers > 0) {
-            const int64_t host_cap = (int64_t) (arena_bytes/expert_bytes_max/(size_t) n_layers);
-            const int32_t n1_opt  = std::max(0, n_expert - (int32_t) host_cap);
+            // fork: host 的容量是锁页预算 + L3 pageable 预算，不只是锁页。L3 的专家拿不到 device
+            //   address（换入走 box，约 250~320 us，比零拷贝的 91 us 慢），但它们让 n1 变小、L1 留给
+            //   LRU 的空间变大。n1 = 72 已经是「只算锁页预算」的下界，更大锁页预算会直接
+            //   cudaMallocHost failed；算上 L3 之后 n1 能继续往下降，直到排他式的最小形态 1。
+            const size_t page_budget = llama_moe_expert_host_pageable_budget();
+            const size_t host_budget = arena_bytes + (page_budget == (size_t) -1 ? 0 : page_budget);
+            const int64_t host_cap   = (int64_t) (host_budget/expert_bytes_max/(size_t) n_layers);
+            // fork: 下界是 1 不是 0 —— n1 = 0 意味着这一层 host 装全集，布局就退化成包含式了。
+            const int32_t n1_opt  = std::max(1, n_expert - (int32_t) host_cap);
             n1 = std::min(n1, n1_opt);
         }
         if (n1_max_env >= 0) {
-            n1 = std::min(n1, n1_max_env);
+            n1 = std::min(n1, std::max(1, n1_max_env));
+        }
+        // fork: fail loud —— 排他式的定义是「每层至少有一个专家只在 L1」，n1 = 0 就是 host 装全集、
+        //   淘汰不用写回、miss 零拷贝读 host 的包含式布局。这条退路已删除：预算不够就是配置错，直接失败，
+        //   不悄悄换一种布局。
+        if (n1 < 1) {
+            throw std::runtime_error(format(
+                    "moe exclusive: the L1 budget (%.2f GiB after the MTP layers and the margin) cannot hold one "
+                    "expert per layer (%.1f slot(s) for %zu layers x %d experts, %.2f MiB per expert). The exclusive "
+                    "layout needs at least one expert per layer in L1; with none the host would keep the full set "
+                    "and the layout would degrade to the inclusive one. Raise --moe-vram-mib (or drop the MTP "
+                    "layers / the margin) until L1 gets at least %.2f MiB per layer.",
+                    l1_bytes/1073741824.0, l1_slots, n_layers, n_expert, avg_leb/1048576.0, avg_leb/1048576.0));
         }
         g_moe_tier.n1[i] = n1;
         n1_total += n1;
@@ -4619,16 +4669,6 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
             __func__, l1_bytes/1073741824.0, host_total_bytes/1073741824.0, 100.0*frac, n_layers, n_expert,
             (long long) n1_total, (long long) ((int64_t) n_layers*n_expert - n1_total),
             "expert index order");
-    if (n1_total == 0) {
-        // fork: fail loud —— 没有任何专家预排进 L1，host 就得装全集，布局退化成包含式（淘汰不需要写回，
-        //   miss 走零拷贝读 host 而不是 box / L4）。这不是排他式，但它是安全的（host 有全集），而且实测比
-        //   排他式快（2 GiB 的 L1：66.61 vs 29.98 t/s）。只是不能悄悄发生 —— L1 的预算是被 MTP 常驻显存和
-        //   margin 吃掉的，调用方需要知道。
-        LLAMA_LOG_WARN("%s: no expert is planned for L1 (the budget of %.2f GiB is below one expert per layer): "
-                       "the host keeps the full set, so the layout is INCLUSIVE and the L1 slots are left to the LRU. "
-                       "Raise --moe-vram-mib or drop the MTP layers to get the exclusive layout back.\n",
-                __func__, l1_bytes/1073741824.0);
-    }
 }
 
 // fork: L2 预留要多少字节。写回关闭（LLAMA_MOE_WB=0）、显式不要锁页（LLAMA_MOE_WB_PIN=0）或 R2 = 0 时
@@ -5199,6 +5239,9 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
             size_bytes = 0;
         } else {
             excl_reconcile();
+            // fork: 排他式：把 plan 里不进 host 的 n1 个专家从 L4 读进 L1，否则它们只在 GGUF 文件里、
+            //   运行时选中就要走 box 读盘。包含式下 n1 = 0，这一步是 no-op。
+            prefill_l1();
         }
     }
 }
@@ -5556,6 +5599,10 @@ bool llama_moe_cache::resize(size_t size) {
         } else {
             size_bytes = size;
             excl_reconcile();
+            // fork: impl 重建后 L1 的 slot 全空，plan 里不进 host 的 n1 个专家又只剩 GGUF 一份 —— 预填一次，
+            //   否则运行时选中它们就要走 box 读盘。构造函数里那次调用走不到：主流程是 llama_context
+            //   用 resize 设定 L1 的大小，impl 是在这里重建的。
+            prefill_l1();
         }
         return true;
     } catch (const std::exception & err) {
@@ -5663,6 +5710,75 @@ void llama_moe_cache::set_pred(int32_t il, ggml_tensor * t) const {
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl ? pimpl->get_experts(w) : nullptr;
+}
+
+// fork: 排他式 load 期预填 L1。plan 里不进 host 的 n1 个专家（host_ptr 为 nullptr）此刻只在 GGUF 文件里，
+//   不装进 L1 的话运行时路由一旦选中它们就要走 box 读盘（实测 250~320 us/次，稳态每 5 个 forward 1~2 次）。
+//   装进 L1 之后每个专家要么在 L1 要么在 host，miss 永远零拷贝读 host，一次盘都不读。
+//   预填按专家编号顺序取（load 期没有热度信息），所以分布是错的 —— 但 decode 每层每 token 只用
+//   n_expert_used 个专家，LRU 8 个 8 个地换很快就收敛到稳态，不需要按热度重排。
+void llama_moe_cache::prefill_l1() {
+    if (!excl || pimpl == nullptr || model == nullptr || host_ptr.empty() || host_ptr_stride <= 0 || host_n_expert <= 0) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    int64_t n_fill    = 0;
+    int64_t n_noroom  = 0;
+    for (auto & g : pimpl->groups) {
+        for (size_t ip = 0; ip < g.parts.size(); ++ip) {
+            auto & p = g.parts[ip];
+            if (p.auto_resident.empty() || p.n_slots == 0) {
+                continue;
+            }
+            for (int32_t il : p.layers) {
+                if (il < 0 || il >= (int32_t) model->layers.size()) {
+                    continue;
+                }
+                const auto experts = llama_moe_cache_layer_experts(model->layers[il]);
+                if (experts.empty() || experts[0] == nullptr) {
+                    continue;
+                }
+                // 不在 host 的专家（= plan 里预排进 L1 的那 n1 个）逐个拿 L1 的空 slot，按专家编号取。
+                //   试过按 prefill 热度降序取：实测 89.38 t/s，与按编号的 88.50~89.25 t/s 持平，prefill
+                //   的热度对 decode 没有预测力，所以不做。
+                std::vector<int32_t> cand;
+                for (int32_t e = 0; e < host_n_expert; ++e) {
+                    if (host_ptr[(il*(size_t) host_n_expert + (size_t) e)*(size_t) host_ptr_stride] == nullptr) {
+                        cand.push_back(e);
+                    }
+                }
+                if (cand.empty()) {
+                    continue;
+                }
+                std::vector<int64_t> es;
+                std::vector<int32_t> sl;
+                for (int32_t e : cand) {
+                    const int32_t s = g.lru.find_free((int32_t) ip);
+                    if (s < 0) {
+                        n_noroom++;
+                        break; // 这一层的 L1 slot 用完了
+                    }
+                    g.lru.occupy(s, il*host_n_expert + e);
+                    g.lru.slot_map[il][e] = s - p.base;
+                    es.push_back(e);
+                    sl.push_back(s - p.base);
+                }
+                if (es.empty()) {
+                    continue;
+                }
+                for (size_t w = 0; w < experts.size() && w < p.auto_resident.size(); ++w) {
+                    std::vector<size_t> off(es.size());
+                    for (size_t i = 0; i < es.size(); ++i) {
+                        off[i] = (size_t) sl[i]*(size_t) experts[w]->nb[2];
+                    }
+                    l4_upload_at(gpu_backend, experts[w], p.auto_resident[w], il, (int32_t) w, es, off);
+                }
+                n_fill += (int64_t) es.size();
+            }
+        }
+    }
+    LLAMA_LOG_WARN("%s: %lld experts read from L4 into L1 in %.2f s (%lld layer(s) ran out of L1 slots)\n",
+            __func__, (long long) n_fill, (ggml_time_us() - t0)/1e6, (long long) n_noroom);
 }
 
 // fork: 见头文件。排他式下 loader 把每层的 host slot 按热度顺序填（物理 slot i 存专家 order[i]），
