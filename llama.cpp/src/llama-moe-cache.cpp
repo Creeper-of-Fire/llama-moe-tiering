@@ -2932,20 +2932,6 @@ struct llama_moe_cache::impl {
     }
 
     void begin_forward_impl(bool read) {
-        // TEMP PROBE (LLAMA_MOE_SLOT_SPREAD=N): per layer, the min / max slot touched and the mean jump
-        //   between consecutive slots, averaged over N rounds.
-        static const int64_t slot_spread = getenv("LLAMA_MOE_SLOT_SPREAD") ? atoll(getenv("LLAMA_MOE_SLOT_SPREAD")) : 0;
-        static std::vector<int32_t>  spread_min, spread_max, spread_prev;
-        static std::vector<int64_t>  spread_cnt, spread_jump, spread_jump_n;
-        static int64_t spread_rounds = 0;
-        if (slot_spread > 0 && spread_min.empty()) {
-            spread_min.assign(layers.size(), -1);
-            spread_max.assign(layers.size(), -1);
-            spread_prev.assign(layers.size(), -1);
-            spread_cnt.assign(layers.size(), 0);
-            spread_jump.assign(layers.size(), 0);
-            spread_jump_n.assign(layers.size(), 0);
-        }
         // fork: 打印 slot_map 不一致的细节（默认关闭）。
         static const bool mismatch_log = getenv("LLAMA_MOE_MISMATCH_LOG") != nullptr;
         // fork: begin_forward_impl 的分段耗时（LLAMA_MOE_FWD_PROF=N：每 N 轮打印一次平均，默认关闭）。
@@ -3049,21 +3035,6 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 const int32_t s = v & ((1 << 29) - 1);
-                // TEMP PROBE (LLAMA_MOE_SLOT_SPREAD=1): how far apart are the slots a layer touches in one
-                //   forward? The baseline's resident layers index a 256-expert weight tensor with the expert
-                //   number itself, so their 8 reads land in 453 MiB of contiguous memory; the L1 bank is
-                //   indexed by a slot number that the LRU hands out, so the 8 reads can be anywhere in 11 GiB.
-                //   If the spread is the reason the resident layers are faster, this is where it shows.
-                if (slot_spread) {
-                    if (spread_min[il] < 0 || s < spread_min[il]) { spread_min[il] = s; }
-                    if (s > spread_max[il]) { spread_max[il] = s; }
-                    spread_cnt[il]++;
-                    if (spread_prev[il] >= 0) {
-                        spread_jump[il] += std::abs(s - spread_prev[il]);
-                        spread_jump_n[il]++;
-                    }
-                    spread_prev[il] = s;
-                }
                 if (v & ((1 << 29) | (1 << 30))) {
                     miss_g[g.parts[layers[il].ip].pool_row]++;
                     miss_total++;
@@ -3327,38 +3298,6 @@ struct llama_moe_cache::impl {
                 boxp[5] = (int32_t) il;
             } else {
                 memset(boxp, 0, 6*sizeof(int32_t));
-            }
-        }
-        if (slot_spread > 0 && read) {
-            spread_rounds++;
-            if (spread_rounds % slot_spread == 0) {
-                int64_t tot_cnt = 0, tot_jump = 0, tot_jump_n = 0;
-                int32_t g_min = INT32_MAX, g_max = -1;
-                for (size_t il = 0; il < layers.size(); ++il) {
-                    if (spread_cnt[il] == 0) { continue; }
-                    tot_cnt += spread_cnt[il];
-                    tot_jump += spread_jump[il];
-                    tot_jump_n += spread_jump_n[il];
-                    g_min = std::min(g_min, spread_min[il]);
-                    g_max = std::max(g_max, spread_max[il]);
-                }
-                LLAMA_LOG_WARN("slot-spread: %lld rounds, %lld slot reads | global slot range %d..%d | "
-                               "mean jump between consecutive slots %.1f slots (%.1f MiB at 1.77 MiB per slot)\n",
-                        (long long) spread_rounds, (long long) tot_cnt, g_min, g_max,
-                        tot_jump_n ? (double) tot_jump/tot_jump_n : 0.0,
-                        tot_jump_n ? (double) tot_jump/tot_jump_n*1.77 : 0.0);
-                for (size_t il = 0; il < layers.size() && il < 4; ++il) {
-                    if (spread_cnt[il] == 0) { continue; }
-                    LLAMA_LOG_WARN("slot-spread: layer %zu: range %d..%d, mean jump %.1f slots\n",
-                            il, spread_min[il], spread_max[il],
-                            spread_jump_n[il] ? (double) spread_jump[il]/spread_jump_n[il] : 0.0);
-                }
-                std::fill(spread_min.begin(), spread_min.end(), -1);
-                std::fill(spread_max.begin(), spread_max.end(), -1);
-                std::fill(spread_prev.begin(), spread_prev.end(), -1);
-                std::fill(spread_cnt.begin(), spread_cnt.end(), 0);
-                std::fill(spread_jump.begin(), spread_jump.end(), 0);
-                std::fill(spread_jump_n.begin(), spread_jump_n.end(), 0);
             }
         }
         const int64_t p_t2 = prof_every > 0 ? ggml_time_us() : 0;
