@@ -4499,6 +4499,11 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
     g_moe_tier.il.resize(n_layers);
     g_moe_tier.n1.assign(n_layers, 0);
     g_moe_tier.ident.assign(n_layers, 0);
+    // fork: LLAMA_MOE_N1_MAX=N 给预排进 L1 的专家数封顶（默认 -1 = 不封顶，行为与改动前一致）。
+    //   预排的专家占着 L1 的 slot 但不一定热，留给 LRU 的只有 6254 - 5920 = 334 个；基线是 3911 个
+    //   slot 全部由 LRU 管理。实测（13000 MiB L1，前 2000 token）：默认 90.69 t/s，N1_MAX=64 是
+    //   100.39 t/s（+10.7%），N1_MAX=32 因为 host 要装 8960 个专家、锁页配额不够直接 abort。
+    static const int n1_max_env = getenv("LLAMA_MOE_N1_MAX") ? atoi(getenv("LLAMA_MOE_N1_MAX")) : -1;
     g_moe_tier.order.resize(n_layers*(size_t) n_expert);
     // fork: 预排按 L1 实际能装载的 slot 数算，不是按预算字节的比例。预算字节只是上限，L1 实际装得下的
     //   专家数要扣三样，缺一样 host 就会少分配、专家被留在 L4（实测预排 6000 / 实际装载 5866，
@@ -4529,7 +4534,10 @@ void llama_moe_expert_slots_plan(size_t arena_bytes, int32_t n_host_layer, size_
             ord[e] = e;
         }
         // 至少留一个专家在 host：全层都不在 host 的话 tensor->data 没有可指的 slot
-        const int32_t n1 = std::max(0, std::min((int32_t) std::floor(frac*(double) n_expert), n_expert - 1));
+        int32_t n1 = std::max(0, std::min((int32_t) std::floor(frac*(double) n_expert), n_expert - 1));
+        if (n1_max_env >= 0) {
+            n1 = std::min(n1, n1_max_env);
+        }
         g_moe_tier.n1[i] = n1;
         n1_total += n1;
     }
