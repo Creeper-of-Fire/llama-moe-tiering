@@ -4625,8 +4625,11 @@ llama_moe_expert_layer_bufs llama_moe_expert_slots_alloc_layer(struct ggml_conte
         }
     }
     // fork: L3 的预算（--moe-pageable-ram-mib，默认 0 = 不启用 L3）。装不下的专家留在 L4。
+    //   只在排他式下生效：包含式的语义就是「host 装全集」，在那里限制 pageable 会让 slot 填充的
+    //   else 分支（order == nullptr）用 pw + (e - n_arena)*es 寻址到 pageable buffer 之外 —— 实测
+    //   LLAMA_MOE_EXCL=0 + --moe-pageable-ram-mib 12288 时进程在 expert slots 那行之后直接退出。
     int64_t n_page = n_host - n_arena;
-    {
+    if (tier_i >= 0) {
         const size_t page_budget = llama_moe_expert_host_pageable_budget();
         const size_t page_left   = page_budget > g_moe_pageable_used ? page_budget - g_moe_pageable_used : 0;
         const int64_t n_page_max = leb > 0 ? (int64_t) (page_left/leb) : 0;
